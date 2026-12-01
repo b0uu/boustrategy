@@ -86,7 +86,11 @@ if ($HalfDayOnly) {
 }
 
 $env:CODEX_HOME = $CodexHome
-$SessionOutput = @(
+# Stream each line directly to disk with AutoFlush so a Task Scheduler kill (0x41306) preserves
+# every line emitted before termination instead of losing buffered output in memory.
+$LogWriter = [System.IO.StreamWriter]::new($LogFile, $true, [System.Text.UTF8Encoding]::new($false))
+$LogWriter.AutoFlush = $true
+try {
     $Prompt | & $CodexExe exec `
         --sandbox workspace-write `
         -C $RepoRoot `
@@ -96,28 +100,27 @@ $SessionOutput = @(
         -c "mcp_servers.robinhood-trading.enabled=false" `
         --color never `
         --output-last-message $LastMessageFile `
-        - 2>&1
-)
-$ExitCode = $LASTEXITCODE
-$SessionOutput | Out-File -FilePath $LogFile -Append -Encoding utf8
-$VerifyOutput = @()
-if ($ExitCode -eq 0) {
-    $VerifyOutput = @(
-        & python -m app.x.run verify --slot $Slot 2>&1
-    )
+        - 2>&1 | ForEach-Object { $LogWriter.WriteLine($_.ToString()) }
     $ExitCode = $LASTEXITCODE
-    $VerifyOutput | Out-File -FilePath $LogFile -Append -Encoding utf8
+    if ($ExitCode -eq 0) {
+        & python -m app.x.run verify --slot $Slot 2>&1 |
+            ForEach-Object { $LogWriter.WriteLine($_.ToString()) }
+        $ExitCode = $LASTEXITCODE
+    }
+    if ($ExitCode -eq 0) {
+        # The public decision trace names the model behind each digest a review read; the wrapper,
+        # not the session, is the authority on which model ran.
+        & python -m app.x.run note-provenance --slot $Slot --model $DigestModel `
+            --reasoning-effort $DigestReasoningEffort 2>&1 |
+            ForEach-Object { $LogWriter.WriteLine($_.ToString()) }
+    }
+    $LogWriter.WriteLine("--- exit code: $ExitCode ---")
 }
-if ($ExitCode -eq 0) {
-    # The public decision trace names the model behind each digest a review read; the wrapper,
-    # not the session, is the authority on which model ran.
-    & python -m app.x.run note-provenance --slot $Slot --model $DigestModel `
-        --reasoning-effort $DigestReasoningEffort 2>&1 |
-        Out-File -FilePath $LogFile -Append -Encoding utf8
+finally {
+    $LogWriter.Dispose()
 }
-"--- exit code: $ExitCode ---" | Out-File -FilePath $LogFile -Append -Encoding utf8
 
-$CombinedOutput = (@($SessionOutput) + @($VerifyOutput)) -join "`n"
+$CombinedOutput = Get-Content -LiteralPath $LogFile -Raw -Encoding UTF8
 $IsCalendarNoOp = $CombinedOutput -match "calendar no-op"
 $HasBudgetWarning = $CombinedOutput -match "budget warning"
 $LogName = Split-Path -Leaf $LogFile

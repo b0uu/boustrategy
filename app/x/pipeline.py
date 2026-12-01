@@ -156,7 +156,7 @@ def cycle(
     previous = conn.execute(
         """
         SELECT started_at FROM x_runs
-        WHERE run_id != ? AND finished_at IS NOT NULL
+        WHERE run_id != ? AND finished_at IS NOT NULL AND status IN ('routed', 'digested')
         ORDER BY finished_at DESC LIMIT 1
         """,
         (run_id,),
@@ -297,6 +297,32 @@ def _post_lines(rows: Sequence[sqlite3.Row | tuple[object, ...]], snippet: int) 
 
 def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | Path) -> str:
     day = digest_date.isoformat()
+    # An earlier slot left at exported (e.g. killed before routing) had its unrouted posts swept
+    # into a later completed run; mark it failed so review preparation and the ops footer reflect
+    # reality instead of stalling the rest of the day.
+    day_runs = conn.execute(
+        """
+        SELECT run_id, slot, started_at, status
+        FROM x_runs WHERE substr(run_id, 1, 10) = ?
+        """,
+        (day,),
+    ).fetchall()
+    latest_completed = max(
+        (
+            (started_at, _SLOT_ORDER.get(slot, 99))
+            for _, slot, started_at, status in day_runs
+            if status in ("routed", "digested")
+        ),
+        default=None,
+    )
+    if latest_completed is not None:
+        superseded = [
+            (run_id,)
+            for run_id, slot, started_at, status in day_runs
+            if status == "exported" and (started_at, _SLOT_ORDER.get(slot, 99)) < latest_completed
+        ]
+        if superseded:
+            conn.executemany("UPDATE x_runs SET status = 'failed' WHERE run_id = ?", superseded)
     runs = conn.execute(
         """
         SELECT run_id, slot, posts_fetched, posts_exported, reads_used, status

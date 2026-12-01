@@ -333,6 +333,48 @@ def test_a_failed_digester_run_does_not_hold_back_reviews_but_one_in_progress_do
     conn.close()
 
 
+def test_superseded_earlier_exported_run_does_not_block_reviews_but_latest_exported_does(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    digest = tmp_path / "2026-06-10.md"
+    digest.write_text("# digest\n", encoding="utf-8")
+    conn.executemany(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES (?, ?, ?, ?)",
+        [
+            ("2026-06-10-morning", "morning", "2026-06-10T12:45:00+00:00", "digested"),
+            ("2026-06-10-midday", "midday", "2026-06-10T16:30:00+00:00", "exported"),
+        ],
+    )
+    conn.commit()
+
+    with pytest.raises(ValueError, match="2026-06-10-midday:exported"):
+        _completed_digest_runs(conn, date(2026, 6, 10), digest)
+
+    conn.execute(
+        """
+        INSERT INTO x_runs (run_id, slot, started_at, status)
+        VALUES ('2026-06-10-afternoon', 'afternoon', '2026-06-10T18:15:00+00:00', 'digested')
+        """
+    )
+    conn.commit()
+    assert _completed_digest_runs(conn, date(2026, 6, 10), digest) == [
+        "2026-06-10-morning",
+        "2026-06-10-afternoon",
+    ]
+
+    conn.execute(
+        """
+        INSERT INTO x_runs (run_id, slot, started_at, status)
+        VALUES ('2026-06-10-close', 'close', '2026-06-10T21:45:00+00:00', 'exported')
+        """
+    )
+    conn.commit()
+    with pytest.raises(ValueError, match="2026-06-10-close:exported"):
+        _completed_digest_runs(conn, date(2026, 6, 10), digest)
+    conn.close()
+
+
 def test_prepare_refreshes_pending_intents_and_writes_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

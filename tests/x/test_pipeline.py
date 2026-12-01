@@ -488,3 +488,141 @@ def test_download_media_writes_files_and_failure_markers(tmp_path: Path) -> None
 def test_download_media_requires_batches(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="no batch exports"):
         download_media(tmp_path, lambda url: b"")
+
+
+def test_render_digest_marks_earlier_exported_run_failed_once_later_slot_completes(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    conn.executemany(
+        """
+        INSERT INTO x_runs (run_id, slot, started_at, finished_at, status)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "2026-07-20-morning",
+                "morning",
+                "2026-07-20T12:45:00+00:00",
+                "2026-07-20T12:50:00+00:00",
+                "digested",
+            ),
+            (
+                "2026-07-20-midday",
+                "midday",
+                "2026-07-20T16:30:00+00:00",
+                "2026-07-20T16:30:05+00:00",
+                "exported",
+            ),
+            (
+                "2026-07-20-afternoon",
+                "afternoon",
+                "2026-07-20T18:15:00+00:00",
+                "2026-07-20T18:20:00+00:00",
+                "routed",
+            ),
+        ],
+    )
+    conn.commit()
+    digest_path = tmp_path / "2026-07-20.md"
+
+    first = render_digest(conn, date(2026, 7, 20), digest_path)
+    second = render_digest(conn, date(2026, 7, 20), digest_path)
+
+    statuses = dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall())
+    assert statuses == {
+        "2026-07-20-morning": "digested",
+        "2026-07-20-midday": "failed",
+        "2026-07-20-afternoon": "digested",
+    }
+    assert "midday: fetched=0 exported=0 routed=0 reads_used=0 status=failed" in first
+    assert first == second
+
+
+def test_render_digest_keeps_later_in_progress_exported_run(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    conn.executemany(
+        """
+        INSERT INTO x_runs (run_id, slot, started_at, finished_at, status)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "2026-07-20-morning",
+                "morning",
+                "2026-07-20T12:45:00+00:00",
+                "2026-07-20T12:50:00+00:00",
+                "digested",
+            ),
+            (
+                "2026-07-20-midday",
+                "midday",
+                "2026-07-20T16:30:00+00:00",
+                "2026-07-20T16:30:05+00:00",
+                "exported",
+            ),
+        ],
+    )
+    conn.commit()
+
+    render_digest(conn, date(2026, 7, 20), tmp_path / "2026-07-20.md")
+
+    status = conn.execute(
+        "SELECT status FROM x_runs WHERE run_id = '2026-07-20-midday'"
+    ).fetchone()[0]
+    assert status == "exported"
+
+
+def test_cycle_sweeps_unrouted_posts_across_consecutive_exported_runs(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    base = datetime.now(UTC) - timedelta(hours=4)
+    conn.executemany(
+        """
+        INSERT INTO x_runs (run_id, slot, started_at, finished_at, status)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "2026-07-20-morning",
+                "morning",
+                base.isoformat(),
+                (base + timedelta(minutes=5)).isoformat(),
+                "digested",
+            ),
+            (
+                "2026-07-20-midday",
+                "midday",
+                (base + timedelta(hours=1)).isoformat(),
+                (base + timedelta(hours=1, seconds=5)).isoformat(),
+                "exported",
+            ),
+            (
+                "2026-07-20-afternoon",
+                "afternoon",
+                (base + timedelta(hours=2)).isoformat(),
+                (base + timedelta(hours=2, seconds=5)).isoformat(),
+                "exported",
+            ),
+        ],
+    )
+    insert_new_posts(
+        conn,
+        [
+            _post("midday_post", "from midday", fetched_at=base + timedelta(hours=1, seconds=2)),
+            _post(
+                "afternoon_post",
+                "from afternoon",
+                fetched_at=base + timedelta(hours=2, seconds=2),
+            ),
+        ],
+    )
+    conn.commit()
+    out = tmp_path / "close"
+
+    cycle(conn, "close", date(2026, 7, 20), out, lambda _: None)
+
+    exported_ids = [
+        json.loads(line)["post_id"]
+        for line in (out / "batch_001.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert exported_ids == ["afternoon_post", "midday_post"]

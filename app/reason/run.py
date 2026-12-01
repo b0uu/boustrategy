@@ -69,26 +69,45 @@ class PreparationResult(BaseModel):
     bundle_path: str
 
 
+_DIGEST_SLOT_ORDER = {"morning": 0, "midday": 1, "afternoon": 2, "close": 3, "weekly": 4}
+
+
 def _completed_digest_runs(conn: sqlite3.Connection, on_date: date, digest_path: Path) -> list[str]:
     if not digest_path.is_file():
         raise FileNotFoundError(f"missing same-day digest: {digest_path}")
     rows = conn.execute(
         """
-        SELECT run_id, status FROM x_runs
+        SELECT run_id, slot, started_at, status FROM x_runs
         WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
         """,
         (on_date.isoformat(),),
     ).fetchall()
     if not rows:
         raise ValueError(f"no digester run recorded for {on_date}")
+    latest_digested = max(
+        (
+            (started_at, _DIGEST_SLOT_ORDER.get(slot, 99))
+            for _, slot, started_at, status in rows
+            if status == "digested"
+        ),
+        default=None,
+    )
     # A failed run (an X outage, exhausted API credits) doesn't hold reviews back: they go ahead on
-    # the digests that completed. One still running does, so a review never races its digest.
+    # the digests that completed. An earlier exported run whose posts were swept into a later
+    # digested run doesn't either. One still running does, so a review never races its digest.
     incomplete = [
-        f"{run_id}:{status}" for run_id, status in rows if status not in ("digested", "failed")
+        f"{run_id}:{status}"
+        for run_id, slot, started_at, status in rows
+        if status not in ("digested", "failed")
+        and not (
+            status == "exported"
+            and latest_digested is not None
+            and (started_at, _DIGEST_SLOT_ORDER.get(slot, 99)) < latest_digested
+        )
     ]
     if incomplete:
         raise ValueError(f"digester runs aren't complete: {', '.join(incomplete)}")
-    completed = [run_id for run_id, status in rows if status == "digested"]
+    completed = [run_id for run_id, _, _, status in rows if status == "digested"]
     if not completed:
         raise ValueError(f"no digester run completed for {on_date}")
     return completed
