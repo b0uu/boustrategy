@@ -175,12 +175,17 @@ def fetch_user_posts(
     since_id: str | None = None,
     start_time: datetime | None = None,
     pagination_token: str | None = None,
+    exclude_replies: bool = False,
 ) -> FetchResult:
     if since_id is not None and start_time is not None:
         raise ValueError("since_id and start_time are mutually exclusive")
     params: dict[str, str] = {"max_results": "100", **_TWEET_PARAMS}
     if pagination_token is not None:
         params["pagination_token"] = pagination_token
+    # X keeps an account's replies to its own posts (thread continuations) and
+    # drops only its replies to other users; verified live on 2026-12-02.
+    if exclude_replies:
+        params["exclude"] = "replies"
     if since_id is not None:
         params["since_id"] = since_id
     if start_time is not None:
