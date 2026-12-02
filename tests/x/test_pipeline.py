@@ -206,7 +206,11 @@ def test_fetch_uses_all_active_accounts(tmp_path: Path) -> None:
     handles: list[str] = []
 
     def fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         handles.append(handle)
         return FetchResult([], 0)

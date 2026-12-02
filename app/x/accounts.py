@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 # nothing in that file is ever executed or otherwise acted upon.
 _LINE_PATTERN = re.compile(r"^-\s*@(\w+)(.*)$")
 _CATEGORIES_PATTERN = re.compile(r"\[(.*?)\]")
+# A fetch setting carried as a roster tag: the account is read without its replies to others.
+NO_REPLIES_TO_OTHERS_TAG = "no-replies-to-others"
 
 
 class Account(BaseModel):

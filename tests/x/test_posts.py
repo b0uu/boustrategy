@@ -58,7 +58,11 @@ def test_spend_guard_stops_fetch_before_fake_fetcher_is_called():
         return {}
 
     def fake_fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         nonlocal called
         called = True
@@ -86,7 +90,11 @@ def test_fetch_computes_since_id_numerically_not_lexicographically():
         return {}
 
     def fake_fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         received_since_ids.append(since_id)
         return FetchResult(posts=[], billed_reads=0)
@@ -108,7 +116,11 @@ def test_fetch_uses_recent_window_instead_of_stale_since_id():
     received: list[tuple[str | None, datetime | None]] = []
 
     def fake_fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         received.append((since_id, start_time))
         return FetchResult(posts=[], billed_reads=0)
@@ -274,7 +286,11 @@ def test_fetch_records_billed_reads_including_included_tweets():
         return {}
 
     def fake_fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         return FetchResult(posts=[make_post("1"), make_post("2")], billed_reads=3)
 
@@ -341,7 +357,11 @@ def test_end_to_end_fetch_stores_reply_context_readable_by_pipeline(tmp_path):
         return {}
 
     def fake_fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         return FetchResult(posts=[reply_post], billed_reads=2)
 
@@ -384,7 +404,11 @@ def test_end_to_end_fetch_stores_media_readable_by_pipeline(tmp_path):
         return {}
 
     def fake_fetch(
-        user_id: str, handle: str, since_id: str | None, start_time: datetime | None
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
     ) -> FetchResult:
         return FetchResult(posts=[photo_post], billed_reads=1)
 
@@ -500,13 +524,13 @@ def test_fetch_preserves_original_window_across_pages_and_failure() -> None:
     upsert_account(conn, Account(handle="someone", user_id="uid", tier="core"))
     windows = []
 
-    def first(user_id, handle, since_id, start_time):
+    def first(user_id, handle, since_id, start_time, exclude_replies=False):
         windows.append((since_id, start_time))
         return FetchResult([make_post("200")], 1, "page2")
 
     _cmd_fetch(conn, fetch_posts=first)
 
-    def failed(user_id, handle, since_id, start_time, pagination_token):
+    def failed(user_id, handle, since_id, start_time, pagination_token, exclude_replies=False):
         assert (since_id, start_time) == windows[0]
         assert pagination_token == "page2"
         raise RuntimeError("network failed")
@@ -515,7 +539,7 @@ def test_fetch_preserves_original_window_across_pages_and_failure() -> None:
         _cmd_fetch(conn, fetch_posts=failed)
     assert conn.execute("SELECT next_token FROM x_fetch_checkpoints").fetchone()[0] == "page2"
 
-    def second(user_id, handle, since_id, start_time, pagination_token):
+    def second(user_id, handle, since_id, start_time, pagination_token, exclude_replies=False):
         assert (since_id, start_time) == windows[0]
         assert pagination_token == "page2"
         return FetchResult([make_post("100")], 1)
@@ -524,6 +548,43 @@ def test_fetch_preserves_original_window_across_pages_and_failure() -> None:
     assert conn.execute("SELECT COUNT(*) FROM x_posts").fetchone()[0] == 2
     assert conn.execute("SELECT COUNT(*) FROM x_fetch_checkpoints").fetchone()[0] == 0
     conn.close()
+
+
+def test_fetch_excludes_replies_only_for_tagged_accounts() -> None:
+    conn = connect(":memory:")
+    upsert_account(
+        conn, Account(handle="quiet", user_id="1", categories=["news", "No-Replies-To-Others"])
+    )
+    upsert_account(conn, Account(handle="chatty", user_id="2", categories=["news"]))
+    seen: dict[str, bool] = {}
+
+    def fake_fetch(
+        user_id, handle, since_id, start_time, pagination_token=None, exclude_replies=False
+    ):
+        seen[handle] = exclude_replies
+        return FetchResult([], 0)
+
+    _cmd_fetch(conn, resolve_ids=lambda _: {}, fetch_posts=fake_fetch)
+
+    assert seen == {"quiet": True, "chatty": False}
+
+
+def test_fetch_continuation_page_keeps_excluding_replies() -> None:
+    conn = connect(":memory:")
+    upsert_account(conn, Account(handle="quiet", user_id="1", categories=["no-replies-to-others"]))
+    conn.execute("INSERT INTO x_fetch_checkpoints VALUES ('quiet', '100', NULL, 'page2')")
+    conn.commit()
+    calls: list[tuple[str | None, bool]] = []
+
+    def fake_fetch(
+        user_id, handle, since_id, start_time, pagination_token=None, exclude_replies=False
+    ):
+        calls.append((pagination_token, exclude_replies))
+        return FetchResult([], 0)
+
+    _cmd_fetch(conn, resolve_ids=lambda _: {}, fetch_posts=fake_fetch)
+
+    assert calls == [("page2", True)]
 
 
 @pytest.mark.parametrize("mutation", [record_post_reads, set_post_reads])

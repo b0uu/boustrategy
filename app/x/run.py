@@ -9,7 +9,12 @@ from zoneinfo import ZoneInfo
 from app.events.store import parse_watchlist
 from app.schemas.live_execution import LivePortfolioSnapshot
 from app.storage.database import connect
-from app.x.accounts import list_active_accounts, seed_from_manual_readme, upsert_account
+from app.x.accounts import (
+    NO_REPLIES_TO_OTHERS_TAG,
+    list_active_accounts,
+    seed_from_manual_readme,
+    upsert_account,
+)
 from app.x.calendar import slot_should_run
 from app.x.client import (
     FetchResult,
@@ -156,12 +161,24 @@ def _cmd_fetch(
                 (account.handle, since_id, start_time.isoformat() if start_time else None),
             )
             conn.commit()
+        exclude_replies = any(tag.lower() == NO_REPLIES_TO_OTHERS_TAG for tag in account.categories)
         result = (
             fetch_posts(
-                account.user_id, account.handle, since_id, start_time, pagination_token=token
+                account.user_id,
+                account.handle,
+                since_id,
+                start_time,
+                pagination_token=token,
+                exclude_replies=exclude_replies,
             )
             if token
-            else fetch_posts(account.user_id, account.handle, since_id, start_time)
+            else fetch_posts(
+                account.user_id,
+                account.handle,
+                since_id,
+                start_time,
+                exclude_replies=exclude_replies,
+            )
         )
         record_post_reads(conn, result.billed_reads)
         new_count = insert_new_posts(conn, result.posts)
