@@ -15,6 +15,10 @@ _CATEGORIES_PATTERN = re.compile(r"\[(.*?)\]")
 NO_REPLIES_TO_OTHERS_TAG = "no-replies-to-others"
 
 
+def excludes_replies(categories: list[str]) -> bool:
+    return any(tag.lower() == NO_REPLIES_TO_OTHERS_TAG for tag in categories)
+
+
 class Account(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -162,8 +166,14 @@ def seed_from_manual_readme(conn: sqlite3.Connection, path: str | Path) -> int:
         normalized_handle = handle.lower()
         approved_handles.add(normalized_handle)
         existing = conn.execute(
-            "SELECT user_id, tier FROM x_accounts WHERE handle = ?", (normalized_handle,)
+            "SELECT user_id, tier, categories FROM x_accounts WHERE handle = ?",
+            (normalized_handle,),
         ).fetchone()
+        stored_categories: list[str] = json.loads(existing[2]) if existing else []
+        # An X page token belongs to the query that produced it, so a saved continuation
+        # can't be resumed once the reply exclusion changes; the next fetch restarts safely.
+        if excludes_replies(stored_categories) != excludes_replies(categories):
+            conn.execute("DELETE FROM x_fetch_checkpoints WHERE handle = ?", (normalized_handle,))
         account = Account(
             handle=normalized_handle,
             user_id=existing[0] if existing else None,

@@ -10,7 +10,7 @@ from app.events.store import parse_watchlist
 from app.schemas.live_execution import LivePortfolioSnapshot
 from app.storage.database import connect
 from app.x.accounts import (
-    NO_REPLIES_TO_OTHERS_TAG,
+    excludes_replies,
     list_active_accounts,
     seed_from_manual_readme,
     upsert_account,
@@ -161,7 +161,7 @@ def _cmd_fetch(
                 (account.handle, since_id, start_time.isoformat() if start_time else None),
             )
             conn.commit()
-        exclude_replies = any(tag.lower() == NO_REPLIES_TO_OTHERS_TAG for tag in account.categories)
+        exclude_replies = excludes_replies(account.categories)
         result = (
             fetch_posts(
                 account.user_id,

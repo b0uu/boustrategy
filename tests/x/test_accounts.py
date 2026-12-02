@@ -91,3 +91,55 @@ def test_seed_parks_removed_handles_and_preserves_provider_ids(tmp_path: Path) -
         conn.execute("SELECT status FROM x_accounts WHERE handle = 'remove'").fetchone()[0]
         == "parked"
     )
+
+
+def test_seed_clears_checkpoint_when_reply_tag_is_added(tmp_path: Path) -> None:
+    conn = connect(":memory:")
+    roster = tmp_path / "roster.md"
+    roster.write_text("- @keep - [news] - useful\n", encoding="utf-8")
+    seed_from_manual_readme(conn, roster)
+    conn.execute("INSERT INTO x_fetch_checkpoints VALUES ('keep', '1', NULL, 'page2')")
+    conn.commit()
+
+    roster.write_text("- @keep - [news, no-replies-to-others] - useful\n", encoding="utf-8")
+    seed_from_manual_readme(conn, roster)
+
+    assert conn.execute("SELECT COUNT(*) FROM x_fetch_checkpoints").fetchone()[0] == 0
+
+
+def test_seed_clears_checkpoint_when_reply_tag_is_removed(tmp_path: Path) -> None:
+    conn = connect(":memory:")
+    roster = tmp_path / "roster.md"
+    roster.write_text("- @keep - [news, No-Replies-To-Others] - useful\n", encoding="utf-8")
+    seed_from_manual_readme(conn, roster)
+    conn.execute("INSERT INTO x_fetch_checkpoints VALUES ('keep', '1', NULL, 'page2')")
+    conn.commit()
+
+    roster.write_text("- @keep - [news] - useful\n", encoding="utf-8")
+    seed_from_manual_readme(conn, roster)
+
+    assert conn.execute("SELECT COUNT(*) FROM x_fetch_checkpoints").fetchone()[0] == 0
+
+
+def test_seed_keeps_checkpoint_when_other_tags_change(tmp_path: Path) -> None:
+    conn = connect(":memory:")
+    roster = tmp_path / "roster.md"
+    roster.write_text("- @keep - [news] - useful\n", encoding="utf-8")
+    seed_from_manual_readme(conn, roster)
+    conn.execute("INSERT INTO x_fetch_checkpoints VALUES ('keep', '1', NULL, 'page2')")
+    conn.commit()
+
+    roster.write_text("- @keep - [news, semis] - still useful\n", encoding="utf-8")
+    seed_from_manual_readme(conn, roster)
+
+    assert conn.execute("SELECT next_token FROM x_fetch_checkpoints").fetchone()[0] == "page2"
+
+
+def test_seed_accepts_new_account_already_tagged(tmp_path: Path) -> None:
+    conn = connect(":memory:")
+    roster = tmp_path / "roster.md"
+    roster.write_text("- @fresh - [no-replies-to-others] - useful\n", encoding="utf-8")
+
+    seed_from_manual_readme(conn, roster)
+
+    assert list_active_accounts(conn)[0].categories == ["no-replies-to-others"]
