@@ -10,7 +10,7 @@ import httpx
 
 from app.events.store import upcoming_events
 from app.x.calendar import slot_should_run
-from app.x.posts import MAX_MONTHLY_POST_READS, reads_remaining
+from app.x.posts import BUDGET_FLOOR, MAX_MONTHLY_POST_READS, reads_remaining
 
 LINK_ONLY_MAX_CHARS = 40
 _URL_PATTERN = re.compile(r"https?://\S+")
@@ -111,6 +111,16 @@ def cycle(
         return
 
     reads_before = reads_remaining(conn)
+    # Review preparation waits on an exported run as a digest in progress, but a failed one
+    # lets reviews go ahead on the digests that completed.
+    if reads_before <= BUDGET_FLOOR:
+        conn.execute(
+            "UPDATE x_runs SET reads_used = ?, status = 'failed', finished_at = ? WHERE run_id = ?",
+            (prior_reads, _now().isoformat(), run_id),
+        )
+        conn.commit()
+        print(f"{run_id}: budget guard: only {reads_before} reads remaining, recorded as failed")
+        return
     try:
         fetch(conn)
     except Exception:

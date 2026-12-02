@@ -17,7 +17,15 @@ from app.x.pipeline import (
     route_predictions,
     store_note,
 )
-from app.x.posts import MediaItem, XPost, insert_new_posts, record_post_reads
+from app.x.posts import (
+    BUDGET_FLOOR,
+    MAX_MONTHLY_POST_READS,
+    MediaItem,
+    XPost,
+    insert_new_posts,
+    record_post_reads,
+    set_post_reads,
+)
 from app.x.run import _cmd_fetch, _cmd_verify
 
 
@@ -178,6 +186,17 @@ def test_cycle_retry_preserves_partial_fetch_usage(tmp_path: Path) -> None:
         3,
         "exported",
     )
+
+
+def test_cycle_records_exhausted_budget_as_failed_without_fetching(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    set_post_reads(conn, MAX_MONTHLY_POST_READS - BUDGET_FLOOR)
+    fetched: list[bool] = []
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: fetched.append(True))
+
+    assert fetched == []
+    assert conn.execute("SELECT posts_exported, status FROM x_runs").fetchone() == (0, "failed")
 
 
 def test_fetch_uses_all_active_accounts(tmp_path: Path) -> None:

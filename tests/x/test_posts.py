@@ -303,7 +303,8 @@ def test_usage_sync_reconciles_reads_and_reports_x_cap(capsys):
 
     assert reads_remaining(conn) == MAX_MONTHLY_POST_READS - 450
     assert capsys.readouterr().out == (
-        "usage sync: used=450 remaining=4550 x_project_cap=2000000 reset_day=1\n"
+        f"usage sync: used=450 remaining={MAX_MONTHLY_POST_READS - 450} "
+        "x_project_cap=2000000 reset_day=1\n"
     )
 
 

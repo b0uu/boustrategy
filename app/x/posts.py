@@ -4,11 +4,12 @@ from datetime import UTC, datetime
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-# At $0.005 per Post read, this is a $25 monthly ceiling before separately
+# At $0.005 per Post read, this is a $50 monthly ceiling before separately
 # billed resource types. The X Developer Console spending limit remains the
 # final hard protection.
-MAX_MONTHLY_POST_READS = 5_000
-POST_READ_WARNING_THRESHOLD = 4_000
+MAX_MONTHLY_POST_READS = 10_000
+POST_READ_WARNING_THRESHOLD = 8_000
+BUDGET_FLOOR = 100
 
 
 class MediaItem(BaseModel):

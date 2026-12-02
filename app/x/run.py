@@ -29,6 +29,7 @@ from app.x.pipeline import (
     store_note,
 )
 from app.x.posts import (
+    BUDGET_FLOOR,
     MAX_MONTHLY_POST_READS,
     POST_READ_WARNING_THRESHOLD,
     insert_new_posts,
@@ -43,7 +44,6 @@ from app.x.signals import CapturedSignal, ClaimType, Horizon, ScrutinyVerdict, S
 
 DEFAULT_DB_PATH = "data/boustrategy.db"
 MANUAL_README_PATH = "docs/x_manual/README.md"
-_BUDGET_FLOOR = 100
 _RECOVERY_WINDOW = timedelta(days=4)
 
 
@@ -118,7 +118,7 @@ def _cmd_fetch(
             continue
 
         remaining = reads_remaining(conn)
-        if remaining <= _BUDGET_FLOOR:
+        if remaining <= BUDGET_FLOOR:
             print(f"budget guard: only {remaining} reads remaining this month, stopping fetch")
             return
 
@@ -198,7 +198,7 @@ def _cmd_rehydrate(
         batch = post_ids[start : start + 100]
 
         remaining = reads_remaining(conn)
-        if remaining <= len(batch) + _BUDGET_FLOOR:
+        if remaining <= len(batch) + BUDGET_FLOOR:
             print(f"budget guard: only {remaining} reads remaining this month, stopping rehydrate")
             break
 

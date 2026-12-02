@@ -136,7 +136,7 @@ accumulates a scrutiny history over time.
 The ingestion layer remains **source-agnostic** at its boundary (human-curated
 handle list plus the X signal object schema from spec 8). The implemented
 provider is the official X API. The roster remains human-owned, and code caps
-usage at 5,000 Post reads per month, approximately $25 at the documented
+usage at 10,000 Post reads per month, approximately $50 at the documented
 $0.005-per-read rate, in addition to the provider-side spending limit.
 
 ## Public safety

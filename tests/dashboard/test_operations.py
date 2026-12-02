@@ -14,6 +14,7 @@ from app.storage.database import connect
 from app.storage.runtime import claim, get_attempt
 from app.storage.schedules import latest_schedule, save_schedule
 from app.x.calendar import NEW_YORK
+from app.x.posts import MAX_MONTHLY_POST_READS
 
 TASKS_JSON = json.dumps(
     [
@@ -365,7 +366,7 @@ def test_pipeline_health_reports_each_slot_against_the_clock(tmp_path: Path) -> 
     assert by_item["digest file"]["status"] == "done"
     assert by_item["review chain"]["status"] == "disabled"
     assert by_item["X read budget"]["status"] == "done"
-    assert "3,901 reads left" in by_item["X read budget"]["detail"]
+    assert f"{MAX_MONTHLY_POST_READS - 1099:,} reads left" in by_item["X read budget"]["detail"]
 
 
 def test_pipeline_health_flags_missed_slot_and_failed_task(tmp_path: Path) -> None:
