@@ -150,10 +150,10 @@ def test_collect_snapshot_rejects_other_accounts_and_unknown_theme_defaults(
 ) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     other = {
-        "broker_account_fingerprint": "3b54aab2d5d5694f",
-        "account_number_last4": "9001",
-        "account_equity": 2700.0,
-        "buying_power": 1500.0,
+        "broker_account_fingerprint": "deadbeefcafebabe",
+        "account_number_last4": "0000",
+        "account_equity": 1000.0,
+        "buying_power": 500.0,
         "positions": [],
         "broker_reported_at": "",
     }
