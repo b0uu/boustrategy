@@ -3,8 +3,9 @@
 # Checks: the local health endpoint answers ok; the public store is a non-WAL file that
 # passes a quick integrity check; publication keeps up with the private source; the
 # origin listens on loopback only; the publisher and server tasks are running when
-# enabled (a stopped one is started again); and the cloudflared service is running
-# when installed. A disabled task is deliberate and is not restarted.
+# enabled (a stopped one is started again); the cloudflared service is running when
+# installed; and, on weekdays from 09:00 to 16:30 New York time, the task account has a
+# logon session. A disabled task is deliberate and is not restarted.
 #
 # State lives in data\state\public-health.json and one log per day. The alert text
 # names failing checks only, never paths, identifiers or response bodies.
@@ -13,7 +14,7 @@ param(
     [switch]$Quiet
 )
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 $PublicConfigFile = Join-Path $RepoRoot "ops\public.local.psd1"
 $StateFile = Join-Path $RepoRoot "data\state\public-health.json"
@@ -101,6 +102,21 @@ $Checks["loopback_only"] = $Listeners.Count -gt 0 -and
 
 $Tunnel = Get-Service -Name cloudflared -ErrorAction SilentlyContinue
 if ($Tunnel) { $Checks["tunnel"] = $Tunnel.Status -eq "Running" }
+
+# Reviews, valuation and execution run Codex under an interactive logon, so after an
+# unattended reboot they skip every slot until someone signs in. A disconnected session
+# still counts as signed in. Holidays are not excluded: a missing session then is still
+# worth knowing before the next trading day.
+$NewYork = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId((Get-Date), "Eastern Standard Time")
+if ($NewYork.DayOfWeek -notin @("Saturday", "Sunday") -and
+    $NewYork.TimeOfDay -ge (New-TimeSpan -Hours 9) -and
+    $NewYork.TimeOfDay -lt (New-TimeSpan -Hours 16 -Minutes 30)) {
+    # query.exe exits 1 even while it lists sessions, so the listing itself is read.
+    $Sessions = @(& query.exe user 2>$null | Where-Object {
+            ($_ -replace '^[ >]', '') -match "^$([regex]::Escape($env:USERNAME))\s"
+        })
+    $Checks["interactive_logon"] = $Sessions.Count -gt 0
+}
 
 $Failing = @($Checks.Keys | Where-Object { -not $Checks[$_] })
 $Previous = @()

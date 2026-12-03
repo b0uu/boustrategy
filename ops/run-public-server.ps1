@@ -9,7 +9,7 @@
 # 15 minutes ends the supervisor with a nonzero code. This script never starts the
 # publisher, the tunnel or any trading schedule.
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 $PublicConfigFile = Join-Path $RepoRoot "ops\public.local.psd1"
 $PublicDb = Join-Path $RepoRoot "data\boustrategy.public.db"

@@ -10,7 +10,7 @@
 # nonzero code so Task Scheduler records the failure and the health task alerts.
 # This script never starts the public server or any trading schedule.
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 $ProfilesFile = Join-Path $RepoRoot "ops\live.local.json"
 $SourceDb = Join-Path $RepoRoot "data\boustrategy.db"

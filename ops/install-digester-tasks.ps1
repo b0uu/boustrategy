@@ -18,7 +18,7 @@
 
 param([switch]$Enable)
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $ScriptPath = Join-Path $RepoRoot "ops\run-digester-session.ps1"
 
 function New-DigesterTask {

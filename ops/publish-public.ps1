@@ -9,7 +9,7 @@ param(
     [switch]$Quiet
 )
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 $ProfilesFile = Join-Path $RepoRoot "ops\live.local.json"
 
