@@ -77,6 +77,10 @@ BlockReason = Literal[
     "preflight_ticker_mismatch",
     "live_asset_type_not_allowed",
     "live_order_type_not_allowed",
+    "crisis_blocks_ordinary_buy",
+    "missing_reference_price",
+    "near_session_open_or_close",
+    "notional_below_minimum",
 ]
 
 

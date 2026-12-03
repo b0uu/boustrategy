@@ -56,6 +56,13 @@ def _preflight(**updates: object) -> BrokerPreflight:
     return BrokerPreflight.model_validate(data)
 
 
+def _priced() -> InvestmentDecisionRecord:
+    """The fixture decision with the price its review read, which every live buy needs."""
+    return valid_decision_record().model_copy(
+        update={"reference_price": 200.1, "reference_price_at": NOW - timedelta(minutes=5)}
+    )
+
+
 def _live_intent() -> OrderIntent:
     return create_order_intent(
         valid_decision_record(),
@@ -87,7 +94,7 @@ def test_profiles_require_unique_account_aliases() -> None:
 def test_build_packet_enforces_profile_and_automatic_safety_limits() -> None:
     packet = build_execution_packet(
         _live_intent(),
-        valid_decision_record(),
+        _priced(),
         _profile(),
         _preflight(),
         created_at=NOW,
@@ -103,7 +110,7 @@ def test_build_packet_enforces_profile_and_automatic_safety_limits() -> None:
 def test_build_packet_allows_equity_growth_within_order_brake() -> None:
     packet = build_execution_packet(
         _live_intent(),
-        valid_decision_record(),
+        _priced(),
         _profile(),
         _preflight(account_equity=150.0, buying_power=150.0),
         created_at=NOW,
@@ -131,7 +138,7 @@ def test_packet_fails_closed(
     with pytest.raises(ValueError, match=reason):
         build_execution_packet(
             _live_intent(),
-            valid_decision_record(),
+            _priced(),
             _profile(**profile_updates),
             _preflight(**preflight_updates),
             created_at=NOW,
@@ -141,7 +148,7 @@ def test_packet_fails_closed(
 def test_execution_packet_rejects_inconsistent_times() -> None:
     packet = build_execution_packet(
         _live_intent(),
-        valid_decision_record(),
+        _priced(),
         _profile(),
         _preflight(),
         created_at=NOW,
@@ -185,7 +192,7 @@ def test_preflight_rejects_nonfinite_financial_inputs(field: str, value: float) 
 
 
 def test_packet_refuses_a_buy_priced_above_its_entry_band() -> None:
-    record = valid_decision_record().model_copy(update={"entry_price_max": 199.0})
+    record = _priced().model_copy(update={"entry_price_max": 199.0})
     intent = create_order_intent(
         record,
         PolicyResult(approved=True),
@@ -198,7 +205,7 @@ def test_packet_refuses_a_buy_priced_above_its_entry_band() -> None:
 
     inside = record.model_copy(update={"entry_price_max": 201.0})
     packet = build_execution_packet(intent, inside, _profile(), _preflight(), created_at=NOW)
-    # The ask plus the 1% guard (202.1) is capped at the decision's entry bound.
+    # The review price plus the 1% guard (202.1) is capped at the decision's entry bound.
     assert packet.limit_price == 201.0
 
     # The allowance never carries the limit past the decision's own entry bound.
@@ -360,3 +367,101 @@ def test_crisis_mode_widens_the_spread_a_sell_may_cross_but_not_a_buy() -> None:
         )
 
     assert sold.limit_price == round(198.0 * 0.99, 2)
+
+
+def test_a_crisis_holds_back_an_ordinary_buy_but_not_an_extraordinary_one() -> None:
+    extraordinary = _priced().model_copy(
+        update={
+            "extraordinary_opportunity": True,
+            "extraordinary_justification": "A forced seller priced it under net cash.",
+        }
+    )
+
+    with pytest.raises(ValueError, match="crisis_blocks_ordinary_buy"):
+        build_execution_packet(
+            _live_intent(), _priced(), _profile(), _preflight(), created_at=NOW, crisis=True
+        )
+    packet = build_execution_packet(
+        _live_intent(), extraordinary, _profile(), _preflight(), created_at=NOW, crisis=True
+    )
+
+    assert packet.notional == 12.0
+
+
+def test_a_buy_without_a_review_price_is_refused_rather_than_anchored_on_the_ask() -> None:
+    with pytest.raises(ValueError, match="missing_reference_price"):
+        build_execution_packet(
+            _live_intent(), valid_decision_record(), _profile(), _preflight(), created_at=NOW
+        )
+
+
+@pytest.mark.parametrize(
+    ("preflight_updates", "outcome"),
+    [
+        ({"current_position_value": 11.997}, "buy_has_non_positive_delta"),
+        ({"account_equity": 100.05}, 12.0),
+        ({"account_equity": 100.005, "buying_power": 12.0}, 12.0),
+        ({"current_position_value": 11.5}, "notional_below_minimum"),
+    ],
+)
+def test_order_size_is_checked_in_the_cents_it_will_carry(
+    preflight_updates: dict[str, object], outcome: str | float
+) -> None:
+    preflight = _preflight(**preflight_updates)
+
+    if isinstance(outcome, str):
+        with pytest.raises(ValueError, match=outcome):
+            build_execution_packet(_live_intent(), _priced(), _profile(), preflight, created_at=NOW)
+    else:
+        packet = build_execution_packet(
+            _live_intent(), _priced(), _profile(), preflight, created_at=NOW
+        )
+        assert packet.notional == outcome
+
+
+HALF_DAY_LATE = datetime(2026, 11, 27, 17, 50, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "at",
+    [datetime(2026, 8, 27, 13, 40, tzinfo=UTC), datetime(2026, 8, 27, 19, 50, tzinfo=UTC)],
+)
+def test_orders_wait_out_the_first_and_last_quarter_hour(at: datetime) -> None:
+    with pytest.raises(ValueError, match="near_session_open_or_close"):
+        build_execution_packet(
+            _live_intent(),
+            _priced(),
+            _profile(),
+            _preflight(quote_at=at - timedelta(seconds=2)),
+            created_at=at,
+        )
+
+
+def test_a_half_day_closes_the_buy_window_early_but_a_crisis_sale_may_still_go() -> None:
+    preflight = _preflight(quote_at=HALF_DAY_LATE - timedelta(seconds=2))
+    sale, sale_record = _sell()
+
+    with pytest.raises(ValueError, match="near_session_open_or_close"):
+        build_execution_packet(
+            _live_intent(), _priced(), _profile(), preflight, created_at=HALF_DAY_LATE
+        )
+    sold = build_execution_packet(
+        sale,
+        sale_record,
+        _profile(),
+        _preflight(quote_at=HALF_DAY_LATE - timedelta(seconds=2), current_position_value=15.0),
+        created_at=HALF_DAY_LATE,
+        crisis=True,
+    )
+
+    assert sold.side == "SELL"
+
+
+def test_the_preflight_prompt_names_a_half_days_early_close() -> None:
+    from app.broker.collector import preflight_prompt
+
+    assert "09:30 to 13:00" in preflight_prompt(_profile(), "NVDA", HALF_DAY_LATE)
+    assert "09:30 to 16:00" in preflight_prompt(_profile(), "NVDA", NOW)
+    assert "not a trading day" in preflight_prompt(
+        _profile(), "NVDA", datetime(2026, 11, 26, 15, tzinfo=UTC)
+    )
