@@ -237,7 +237,7 @@ def publish(
             ).hexdigest()
             checkpoint = json.dumps(
                 {
-                    "version": 16,
+                    "version": 17,
                     "accounting_clock": accounting_clock,
                     "identity": identity,
                     "changes": changes,
@@ -1342,10 +1342,9 @@ def publish(
                     for call in short_call_report(
                         source,
                         "LIVE" if portfolio["mode"] == "live" else "PAPER",
-                        live_profiles[0]
-                        if portfolio["mode"] == "live" and len(live_profiles) == 1
-                        else None,
+                        None,
                         published_at.astimezone(NEW_YORK).date(),
+                        live_profiles if portfolio["mode"] == "live" else None,
                     )
                 ]
                 target.execute(
@@ -1379,6 +1378,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.watch is not None and not 0.1 <= args.watch <= 60:
         parser.error("--watch must be 0.1 through 60 seconds")
+    if args.live_contributed_capital is not None and args.live_contributed_capital <= 0:
+        parser.error("--live-contributed-capital must be positive")
     if Path(args.source).resolve() == Path(args.public_db).resolve():
         raise ValueError("public store must be separate from source")
     if not Path(args.source).is_file():
