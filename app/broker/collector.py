@@ -12,7 +12,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -130,14 +130,43 @@ def preflight_prompt(profile: ExecutionProfile, ticker: str) -> str:
     )
 
 
-def theme_for_ticker(conn: sqlite3.Connection, ticker: str) -> str:
+def theme_for_ticker(conn: sqlite3.Connection, ticker: str, execution_profile_id: str) -> str:
+    """The theme of the latest approved live BUY or ADD of this ticker for this profile.
+
+    The 60% theme cap is measured on these themes, so a paper idea, a watchlist note or a
+    rejected proposal must never reclassify a holding the account already owns.
+    """
     row = conn.execute(
-        "SELECT record_json FROM decision_records WHERE ticker=? ORDER BY created_at DESC LIMIT 1",
-        (ticker,),
+        "SELECT d.record_json FROM decision_records d JOIN policy_evaluations e "
+        "ON e.decision_id = d.decision_id WHERE d.ticker=? AND d.decision IN ('BUY', 'ADD') "
+        "AND json_extract(e.evaluation_json, '$.approved') = 1 "
+        "AND json_extract(e.evaluation_json, '$.execution_mode') = 'LIVE' "
+        "AND json_extract(e.evaluation_json, '$.execution_profile_id') = ? "
+        "ORDER BY julianday(d.created_at) DESC LIMIT 1",
+        (ticker, execution_profile_id),
     ).fetchone()
     if row is None:
         return "unclassified"
     return str(json.loads(row[0]).get("primary_theme_id") or "unclassified")
+
+
+QUOTE_CLOCK_SKEW = timedelta(seconds=5)
+
+
+def quote_is_current(quote_at: datetime, captured: datetime, profile: ExecutionProfile) -> bool:
+    """Whether a held position's quote can value it at the moment of the snapshot.
+
+    In the regular session a quote must be as fresh as one an order may use; outside it, the
+    last session's prices are the current ones, but nothing older.
+    """
+    if quote_at > captured + QUOTE_CLOCK_SKEW:
+        return False
+    local = captured.astimezone(NEW_YORK)
+    close = session_close(local.date())
+    if close is not None and datetime.combine(local.date(), time(9, 30), NEW_YORK) <= local < close:
+        return captured - quote_at <= timedelta(seconds=profile.max_quote_age_seconds)
+    last_session = previous_session(local.date())
+    return quote_at >= datetime.combine(last_session, time(9, 30), NEW_YORK)
 
 
 def _money(value: float) -> Decimal:
@@ -228,8 +257,18 @@ def collect_snapshot(
     # The observation happened when the broker answered, which is after the session started
     # and never before a quote it contains; stamping the start made every held position's
     # quote "follow" its own valuation.
+    # A quote stamped in the future is a broker or clock error, so it never moves the snapshot
+    # forward with it.
+    observed_at = datetime.now(UTC)
     captured = now or max(
-        [datetime.now(UTC), *(item.quote_at for item in observed.positions if item.quote_at)]
+        [
+            observed_at,
+            *(
+                item.quote_at
+                for item in observed.positions
+                if item.quote_at and item.quote_at <= observed_at + QUOTE_CLOCK_SKEW
+            ),
+        ]
     )
     positions: list[LivePosition] = []
     reporting_positions: list[ReportingPosition] = []
@@ -245,7 +284,7 @@ def collect_snapshot(
         )
         if value <= 0:
             continue
-        theme = theme_for_ticker(conn, observation.ticker)
+        theme = theme_for_ticker(conn, observation.ticker, profile.execution_profile_id)
         positions.append(
             LivePosition(
                 ticker=observation.ticker,
@@ -253,7 +292,11 @@ def collect_snapshot(
                 primary_theme_id=theme,
             )
         )
-        current = price is not None and observation.quote_at is not None
+        current = (
+            price is not None
+            and observation.quote_at is not None
+            and quote_is_current(observation.quote_at, captured, profile)
+        )
         reporting_positions.append(
             ReportingPosition(
                 ticker=observation.ticker,

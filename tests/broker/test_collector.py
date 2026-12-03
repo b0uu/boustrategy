@@ -88,11 +88,31 @@ def test_a_held_position_quoted_during_the_session_does_not_break_the_valuation(
 
 def test_collect_snapshot_saves_fingerprint_checked_snapshot_with_themes(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
-    conn.execute(
-        "INSERT INTO decision_records (decision_id, created_at, ticker, decision, record_json) "
-        "VALUES ('d1', '2026-09-01T00:00:00+00:00', 'NVDA', 'BUY', ?)",
-        (json.dumps({"primary_theme_id": "ai_semiconductors"}),),
-    )
+    for decision_id, created_at, decision, theme, mode, approved in (
+        ("bought", "2026-09-01", "BUY", "ai_semiconductors", "LIVE", True),
+        ("paper", "2026-09-02", "WATCHLIST", "paper_theme", "PAPER", True),
+        ("rejected", "2026-09-03", "ADD", "rejected_theme", "LIVE", False),
+    ):
+        conn.execute(
+            "INSERT INTO decision_records (decision_id, created_at, ticker, decision, record_json) "
+            "VALUES (?, ?, 'NVDA', ?, ?)",
+            (
+                decision_id,
+                f"{created_at}T00:00:00+00:00",
+                decision,
+                json.dumps({"primary_theme_id": theme}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO policy_evaluations VALUES (?, ?, 'test', ?)",
+            (
+                decision_id,
+                f"{created_at}T00:00:00+00:00",
+                json.dumps(
+                    {"approved": approved, "execution_mode": mode, "execution_profile_id": "codex"}
+                ),
+            ),
+        )
     conn.commit()
     seen: dict[str, Any] = {}
     now = datetime(2026, 9, 10, 22, 5, tzinfo=UTC)
@@ -355,4 +375,64 @@ def test_a_stalled_account_read_is_tried_once_more_then_given_up(tmp_path: Path)
     ]
     with pytest.raises(BrokerSessionFailure, match="session_timeout"):
         collect_snapshot(conn, _profile(), now=now, session=always_stalls, codex_home=tmp_path)
+    conn.close()
+
+
+def _held(quote_at: str) -> dict[str, Any]:
+    return {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 118.5,
+        "buying_power": 80.25,
+        "cash": 80.25,
+        "positions": [
+            {
+                "ticker": "NVDA",
+                "market_value": 38.25,
+                "quantity": 0.2,
+                "average_cost": 180.0,
+                "price": 191.25,
+                "quote_at": quote_at,
+            }
+        ],
+        "broker_reported_at": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("now", "quote_at", "quality"),
+    [
+        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T14:59:30+00:00", "current"),
+        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T14:50:00+00:00", "missing"),
+        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T15:10:00+00:00", "missing"),
+        (datetime(2026, 9, 12, 15, 0, tzinfo=UTC), "2026-09-11T20:00:00+00:00", "current"),
+        (datetime(2026, 9, 12, 15, 0, tzinfo=UTC), "2026-09-09T20:00:00+00:00", "missing"),
+    ],
+)
+def test_a_stale_or_future_quote_does_not_value_a_holding_as_current(
+    tmp_path: Path, now: datetime, quote_at: str, quality: str
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+
+    snapshot = collect_snapshot(
+        conn, _profile(), now=now, session=_session(_held(quote_at), {}), codex_home=tmp_path
+    )
+
+    assert snapshot.reporting is not None
+    assert [p.price_quality for p in snapshot.reporting.positions or []] == [quality]
+    conn.close()
+
+
+def test_a_future_quote_does_not_move_the_snapshot_into_the_future(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    before = datetime.now(UTC)
+    future = (before + timedelta(hours=1)).isoformat()
+
+    snapshot = collect_snapshot(
+        conn, _profile(), session=_session(_held(future), {}), codex_home=tmp_path
+    )
+
+    assert snapshot.captured_at < before + timedelta(minutes=1)
+    assert snapshot.reporting is not None
+    assert [p.price_quality for p in snapshot.reporting.positions or []] == ["missing"]
     conn.close()
