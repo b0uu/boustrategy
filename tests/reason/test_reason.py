@@ -428,6 +428,9 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
         "app.reason.run.score_date", lambda conn, on_date: (RegimeState.GREEN, score)
     )
     monkeypatch.setattr("app.reason.run.build_intake", fake_build)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 6, 9)
+    )
 
     result = prepare_session(
         conn,
@@ -439,6 +442,7 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
 
     assert set(refreshed) == {"AMD", "NVDA", "QQQ", "SPY"}
     assert refreshed["AMD"][0] == date(2026, 3, 25)
+    assert {end for _, end in refreshed.values()} == {date(2026, 6, 10)}
     assert result.fills_created == 1
     assert result.completed_digest_runs == ["2026-06-10-morning"]
     receipt = json.loads((tmp_path / "out" / "preparation.json").read_text(encoding="utf-8"))

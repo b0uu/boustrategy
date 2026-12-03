@@ -177,11 +177,13 @@ def prepare_session(
     for ticker in ("SPY", "QQQ"):
         refresh_starts[ticker] = min(refresh_starts.get(ticker, on_date), regime_start)
 
+    # Daily bars stop at the last completed session: a bar fetched while today still trades
+    # would sit in daily_prices as if it were a close.
+    completed_date = completed_through(on_date, datetime.now(UTC))
     refreshed: dict[str, int] = {}
     for ticker, start in sorted(refresh_starts.items()):
-        refreshed[ticker] = refresh_ticker(conn, ticker, start, on_date + timedelta(days=1))
+        refreshed[ticker] = refresh_ticker(conn, ticker, start, completed_date + timedelta(days=1))
 
-    completed_date = completed_through(on_date, datetime.now(UTC))
     fills, awaiting = settle(conn, through_date=completed_date)
     # One ticker's earnings feed breaking must not cost the session its review: the calendar is
     # context, while prices, regime, triggers and the intake are what the review runs on.

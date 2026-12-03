@@ -13,7 +13,7 @@ from app.regime.rules import (
     trend_slope,
     volatility_component,
 )
-from app.regime.run import render_backtest, save_snapshot
+from app.regime.run import render_backtest, save_snapshot, score_date
 from app.schemas.decision_record import RegimeState
 from app.storage.database import connect
 
@@ -117,4 +117,98 @@ def test_historical_regime_replay_ignores_future_rows() -> None:
     with pytest.raises(ValueError, match="future snapshots"):
         save_snapshot(conn, date(2026, 7, 21), first)
     assert conn.execute("SELECT COUNT(*) FROM regime_snapshots").fetchone()[0] == 2
+    conn.close()
+
+
+def _close(ticker: str, day: date, fetched_at: datetime) -> PriceBar:
+    return PriceBar(
+        ticker=ticker,
+        bar_date=day,
+        open=100,
+        high=100,
+        low=100,
+        close=100,
+        adj_close=100,
+        volume=100,
+        source="test",
+        fetched_at=fetched_at,
+    )
+
+
+AFTER_CLOSE = datetime(2026, 7, 20, 20, 30, tzinfo=UTC)
+DURING_SESSION = datetime(2026, 7, 20, 17, 0, tzinfo=UTC)
+
+
+def test_score_date_scores_bars_fetched_after_the_targets_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = connect(":memory:")
+    target = date(2026, 7, 20)
+    upsert_daily_prices(
+        conn,
+        [_close(ticker, target, AFTER_CLOSE) for ticker in ("SPY", "QQQ")]
+        + [_close("SPY", date(2026, 7, 17), AFTER_CLOSE)],
+    )
+    scored: list[tuple[int, int]] = []
+
+    def fake_score(spy: list[PriceBar], qqq: list[PriceBar]) -> RegimeScore:
+        scored.append((len(spy), len(qqq)))
+        return _score(RegimeState.GREEN, 4)
+
+    monkeypatch.setattr("app.regime.run.score_regime", fake_score)
+
+    published, _ = score_date(conn, target)
+
+    assert published == RegimeState.GREEN
+    assert scored == [(1, 1)]
+    conn.close()
+
+
+def test_score_date_rejects_a_bar_cached_while_the_session_was_trading() -> None:
+    conn = connect(":memory:")
+    target = date(2026, 7, 20)
+    upsert_daily_prices(
+        conn,
+        [_close("SPY", target, AFTER_CLOSE), _close("QQQ", target, DURING_SESSION)],
+    )
+
+    with pytest.raises(ValueError, match="stale_or_intraday_regime_bars"):
+        score_date(conn, target)
+
+    assert conn.execute("SELECT COUNT(*) FROM regime_snapshots").fetchone()[0] == 0
+    conn.close()
+
+
+def test_score_date_rejects_a_target_without_its_own_close() -> None:
+    conn = connect(":memory:")
+    upsert_daily_prices(
+        conn, [_close(ticker, date(2026, 7, 17), AFTER_CLOSE) for ticker in ("SPY", "QQQ")]
+    )
+
+    with pytest.raises(ValueError, match="stale_or_intraday_regime_bars"):
+        score_date(conn, date(2026, 7, 20))
+
+    assert conn.execute("SELECT COUNT(*) FROM regime_snapshots").fetchone()[0] == 0
+    conn.close()
+
+
+def test_a_change_confirmed_by_consecutive_sessions_publishes() -> None:
+    conn = connect(":memory:")
+    save_snapshot(conn, date(2026, 7, 16), _score(RegimeState.GREEN, 4))
+    save_snapshot(conn, date(2026, 7, 17), _score(RegimeState.RED, -4))
+
+    published = save_snapshot(conn, date(2026, 7, 20), _score(RegimeState.RED, -4))
+
+    assert published == RegimeState.RED
+    conn.close()
+
+
+def test_readings_separated_by_a_missing_session_do_not_confirm_a_change() -> None:
+    conn = connect(":memory:")
+    save_snapshot(conn, date(2026, 7, 15), _score(RegimeState.GREEN, 4))
+    save_snapshot(conn, date(2026, 7, 16), _score(RegimeState.RED, -4))
+
+    published = save_snapshot(conn, date(2026, 7, 20), _score(RegimeState.RED, -4))
+
+    assert published == RegimeState.GREEN
     conn.close()

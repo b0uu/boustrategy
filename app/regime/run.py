@@ -9,7 +9,7 @@ from app.prices.cache import get_daily_prices, refresh_ticker
 from app.regime.rules import RegimeScore, publish_regime, score_regime
 from app.schemas.decision_record import RegimeState
 from app.storage.database import connect
-from app.x.calendar import completed_through
+from app.x.calendar import completed_through, previous_session, session_close
 
 
 def _components_json(score: RegimeScore) -> str:
@@ -23,13 +23,16 @@ def _components_json(score: RegimeScore) -> str:
 
 
 def save_snapshot(conn: sqlite3.Connection, snapshot_date: date, score: RegimeScore) -> RegimeState:
-    rows = conn.execute(
-        "SELECT regime, raw_regime FROM regime_snapshots WHERE snapshot_date < ? "
-        "ORDER BY snapshot_date",
+    prior = conn.execute(
+        "SELECT snapshot_date, regime, raw_regime FROM regime_snapshots WHERE snapshot_date < ? "
+        "ORDER BY snapshot_date DESC LIMIT 1",
         (snapshot_date.isoformat(),),
-    ).fetchall()
-    previous = RegimeState(rows[-1][0]) if rows else None
-    raw_history = [RegimeState(row[1]) for row in rows[-1:]] + [score.raw_regime]
+    ).fetchone()
+    previous = RegimeState(prior[1]) if prior else None
+    # Two raw readings confirm a change only when they come from consecutive sessions; a
+    # snapshot left behind by an outage starts a new streak instead of completing an old one.
+    consecutive = prior is not None and prior[0] == previous_session(snapshot_date).isoformat()
+    raw_history = ([RegimeState(prior[2])] if consecutive else []) + [score.raw_regime]
     published = publish_regime(previous, raw_history)
     components_json = _components_json(score)
     existing = conn.execute(
@@ -64,6 +67,22 @@ def score_date(conn: sqlite3.Connection, target: date) -> tuple[RegimeState, Reg
     target = completed_through(target, datetime.now(UTC))
     spy = get_daily_prices(conn, "SPY", end=target)
     qqq = get_daily_prices(conn, "QQQ", end=target)
+    shared = {bar.bar_date for bar in spy} & {bar.bar_date for bar in qqq}
+    spy = [bar for bar in spy if bar.bar_date in shared]
+    qqq = [bar for bar in qqq if bar.bar_date in shared]
+    close = session_close(target)
+    # A snapshot is immutable once saved, so it must be scored on the target's final close: a
+    # bar cached while the session was still trading, or an older bar standing in for a failed
+    # refresh, would lock in a regime the close never produced.
+    if (
+        not spy
+        or close is None
+        or spy[-1].bar_date != target
+        or qqq[-1].bar_date != target
+        or spy[-1].fetched_at < close
+        or qqq[-1].fetched_at < close
+    ):
+        raise ValueError("stale_or_intraday_regime_bars")
     score = score_regime(spy, qqq)
     return save_snapshot(conn, target, score), score
 
@@ -134,9 +153,10 @@ def main() -> None:
     with closing(connect(args.db)) as conn:
         if args.command == "score":
             target = date.fromisoformat(args.date) if args.date else date.today()
+            completed = completed_through(target, datetime.now(UTC))
             for ticker in ("SPY", "QQQ"):
                 refresh_ticker(
-                    conn, ticker, target - timedelta(days=760), target + timedelta(days=1)
+                    conn, ticker, completed - timedelta(days=760), completed + timedelta(days=1)
                 )
             published, score = score_date(conn, target)
             print(f"regime={published.value} raw={score.raw_regime.value} score={score.score}")
