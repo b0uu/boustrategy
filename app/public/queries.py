@@ -86,6 +86,13 @@ def portfolio(
     }
 
 
+def has_compact_feed(conn: sqlite3.Connection) -> bool:
+    """Whether the store carries the compact feed column every publish since it shipped adds."""
+    return any(
+        row[1] == "feed_content" for row in conn.execute("PRAGMA table_info(public_decisions)")
+    )
+
+
 def feed(
     conn: sqlite3.Connection,
     *,
@@ -100,7 +107,12 @@ def feed(
     since: str | None = None,
     until: str | None = None,
     run_id: str | None = None,
+    compact: bool | None = None,
 ) -> dict[str, Any]:
+    """One page of the decision feed.
+
+    ``compact`` says whether the store has the compact feed column; None looks it up.
+    """
     if any(ord(char) < 32 and not char.isspace() or ord(char) == 127 for char in q):
         raise ValueError("invalid_search_control_character")
     q = " ".join(q.split())
@@ -167,9 +179,7 @@ def feed(
     ordering = "exact_ticker DESC, " if q.strip() else ""
     if q.strip():
         params.insert(0, search_ticker)
-    has_compact = any(
-        row[1] == "feed_content" for row in conn.execute("PRAGMA table_info(public_decisions)")
-    )
+    has_compact = has_compact_feed(conn) if compact is None else compact
     content_column = "feed_content" if has_compact else "content"
     rows = conn.execute(
         f"SELECT created_at, public_id, {content_column}, {rank} AS exact_ticker "
@@ -255,17 +265,20 @@ def policy_catalog(conn: sqlite3.Connection, portfolio_id: str) -> dict[str, Any
     if row is None:
         return {**metadata(conn), "status": "unavailable", "reason": "not_published"}
     payload = json.loads(row[0])
-    for rule in payload["decision_rules"]:
-        triggered = conn.execute(
-            "SELECT d.public_id, t.evaluated_at FROM public_rule_triggers t "
+    # Each rule's latest trigger by a decision still shown, in one pass over the triggers.
+    latest = {
+        rule_id: {"public_id": public_id, "created_at": evaluated_at}
+        for rule_id, public_id, evaluated_at in conn.execute(
+            "SELECT rule_id, public_id, evaluated_at FROM (SELECT t.rule_id, t.public_id, "
+            "t.evaluated_at, ROW_NUMBER() OVER (PARTITION BY t.rule_id ORDER BY "
+            "t.evaluated_at DESC, t.public_id DESC) AS rank FROM public_rule_triggers t "
             "JOIN public_decisions d ON d.public_id=t.public_id "
-            "WHERE t.portfolio_id=? AND t.rule_id=? AND d.revoked=0 AND d.withdrawn=0 "
-            "ORDER BY t.evaluated_at DESC, t.public_id DESC LIMIT 1",
-            (portfolio_id, rule["rule_id"]),
-        ).fetchone()
-        rule["last_triggered"] = (
-            {"public_id": triggered[0], "created_at": triggered[1]} if triggered else None
+            "WHERE t.portfolio_id=? AND d.revoked=0 AND d.withdrawn=0) WHERE rank=1",
+            (portfolio_id,),
         )
+    }
+    for rule in payload["decision_rules"]:
+        rule["last_triggered"] = latest.get(rule["rule_id"])
     return {**metadata(conn), "portfolio_id": portfolio_id, "status": "available", **payload}
 
 

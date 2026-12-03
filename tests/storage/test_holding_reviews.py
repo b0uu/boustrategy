@@ -4,6 +4,8 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+import pytest
+
 from app.broker.collector import collect_snapshot
 from app.schemas.live_execution import LivePortfolioSnapshot
 from app.schemas.public_authoring import ThesisReview
@@ -491,4 +493,28 @@ def test_a_5_percent_move_since_the_last_close_counts_the_same_day(tmp_path: Pat
 
     assert calm == []
     assert [item["reasons"] for item in due] == [["price_move"]]
+    conn.close()
+
+
+def test_episode_and_due_checks_read_history_without_rebuilding_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    for hours in range(3):
+        snapshot_at(
+            conn, tmp_path, MONDAY_MORNING + timedelta(hours=hours), {"NVDA": (0.1, 200, 200)}
+        )
+    latest = snapshot_at(
+        conn, tmp_path, MONDAY_MORNING + timedelta(hours=3), {"NVDA": (0.1, 200, 150)}
+    )
+
+    def rebuilt(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a stored snapshot was rebuilt")
+
+    monkeypatch.setattr(LivePortfolioSnapshot, "model_validate_json", rebuilt)
+    episodes = live_holding_episodes(conn, ACCOUNT, latest.captured_at)
+    due = holdings_due(conn, latest, latest.captured_at)
+
+    assert episodes["NVDA"]["opened_at"] == MONDAY_MORNING.isoformat()
+    assert [item["ticker"] for item in due] == ["NVDA"]
     conn.close()

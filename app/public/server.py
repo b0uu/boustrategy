@@ -37,6 +37,9 @@ def create_public_app(
         title="BouStrategy public dashboard", docs_url=None, redoc_url=None, openapi_url=None
     )
     published = Path(public_db_path)
+    # Once the store has the compact feed column every later publish keeps it, so the feed
+    # stops asking after the first time it is seen.
+    compact_feed_seen = False
     assets = Path(frontend_dir)
     api_limiter = limiter if limiter is not None else RateLimiter()
     app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
@@ -310,10 +313,13 @@ def create_public_app(
             raise HTTPException(422, "filter_times_require_timezone")
         if since and until and since >= until:
             raise HTTPException(422, "invalid_date_range")
+        nonlocal compact_feed_seen
         with open_readonly(published) as conn:
+            compact_feed_seen = compact_feed_seen or queries.has_compact_feed(conn)
             try:
                 return queries.feed(
                     conn,
+                    compact=compact_feed_seen,
                     portfolio_id=portfolio_id,
                     limit=limit,
                     cursor=cursor,

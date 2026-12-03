@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from typing import Any
 
 from app.schemas.live_execution import LivePortfolioSnapshot
@@ -61,18 +62,20 @@ def live_holding_episodes(
     and rebuy between two snapshots reads as one episode.
     """
     opened: dict[str, datetime] = {}
-    for (snapshot_json,) in conn.execute(
-        "SELECT snapshot_json FROM live_portfolio_snapshots "
-        "WHERE julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
-        (as_of.isoformat(),),
+    # Every snapshot the account ever took is read here, so only the fields an episode needs are
+    # pulled out of the stored JSON, which the snapshot schema validated when it was saved.
+    for captured_at, positions in conn.execute(
+        "SELECT json_extract(snapshot_json, '$.captured_at'), "
+        "json_extract(snapshot_json, '$.positions') FROM live_portfolio_snapshots "
+        "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
+        "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
+        (account_id, as_of.isoformat()),
     ):
-        snapshot = LivePortfolioSnapshot.model_validate_json(snapshot_json)
-        if snapshot.broker_account_fingerprint != account_id:
-            continue
+        captured = datetime.fromisoformat(captured_at)
         opened = {
-            position.ticker: opened.get(position.ticker, snapshot.captured_at)
-            for position in snapshot.positions
-            if position.market_value > 0
+            position["ticker"]: opened.get(position["ticker"], captured)
+            for position in json.loads(positions)
+            if position["market_value"] > 0
         }
     return {
         ticker: {
@@ -226,20 +229,25 @@ def holdings_due(
     session_open = datetime.combine(session_day, time(9, 30), NEW_YORK)
     returns: dict[str, list[tuple[datetime, float]]] = {}
     prices: dict[str, list[tuple[datetime, float]]] = {}
-    for (snapshot_json,) in conn.execute(
-        "SELECT snapshot_json FROM live_portfolio_snapshots "
-        "WHERE julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
-        (snapshot.captured_at.isoformat(),),
+    for captured_at, positions in conn.execute(
+        "SELECT json_extract(snapshot_json, '$.captured_at'), "
+        "json_extract(snapshot_json, '$.reporting.positions') FROM live_portfolio_snapshots "
+        "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
+        "AND json_extract(snapshot_json, '$.reporting') IS NOT NULL "
+        "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
+        (account_id, snapshot.captured_at.isoformat()),
     ):
-        earlier = LivePortfolioSnapshot.model_validate_json(snapshot_json)
-        if earlier.broker_account_fingerprint != account_id or earlier.reporting is None:
-            continue
-        for held in earlier.reporting.positions or []:
-            if held.price is not None:
-                prices.setdefault(held.ticker, []).append((earlier.captured_at, float(held.price)))
-            if held.average_cost and held.price is not None:
-                returns.setdefault(held.ticker, []).append(
-                    (earlier.captured_at, float(held.price / held.average_cost - 1) * 100)
+        captured = datetime.fromisoformat(captured_at)
+        for held in json.loads(positions) if positions else []:
+            held_price = Decimal(held["price"]) if held.get("price") is not None else None
+            held_cost = (
+                Decimal(held["average_cost"]) if held.get("average_cost") is not None else None
+            )
+            if held_price is not None:
+                prices.setdefault(held["ticker"], []).append((captured, float(held_price)))
+            if held_cost and held_price is not None:
+                returns.setdefault(held["ticker"], []).append(
+                    (captured, float(held_price / held_cost - 1) * 100)
                 )
     due = []
     for position in snapshot.positions:
