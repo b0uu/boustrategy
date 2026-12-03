@@ -39,6 +39,8 @@ def test_queries_degrade_on_empty_and_partial_databases(tmp_path: Path) -> None:
     assert "paper" not in empty_payload
     assert partial_payload["accounts"] is None
     assert partial_payload["runs"] is None
+    empty.close()
+    partial.close()
 
 
 def test_every_page_returns_200_for_empty_migrated_database(tmp_path: Path) -> None:
@@ -86,6 +88,7 @@ def test_every_page_returns_200_for_populated_database_and_escapes_content(
     assert "<td><script>" not in decisions
     assert "&lt;script&gt;" in decisions
     assert "<img>" not in triggers
+    conn.close()
 
 
 def test_dashboard_registers_only_supervised_preparation_mutation(tmp_path: Path) -> None:
@@ -200,6 +203,7 @@ def test_operator_prepare_runs_and_unlocks_reasoning_prompt(tmp_path: Path) -> N
     assert called == [date(2026, 8, 25)]
     assert "Preparation completed." in response.text
     assert "data-copy='reasoning-prompt' disabled" not in response.text
+    conn.close()
 
 
 def test_overview_tiles_link_to_detail_pages(tmp_path: Path) -> None:
@@ -230,6 +234,7 @@ def test_portfolio_shows_paper_intent_and_executions_remain_disabled(tmp_path: P
     assert "PAPER" in portfolio.text
     assert "Dashboard placement is disabled" in executions.text
     assert "data-copy='execution-prompt' disabled" in executions.text
+    conn.close()
 
 
 def test_execution_page_shows_public_profile_limits_without_credentials(tmp_path: Path) -> None:
@@ -311,6 +316,7 @@ def _insert_execution_packet(
             (datetime.now(UTC).isoformat(),),
         )
     conn.commit()
+    conn.close()
 
 
 def test_execution_prompt_is_enabled_for_current_unexecuted_packet(tmp_path: Path) -> None:

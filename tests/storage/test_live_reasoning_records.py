@@ -62,6 +62,7 @@ def test_snapshot_store_is_idempotent_and_profile_bound() -> None:
     assert get_live_portfolio_snapshot(conn, snapshot.portfolio_snapshot_id) == snapshot
     with pytest.raises(ValueError, match="profile"):
         save_live_portfolio_snapshot(conn, _snapshot("claude"), _profile())
+    conn.close()
 
 
 def test_snapshot_can_be_saved_before_profile_is_enabled() -> None:
@@ -71,6 +72,7 @@ def test_snapshot_can_be_saved_before_profile_is_enabled() -> None:
 
     assert save_live_portfolio_snapshot(conn, snapshot, profile) is True
     assert get_live_portfolio_snapshot(conn, snapshot.portfolio_snapshot_id) == snapshot
+    conn.close()
 
 
 def test_reasoning_run_store_and_terminal_transition_are_append_only() -> None:
@@ -96,6 +98,7 @@ def test_reasoning_run_store_and_terminal_transition_are_append_only() -> None:
     )
     with pytest.raises(ValueError, match="already complete"):
         complete_reasoning_run(conn, failed)
+    conn.close()
 
 
 def test_authored_run_completion_requires_exact_linked_decisions() -> None:
@@ -117,6 +120,7 @@ def test_authored_run_completion_requires_exact_linked_decisions() -> None:
     )
 
     assert complete_reasoning_run(conn, completed) == completed
+    conn.close()
 
 
 def test_optional_snapshot_reporting_enters_immutable_ledger() -> None:
@@ -141,3 +145,4 @@ def test_optional_snapshot_reporting_enters_immutable_ledger() -> None:
     assert conn.execute("SELECT COUNT(*) FROM reporting_observations").fetchone()[0] == 1
     assert not save_live_portfolio_snapshot(conn, snapshot, _profile())
     assert conn.execute("SELECT COUNT(*) FROM reporting_observations").fetchone()[0] == 1
+    conn.close()

@@ -49,6 +49,7 @@ def test_watchlist_suggestions_count_synthetic_signals(tmp_path: Path) -> None:
     assert lines.index("* NVDA \N{EM DASH} appeared in 2 captured signals") < lines.index(
         "* AMD \N{EM DASH} appeared in 1 captured signals"
     )
+    conn.close()
 
 
 def test_fomc_sync_replaces_wholesale_and_checks_coverage(tmp_path: Path) -> None:
@@ -76,6 +77,7 @@ def test_fomc_sync_replaces_wholesale_and_checks_coverage(tmp_path: Path) -> Non
     )
     with pytest.raises(FomcCoverageError):
         sync_fomc(conn, date(2028, 1, 1))
+    conn.close()
 
 
 def test_earnings_refresh_replaces_future_feed_dates_only(tmp_path: Path) -> None:
@@ -100,6 +102,7 @@ def test_earnings_refresh_replaces_future_feed_dates_only(tmp_path: Path) -> Non
     assert conn.execute(
         "SELECT event_date FROM calendar_events WHERE ticker = 'NVDA' ORDER BY event_date"
     ).fetchall() == [("2026-07-01",), ("2026-08-20",), ("2026-08-26",)]
+    conn.close()
 
 
 def test_a_broken_earnings_feed_is_named_and_keeps_the_stored_dates(tmp_path: Path) -> None:
@@ -131,6 +134,7 @@ def test_a_broken_earnings_feed_is_named_and_keeps_the_stored_dates(tmp_path: Pa
     assert conn.execute(
         "SELECT event_date FROM calendar_events WHERE ticker = 'NVDA'"
     ).fetchall() == [("2026-09-20",)]
+    conn.close()
 
 
 def test_upcoming_uses_half_open_day_window(tmp_path: Path) -> None:
@@ -147,6 +151,7 @@ def test_upcoming_uses_half_open_day_window(tmp_path: Path) -> None:
     rows = upcoming_events(conn, date(2026, 7, 20), 7)
 
     assert [row[0] for row in rows] == ["2026-07-20", "2026-07-26"]
+    conn.close()
 
 
 def test_fomc_2027_is_explicit_tentative_and_does_not_imply_2028(tmp_path: Path) -> None:

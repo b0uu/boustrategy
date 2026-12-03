@@ -63,6 +63,7 @@ def test_snapshot_recompute_is_noop_but_changed_output_crashes(tmp_path: Path) -
     assert conn.execute("SELECT COUNT(*) FROM regime_snapshots").fetchone()[0] == 1
     with pytest.raises(ValueError, match="different rules output"):
         save_snapshot(conn, target, _score(RegimeState.YELLOW, 0))
+    conn.close()
 
 
 def _bars(ticker: str, count: int) -> list[PriceBar]:
@@ -106,6 +107,7 @@ def test_backtest_renders_changes_without_writing_snapshots(
     assert f"- {start + timedelta(days=2)}: RED" in text
     assert "## Score time series" in text
     assert conn.execute("SELECT COUNT(*) FROM regime_snapshots").fetchone()[0] == 0
+    conn.close()
 
 
 def test_historical_regime_replay_ignores_future_rows() -> None:

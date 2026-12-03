@@ -32,6 +32,7 @@ def test_decision_record_round_trip():
     loaded = get_decision_record(conn, record.decision_id)
 
     assert loaded == record
+    conn.close()
 
 
 def test_saving_identical_record_twice_is_noop():
@@ -45,6 +46,7 @@ def test_saving_identical_record_twice_is_noop():
     assert first is True
     assert second is False
     assert row_count == 1
+    conn.close()
 
 
 def test_saving_conflicting_record_raises():
@@ -55,6 +57,7 @@ def test_saving_conflicting_record_raises():
 
     with pytest.raises(ValueError):
         save_decision_record(conn, conflicting)
+    conn.close()
 
 
 def test_get_missing_record_returns_none():
@@ -63,6 +66,7 @@ def test_get_missing_record_returns_none():
     loaded = get_decision_record(conn, "missing")
 
     assert loaded is None
+    conn.close()
 
 
 def test_order_intent_round_trip():
@@ -73,6 +77,7 @@ def test_order_intent_round_trip():
     loaded = get_order_intent(conn, intent.order_intent_id)
 
     assert loaded == intent
+    conn.close()
 
 
 def test_second_intent_for_same_decision_is_rejected():
@@ -83,6 +88,7 @@ def test_second_intent_for_same_decision_is_rejected():
 
     with pytest.raises(ValueError):
         save_order_intent(conn, second)
+    conn.close()
 
 
 def test_database_file_created_on_connect(tmp_path):
@@ -129,6 +135,7 @@ def test_broker_execution_requires_live_intent_and_round_trips() -> None:
     assert first is True
     assert second is False
     assert get_broker_execution_record(conn, "be_001") == record
+    conn.close()
 
 
 def _review(conn: sqlite3.Connection, intent: OrderIntent, at: datetime) -> None:
@@ -196,6 +203,7 @@ def test_broker_submission_is_bounded_by_its_review_not_the_packet_expiry() -> N
     # The fixture packet expires at 14:02; this submission follows its 14:01:30 review by 40s.
     after_expiry = _submission(intent, datetime(2026, 8, 26, 14, 2, 10, tzinfo=UTC))
     assert save_broker_execution_record(conn, after_expiry) is True
+    conn.close()
 
 
 def test_broker_execution_rejects_paper_intent() -> None:
@@ -221,6 +229,7 @@ def test_broker_execution_rejects_paper_intent() -> None:
 
     with pytest.raises(ValueError, match="is not live"):
         save_broker_execution_record(conn, record)
+    conn.close()
 
 
 def test_broker_execution_record_must_begin_submitted() -> None:
@@ -251,6 +260,7 @@ def test_broker_execution_record_must_begin_submitted() -> None:
 
     with pytest.raises(ValueError, match="must begin at SUBMITTED"):
         save_broker_execution_record(conn, record)
+    conn.close()
 
 
 def test_execution_packet_round_trips_for_matching_live_profile() -> None:
@@ -299,3 +309,4 @@ def test_execution_packet_round_trips_for_matching_live_profile() -> None:
     )
     assert save_execution_packet(conn, refreshed) is True
     assert conn.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone()[0] == 2
+    conn.close()

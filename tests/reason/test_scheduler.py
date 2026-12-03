@@ -1,5 +1,6 @@
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from threading import Barrier
@@ -65,7 +66,7 @@ def test_scheduled_restart_reuses_prepared_occurrence_and_duplicate_workers_do_n
     barrier = Barrier(2)
 
     def synchronized_due(*args: object) -> list[str]:
-        with connect(source) as db:
+        with closing(connect(source)) as db, db:
             result = record_due(db, "close", NOW)
         barrier.wait(timeout=10)
         return result

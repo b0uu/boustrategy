@@ -43,6 +43,7 @@ def test_insert_new_posts_ignores_duplicate_post_ids():
 
     assert first == 1
     assert second == 1
+    conn.close()
 
 
 def test_spend_guard_stops_fetch_before_fake_fetcher_is_called():
@@ -71,6 +72,7 @@ def test_spend_guard_stops_fetch_before_fake_fetcher_is_called():
     _cmd_fetch(conn, resolve_ids=fake_resolve, fetch_posts=fake_fetch)
 
     assert called is False
+    conn.close()
 
 
 def test_fetch_computes_since_id_numerically_not_lexicographically():
@@ -107,6 +109,7 @@ def test_fetch_computes_since_id_numerically_not_lexicographically():
     )
 
     assert received_since_ids == ["1900000000000000000"]
+    conn.close()
 
 
 def test_fetch_uses_recent_window_instead_of_stale_since_id():
@@ -133,6 +136,7 @@ def test_fetch_uses_recent_window_instead_of_stale_since_id():
     )
 
     assert received == [(None, datetime(2026, 8, 20, tzinfo=UTC))]
+    conn.close()
 
 
 def test_mark_reviewed_enforces_unreviewed_to_captured_or_skipped_only():
@@ -143,6 +147,7 @@ def test_mark_reviewed_enforces_unreviewed_to_captured_or_skipped_only():
 
     with pytest.raises(ValueError):
         mark_reviewed(conn, "1", "skipped")
+    conn.close()
 
 
 def test_context_fields_survive_insert_and_unreviewed_posts_round_trip():
@@ -164,6 +169,7 @@ def test_context_fields_survive_insert_and_unreviewed_posts_round_trip():
     assert len(fetched) == 1
     assert fetched[0].conversation_id == "100"
     assert fetched[0].reply_context == "TSMC capacity is tight this quarter"
+    conn.close()
 
 
 def test_media_items_survive_insert_and_unreviewed_posts_round_trip():
@@ -189,6 +195,7 @@ def test_media_items_survive_insert_and_unreviewed_posts_round_trip():
     assert len(fetched) == 1
     assert fetched[0].media == post.media
     assert all(isinstance(m, MediaItem) for m in fetched[0].media)
+    conn.close()
 
 
 def test_connect_migrates_post_012_schema_db_adding_media_json_column(tmp_path):
@@ -225,6 +232,7 @@ def test_connect_migrates_post_012_schema_db_adding_media_json_column(tmp_path):
         "SELECT post_id, handle, media_json FROM x_posts WHERE post_id = '1'"
     ).fetchone()
     assert row == ("1", "someone", "[]")
+    conn.close()
 
 
 def test_connect_migrates_old_schema_db_adding_context_columns(tmp_path):
@@ -259,6 +267,7 @@ def test_connect_migrates_old_schema_db_adding_context_columns(tmp_path):
         "SELECT post_id, handle, conversation_id, reply_context FROM x_posts WHERE post_id = '1'"
     ).fetchone()
     assert row == ("1", "someone", "", "")
+    conn.close()
 
 
 def test_unreviewed_thread_posts_groups_same_handle_same_conversation():
@@ -276,6 +285,7 @@ def test_unreviewed_thread_posts_groups_same_handle_same_conversation():
     thread = unreviewed_thread_posts(conn, "someone", "100", exclude_post_id="1")
 
     assert [p.post_id for p in thread] == ["2"]
+    conn.close()
 
 
 def test_fetch_records_billed_reads_including_included_tweets():
@@ -297,6 +307,7 @@ def test_fetch_records_billed_reads_including_included_tweets():
     _cmd_fetch(conn, resolve_ids=fake_resolve, fetch_posts=fake_fetch)
 
     assert reads_remaining(conn) == MAX_MONTHLY_POST_READS - 3
+    conn.close()
 
 
 def test_set_post_reads_replaces_local_estimate_with_authoritative_usage():
@@ -306,6 +317,7 @@ def test_set_post_reads_replaces_local_estimate_with_authoritative_usage():
     set_post_reads(conn, 450)
 
     assert reads_remaining(conn) == MAX_MONTHLY_POST_READS - 450
+    conn.close()
 
 
 def test_usage_sync_reconciles_reads_and_reports_x_cap(capsys):
@@ -322,6 +334,7 @@ def test_usage_sync_reconciles_reads_and_reports_x_cap(capsys):
         f"usage sync: used=450 remaining={MAX_MONTHLY_POST_READS - 450} "
         "x_project_cap=2000000 reset_day=1\n"
     )
+    conn.close()
 
 
 def test_usage_sync_accepts_provider_billing_cycle(capsys):
@@ -334,6 +347,7 @@ def test_usage_sync_accepts_provider_billing_cycle(capsys):
 
     assert reads_remaining(conn) == MAX_MONTHLY_POST_READS - 450
     assert "reset_day=15" in capsys.readouterr().out
+    conn.close()
 
 
 def test_end_to_end_fetch_stores_reply_context_readable_by_pipeline(tmp_path):
@@ -374,6 +388,7 @@ def test_end_to_end_fetch_stores_reply_context_readable_by_pipeline(tmp_path):
     assert len(posts) == 1
     assert posts[0].post_id == "42"
     assert posts[0].reply_context == "TSMC capacity is tight this quarter"
+    conn.close()
 
 
 def test_end_to_end_fetch_stores_media_readable_by_pipeline(tmp_path):
@@ -427,6 +442,7 @@ def test_end_to_end_fetch_stores_media_readable_by_pipeline(tmp_path):
             "alt_text": "capacity chart",
         }
     ]
+    conn.close()
 
 
 def _enriched_post(post_id: str = "1", handle: str = "someone") -> XPost:
@@ -452,6 +468,7 @@ def test_update_post_enrichment_writes_enrichment_columns_for_unreviewed_row():
     assert row[0] == "100"
     assert row[1] == "TSMC capacity is tight this quarter"
     assert row[2] != "[]"
+    conn.close()
 
 
 def test_update_post_enrichment_does_not_touch_reviewed_row():
@@ -467,6 +484,7 @@ def test_update_post_enrichment_does_not_touch_reviewed_row():
         "FROM x_posts WHERE post_id = '1'"
     ).fetchone()
     assert row == ("significant", "", "", "[]")
+    conn.close()
 
 
 def test_rehydrate_requests_only_empty_conversation_unreviewed_ids_and_writes_enrichment():
@@ -498,6 +516,7 @@ def test_rehydrate_requests_only_empty_conversation_unreviewed_ids_and_writes_en
     assert row1[0] == "100"
     assert row3[0] == "100"
     assert reads_remaining(conn) == MAX_MONTHLY_POST_READS - 2
+    conn.close()
 
 
 def test_rehydrate_stops_before_fetching_when_budget_exhausted():
@@ -517,6 +536,7 @@ def test_rehydrate_stops_before_fetching_when_budget_exhausted():
     _cmd_rehydrate(conn, fetch_by_ids=fake_fetch_by_ids)
 
     assert called is False
+    conn.close()
 
 
 def test_fetch_preserves_original_window_across_pages_and_failure() -> None:
@@ -567,6 +587,7 @@ def test_fetch_excludes_replies_only_for_tagged_accounts() -> None:
     _cmd_fetch(conn, resolve_ids=lambda _: {}, fetch_posts=fake_fetch)
 
     assert seen == {"quiet": True, "chatty": False}
+    conn.close()
 
 
 def test_fetch_continuation_page_keeps_excluding_replies() -> None:
@@ -585,6 +606,7 @@ def test_fetch_continuation_page_keeps_excluding_replies() -> None:
     _cmd_fetch(conn, resolve_ids=lambda _: {}, fetch_posts=fake_fetch)
 
     assert calls == [("page2", True)]
+    conn.close()
 
 
 @pytest.mark.parametrize("mutation", [record_post_reads, set_post_reads])

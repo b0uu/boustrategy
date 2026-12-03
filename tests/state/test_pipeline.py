@@ -34,6 +34,7 @@ def test_approved_buy_runs_full_chain() -> None:
 
     assert get_decision_record(conn, "dec_001") is not None
     assert get_order_intent(conn, "oi_dec_001") is not None
+    conn.close()
 
 
 def test_schema_failure_is_an_outcome_not_a_crash() -> None:
@@ -52,6 +53,7 @@ def test_schema_failure_is_an_outcome_not_a_crash() -> None:
     assert row[0] == DecisionStatus.SCHEMA_FAILED.value
     assert row[1] != ""
     assert get_decision_record(conn, "dec_001") is None
+    conn.close()
 
 
 def test_policy_rejection_stops_the_chain() -> None:
@@ -66,6 +68,7 @@ def test_policy_rejection_stops_the_chain() -> None:
     assert outcome.order_intent_id is None
     assert get_order_intent(conn, "oi_dec_001") is None
     assert get_decision_record(conn, "dec_001") is not None
+    conn.close()
 
 
 def test_non_actionable_approved_creates_no_intent() -> None:
@@ -82,6 +85,7 @@ def test_non_actionable_approved_creates_no_intent() -> None:
 
     assert outcome.final_status == DecisionStatus.POLICY_APPROVED
     assert outcome.order_intent_id is None
+    conn.close()
 
 
 def test_approved_short_watchlist_is_recorded_without_an_intent() -> None:
@@ -105,6 +109,7 @@ def test_approved_short_watchlist_is_recorded_without_an_intent() -> None:
     assert outcome.order_intent_id is None
     assert get_order_intent(conn, "oi_dec_001") is None
     assert get_decision_record(conn, "dec_001") is not None
+    conn.close()
 
 
 def test_rerun_is_idempotent() -> None:
@@ -122,6 +127,7 @@ def test_rerun_is_idempotent() -> None:
     assert record_count == 1
     assert intent_count == 1
     assert status_count == 4
+    conn.close()
 
 
 def test_rerun_returns_durable_approval_when_portfolio_context_has_changed() -> None:
@@ -139,6 +145,7 @@ def test_rerun_returns_durable_approval_when_portfolio_context_has_changed() -> 
     assert replay == first
     assert conn.execute("SELECT COUNT(*) FROM status_events").fetchone()[0] == 4
     assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0] == 1
+    conn.close()
 
 
 def test_explicit_live_profile_is_preserved_on_created_intent() -> None:
@@ -156,6 +163,7 @@ def test_explicit_live_profile_is_preserved_on_created_intent() -> None:
     assert intent is not None
     assert intent.execution_mode == ExecutionMode.LIVE
     assert intent.execution_profile_id == "codex"
+    conn.close()
 
 
 def test_future_created_at_fails_before_record_is_saved() -> None:
@@ -176,6 +184,7 @@ def test_future_created_at_fails_before_record_is_saved() -> None:
     ).fetchone()
     assert status == DecisionStatus.SCHEMA_FAILED.value
     assert detail == "created_at_cannot_be_in_future"
+    conn.close()
 
 
 def test_illegal_transition_raises() -> None:
@@ -183,6 +192,7 @@ def test_illegal_transition_raises() -> None:
 
     with pytest.raises(ValueError):
         append_status(conn, "dec_999", DecisionStatus.POLICY_APPROVED)
+    conn.close()
 
 
 def test_portfolio_context_flows_through() -> None:
@@ -198,6 +208,7 @@ def test_portfolio_context_flows_through() -> None:
 
     assert outcome.final_status == DecisionStatus.POLICY_REJECTED
     assert "max_holdings_reached" in outcome.policy_reasons
+    conn.close()
 
 
 def test_true_regime_state_flows_through() -> None:
@@ -208,6 +219,7 @@ def test_true_regime_state_flows_through() -> None:
 
     assert outcome.final_status == DecisionStatus.POLICY_REJECTED
     assert "regime_state_mismatch" in outcome.policy_reasons
+    conn.close()
 
 
 def test_replay_cannot_change_execution_scope() -> None:

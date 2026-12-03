@@ -55,6 +55,7 @@ def test_save_signal_round_trips_and_marks_post_captured():
 
     second = save_signal(conn, signal)
     assert second is False
+    conn.close()
 
 
 def test_conflicting_signal_content_under_same_entry_id_raises():
@@ -64,6 +65,7 @@ def test_conflicting_signal_content_under_same_entry_id_raises():
 
     with pytest.raises(ValueError):
         save_signal(conn, make_signal(claim="a different claim"))
+    conn.close()
 
 
 def test_captured_signal_rejects_unknown_stance_or_verdict():

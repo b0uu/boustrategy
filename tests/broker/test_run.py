@@ -1,5 +1,6 @@
 import json
 import sys
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,6 +28,7 @@ def _live_intent(db_path: Path) -> OrderIntent:
     )
     save_decision_record(conn, record)
     save_order_intent(conn, intent)
+    conn.close()
     return intent
 
 
@@ -37,7 +39,8 @@ def test_broker_cli_records_submission_and_event(
 ) -> None:
     db_path = tmp_path / "broker.db"
     intent = _live_intent(db_path)
-    save_execution_packet(connect(db_path), live_execution_packet(intent))
+    with closing(connect(db_path)) as conn:
+        save_execution_packet(conn, live_execution_packet(intent))
     record = BrokerExecutionRecord(
         broker_execution_record_id="be_001",
         order_intent_id=intent.order_intent_id,
