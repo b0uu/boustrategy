@@ -113,23 +113,27 @@ def initialize(path: str | Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.executescript(_SCHEMA)
-    conn.executescript(activity._SCHEMA)
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(public_decisions)")}
-    if "feed_content" not in columns:
+    try:
+        conn.executescript(_SCHEMA)
+        conn.executescript(activity._SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(public_decisions)")}
+        if "feed_content" not in columns:
+            conn.execute(
+                "ALTER TABLE public_decisions ADD COLUMN feed_content TEXT NOT NULL DEFAULT '{}'"
+            )
+            conn.execute("UPDATE public_decisions SET feed_content=content")
         conn.execute(
-            "ALTER TABLE public_decisions ADD COLUMN feed_content TEXT NOT NULL DEFAULT '{}'"
+            "CREATE TABLE IF NOT EXISTS public_policy "
+            "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
         )
-        conn.execute("UPDATE public_decisions SET feed_content=content")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS public_policy "
-        "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS public_short_calls "
-        "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
-    )
-    conn.commit()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS public_short_calls "
+            "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
+        )
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -1230,7 +1234,7 @@ def publish(
                         None,
                     )
                     snapshot_episode = snapshot_episodes.get(position["ticker"])
-                    stated = (
+                    latest_statement = (
                         thesis_prices(
                             source,
                             reporting_account or "",
@@ -1240,6 +1244,13 @@ def publish(
                             datetime.now(UTC),
                         )
                         if snapshot_episode and latest_live
+                        else None
+                    )
+                    # A withheld latest range publishes nothing rather than an older approved one,
+                    # which the holding has moved past.
+                    stated = (
+                        latest_statement
+                        if latest_statement and latest_statement["approved_for_publication"]
                         else None
                     )
                     for field in ("realization_price_low", "realization_price_high"):
