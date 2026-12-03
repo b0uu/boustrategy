@@ -5,16 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from app.paper.broker import STARTING_CASH, cash_balance
+from app.storage.database import table_exists as table_exists
 from app.x.posts import MAX_MONTHLY_POST_READS
-
-
-def table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-        ).fetchone()
-        is not None
-    )
 
 
 def rows(conn: sqlite3.Connection, table: str, query: str) -> list[dict[str, Any]] | None:
