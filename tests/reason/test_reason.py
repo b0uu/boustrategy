@@ -440,8 +440,10 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
         watchlist_path=watchlist,
     )
 
-    assert set(refreshed) == {"AMD", "NVDA", "QQQ", "SPY"}
-    assert refreshed["AMD"][0] == date(2026, 3, 25)
+    assert set(refreshed) == {"AMD", "NVDA", "QQQ", "SMH", "SPY"}
+    assert refreshed["AMD"][0] == date(2026, 3, 2)
+    assert refreshed["NVDA"][0] == date(2026, 3, 2)
+    assert refreshed["SMH"][0] == refreshed["SPY"][0] == date(2024, 5, 11)
     assert {end for _, end in refreshed.values()} == {date(2026, 6, 10)}
     assert result.fills_created == 1
     assert result.completed_digest_runs == ["2026-06-10-morning"]

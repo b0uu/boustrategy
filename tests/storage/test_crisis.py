@@ -44,6 +44,40 @@ def test_every_sign_of_stress_is_named(tmp_path: Path) -> None:
     conn.close()
 
 
+def test_closes_left_behind_by_a_missed_refresh_raise_no_index_crisis(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    regime(conn, "GREEN", "GREEN")
+    for day, close in (("2026-09-10", 500.0), ("2026-09-11", 480.0)):
+        close_bar(conn, "QQQ", day, close)
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)}, qqq=462.0)
+
+    assert crisis_reasons(conn, snapshot, MONDAY_MORNING) == []
+    conn.close()
+
+
+def test_closes_with_a_missing_session_between_them_are_not_a_one_day_fall(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    regime(conn, "GREEN", "GREEN")
+    for day, close in (("2026-09-16", 500.0), ("2026-09-18", 480.0)):
+        close_bar(conn, "QQQ", day, close)
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)}, qqq=480.0)
+
+    assert crisis_reasons(conn, snapshot, MONDAY_MORNING) == []
+    conn.close()
+
+
+def test_equity_from_before_an_outage_is_not_todays_baseline(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    regime(conn, "GREEN", "GREEN")
+    snapshot_at(conn, tmp_path, MONDAY_MORNING - timedelta(days=10), {"NVDA": (0.1, 200, 200)})
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 150)}, equity=95.0)
+
+    assert crisis_reasons(conn, snapshot, MONDAY_MORNING) == []
+    conn.close()
+
+
 def test_exposure_is_judged_against_the_stricter_of_the_published_and_raw_bands(
     tmp_path: Path,
 ) -> None:

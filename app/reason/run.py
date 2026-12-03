@@ -168,13 +168,14 @@ def prepare_session(
         | shorts
         | live_holdings
     )
-    default_start = on_date - timedelta(days=35)
+    # 100 calendar days cover the 60 sessions the beta to QQQ is measured over.
+    default_start = on_date - timedelta(days=100)
     refresh_starts = {
         ticker: min(default_start, pending.get(ticker, on_date) - timedelta(days=7))
         for ticker in tracked_tickers
     }
     regime_start = on_date - timedelta(days=760)
-    for ticker in ("SPY", "QQQ"):
+    for ticker in ("SPY", "QQQ", "SMH"):
         refresh_starts[ticker] = min(refresh_starts.get(ticker, on_date), regime_start)
 
     # Daily bars stop at the last completed session: a bar fetched while today still trades
