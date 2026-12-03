@@ -1142,6 +1142,7 @@ def publish(
                         source,
                         observations,
                         live_contributed_capital if portfolio["mode"] == "live" else None,
+                        live_profiles,
                     )
                 if paper_issue:
                     reporting = {

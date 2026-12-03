@@ -4,6 +4,7 @@ import calendar
 import hashlib
 import json
 import sqlite3
+from collections.abc import Collection
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -25,6 +26,7 @@ from app.schemas.reporting import (
     ReportingObservation,
     ValuationObservation,
 )
+from app.x.calendar import NEW_YORK
 
 
 def holding_episodes(
@@ -137,10 +139,14 @@ def materialize(
     conn: sqlite3.Connection,
     observations: list[ReportingObservation],
     contributed_capital: Decimal | None = None,
+    live_profiles: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     # The broker exposes no transfer history, so the maintainer reports the capital they put in.
     # While that figure is set it is the return basis for every range and chart point, replacing
     # linked returns, until the maintainer changes it.
+    if contributed_capital is not None and contributed_capital <= 0:
+        raise ValueError("contributed capital must be positive")
+
     def on_capital(value: ValuationObservation, metric: dict[str, Any]) -> dict[str, Any]:
         if contributed_capital is None:
             return metric
@@ -354,7 +360,9 @@ def materialize(
             if day != latest.occurred_at.astimezone(ZoneInfo("America/New_York")).date()
         }
         history: list[dict[str, Any]] = []
-        peak = Decimal(1)
+        # The drawdown is measured within the range: a range that opens below the contributed
+        # capital has not fallen from it inside the range.
+        peak: Decimal | None = None
         drawdown = Decimal(0)
         for value in eligible:
             if value.observation_id not in charted:
@@ -371,7 +379,7 @@ def materialize(
             )
             factor = Decimal(metric["growth_factor"]) if metric["status"] == "available" else None
             if factor is not None:
-                peak = max(peak, factor)
+                peak = factor if peak is None else max(peak, factor)
                 drawdown = min(drawdown, factor / peak - 1)
             history.append(
                 {
@@ -455,12 +463,20 @@ def materialize(
                     reason="paper_corporate_action_convention_mismatch",
                     return_percent=None,
                 )
+            # On the contributed-capital basis every range reports the return since funding,
+            # which an index's return over a shorter range does not measure against.
+            elif contributed_capital is not None and name != "All":
+                benchmark.update(
+                    status="unavailable",
+                    reason="return_since_funding_not_period_matched",
+                    return_percent=None,
+                )
             benchmarks.append(benchmark)
         ranges[name] = {
             "range": name,
             "requested_start_at": cutoff.isoformat(),
             "range_is_partial": start.occurred_at > cutoff,
-            "period_label": f"Since {start.occurred_at.date().isoformat()}",
+            "period_label": f"Since {start.occurred_at.astimezone(NEW_YORK).date().isoformat()}",
             **computed,
             "start_at": start.occurred_at.isoformat(),
             "end_at": latest.occurred_at.isoformat(),
@@ -486,12 +502,21 @@ def materialize(
     # the account's return since that trade is its return since funding. Only daily closes are
     # kept for the indexes that far back, so they start from the close of the first trade's
     # session; the first trade was placed a minute before that close.
+    profiles = sorted(live_profiles) if live_profiles is not None else None
     first_fill = (
         conn.execute(
             "SELECT MIN(occurred_at) FROM broker_execution_events "
             "WHERE status IN ('FILLED', 'PARTIALLY_FILLED')"
+            + (
+                " AND execution_profile_id IN (" + ", ".join("?" for _ in profiles) + ")"
+                if profiles is not None
+                else ""
+            ),
+            profiles or (),
         ).fetchone()[0]
-        if latest.mode == "live" and table_exists(conn, "broker_execution_events")
+        if latest.mode == "live"
+        and table_exists(conn, "broker_execution_events")
+        and profiles != []
         else None
     )
     comparison: dict[str, Any] = {
