@@ -16,14 +16,15 @@ from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.broker.collector import DEFAULT_COLLECTOR_MODEL, collect_snapshot, default_codex_home
 from app.broker.config import get_live_profile, load_live_profiles
-from app.broker.lifecycle import latest_execution_status
+from app.broker.lifecycle import append_execution_event, latest_execution_status
 from app.broker.session import BrokerSessionFailure, run_broker_session
-from app.schemas.broker_execution import BrokerExecutionStatus
-from app.schemas.live_execution import ExecutionProfile
+from app.broker.valuation import exclusive
+from app.schemas.broker_execution import BrokerExecutionEvent, BrokerExecutionStatus
+from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
 from app.schemas.order_intent import OrderIntent, OrderSide
 from app.storage.database import connect
 from app.x.calendar import (
@@ -138,21 +139,278 @@ def session_open(now: datetime) -> datetime | None:
     return datetime.combine(day, time(9, 30), NEW_YORK)
 
 
-def attempt_history(ledger: Path, since: datetime | None) -> dict[str, tuple[int, datetime]]:
-    if not ledger.is_file():
-        return {}
+def attempt_history(
+    ledger: Path, since: datetime | None, conn: sqlite3.Connection | None = None
+) -> dict[str, tuple[int, datetime]]:
+    """Attempts per intent since ``since``, and when the latest one started.
+
+    The ledger line is written only after a session ends, so a run that died mid-session is
+    known from what it left in the database instead: the execution_sessions row written
+    before launch, or a packet the session built. Either one makes the next attempt check
+    broker order history before placing, since the dead session may have placed an order.
+    """
     seen: dict[str, list[datetime]] = {}
-    for line in ledger.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-            attempted_at = datetime.fromisoformat(row["attempted_at"])
-        except (ValueError, KeyError, TypeError):
-            continue
-        if since is None or attempted_at >= since:
-            seen.setdefault(str(row.get("order_intent_id", "")), []).append(attempted_at)
+    if ledger.is_file():
+        for line in ledger.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                attempted_at = datetime.fromisoformat(row["attempted_at"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if since is None or attempted_at >= since:
+                seen.setdefault(str(row.get("order_intent_id", "")), []).append(attempted_at)
+    if conn is not None:
+        # One execution_sessions row stands for every ledger line its tick wrote, so it adds an
+        # attempt only when no ledger line shares its start.
+        for intent_id, raw in conn.execute(
+            "SELECT order_intent_id, attempted_at FROM execution_sessions"
+        ):
+            attempted_at = datetime.fromisoformat(raw)
+            if (since is None or attempted_at >= since) and attempted_at not in seen.get(
+                intent_id, []
+            ):
+                seen.setdefault(intent_id, []).append(attempted_at)
+        for intent_id, raw in conn.execute(
+            "SELECT order_intent_id, MAX(created_at) FROM live_execution_packets "
+            "GROUP BY order_intent_id"
+        ):
+            created_at = datetime.fromisoformat(raw)
+            if (since is None or created_at >= since) and intent_id not in seen:
+                seen[intent_id] = [created_at]
     return {key: (len(values), max(values)) for key, values in seen.items()}
+
+
+class ReconciledOrder(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    broker_execution_record_id: str = Field(min_length=1)
+    status: Literal["SUBMITTED", "PARTIALLY_FILLED", "FILLED", "CANCELED", "FAILED", "NOT_FOUND"]
+    occurred_at: AwareDatetime | None = None
+    detail: str = Field(default="", max_length=500)
+
+
+class ReconciliationReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    orders: list[ReconciledOrder] = Field(max_length=50)
+
+
+UNRESOLVED_STATUSES = {
+    None,
+    BrokerExecutionStatus.REVIEWED,
+    BrokerExecutionStatus.SUBMITTED,
+    BrokerExecutionStatus.PARTIALLY_FILLED,
+}
+
+
+def unresolved_broker_orders(
+    conn: sqlite3.Connection, profile: ExecutionProfile
+) -> list[dict[str, Any]]:
+    """Every recorded order of this profile, from any session, the ledger can't call finished.
+
+    A crash can commit the record and stop before its SUBMITTED event, and an order can stay
+    open past the session it was placed in, so neither the record's age nor its latest event
+    alone says the broker is done with it.
+    """
+    orders = []
+    for (
+        record_id,
+        intent_id,
+        packet_id,
+        broker_order_id,
+        ticker,
+        side,
+        submitted_at,
+    ) in conn.execute(
+        "SELECT broker_execution_record_id, order_intent_id, execution_packet_id, "
+        "broker_order_id, ticker, side, submitted_at FROM broker_execution_records "
+        "WHERE execution_profile_id = ? ORDER BY julianday(submitted_at)",
+        (profile.execution_profile_id,),
+    ):
+        status = latest_execution_status(conn, record_id)
+        if status in UNRESOLVED_STATUSES:
+            orders.append(
+                {
+                    "broker_execution_record_id": record_id,
+                    "order_intent_id": intent_id,
+                    "execution_packet_id": packet_id,
+                    "broker_order_id": broker_order_id,
+                    "ticker": ticker,
+                    "side": side,
+                    "submitted_at": submitted_at,
+                    "status": status.value if status else None,
+                }
+            )
+    return orders
+
+
+def reconcile_prompt(
+    profile: ExecutionProfile, orders: list[dict[str, Any]], *, cancel: bool
+) -> str:
+    listed = "; ".join(
+        f"record {order['broker_execution_record_id']}: broker order id "
+        f"{order['broker_order_id']}, {order['side']} {order['ticker']}, submitted "
+        f"{order['submitted_at']}"
+        for order in orders
+    )
+    action = (
+        "If an order is still open (queued, confirmed or partially filled), cancel it with "
+        "cancel_equity_order, then read its state again and report the state after the cancel. "
+        "Cancel nothing that isn't listed here. "
+        if cancel
+        else "You may only read: never place, review, cancel or modify any order. "
+    )
+    return (
+        "You are a broker order reconciler for an autonomous investment harness, launched "
+        f"unattended. Use only Robinhood account {profile.account_alias} (account fingerprint "
+        f"{profile.broker_account_fingerprint}); never print a full account number. "
+        "Call get_equity_orders for that account and find each order listed below by its "
+        f"broker order id. Orders: {listed}. "
+        + action
+        + "Report every listed order exactly once with its broker_execution_record_id and the "
+        "broker's current status: SUBMITTED for an order still queued or confirmed and not yet "
+        "filled, PARTIALLY_FILLED, FILLED, CANCELED, FAILED for rejected or failed, or "
+        "NOT_FOUND when the broker has no order with that id. Set occurred_at to the broker's "
+        "timestamp for that state when it shows one, with a timezone offset. Do not ask "
+        "questions; no human will answer. Return only the JSON object required by the schema."
+    )
+
+
+def reconcile_open_orders(
+    db_path: str | Path,
+    profile: ExecutionProfile,
+    *,
+    session: Callable[..., Any],
+    model: str,
+    codex_home: str | Path | None,
+    log_dir: Path,
+    now: datetime,
+    cancel: bool = False,
+) -> list[dict[str, Any]]:
+    """Bring every unresolved order's ledger up to what the broker reports.
+
+    Runs before any new placement, so a swap's buy sees its sale's fill and a crashed
+    session's order is known before another is considered. With ``cancel`` it also cancels
+    whatever is still open, which only the opt-in close-of-session sweep asks for.
+    """
+    with closing(connect(db_path)) as conn:
+        orders = unresolved_broker_orders(conn, profile)
+    if not orders:
+        return []
+    stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
+    kind = "cancel" if cancel else "reconcile"
+    try:
+        report: ReconciliationReport = session(
+            reconcile_prompt(profile, orders, cancel=cancel),
+            schema=ReconciliationReport,
+            model=model,
+            codex_home=codex_home or default_codex_home(),
+            sandbox="read-only",
+            timeout_seconds=300,
+            log_path=log_dir / f"{kind}-{profile.execution_profile_id}-{stamp}.log",
+            approved_tools=("cancel_equity_order",) if cancel else (),
+        )
+    except BrokerSessionFailure as error:
+        return [{kind: "failed", "session_failure": str(error), "problems": [f"{kind}_failed"]}]
+    reported = {item.broker_execution_record_id: item for item in report.orders}
+    results: list[dict[str, Any]] = []
+    with closing(connect(db_path)) as conn:
+        for order in orders:
+            record_id = order["broker_execution_record_id"]
+            result: dict[str, Any] = {kind: record_id, "ticker": order["ticker"]}
+            results.append(result)
+            item = reported.get(record_id)
+            if item is None:
+                result["problems"] = ["reconciled_order_unreported"]
+                continue
+            result["status"] = item.status
+            if item.status == "NOT_FOUND":
+                result["problems"] = ["reconciled_order_not_found"]
+                continue
+            current = latest_execution_status(conn, record_id)
+            status = BrokerExecutionStatus(item.status)
+            if status == current:
+                continue
+            latest_at = conn.execute(
+                "SELECT occurred_at FROM broker_execution_events "
+                "WHERE broker_execution_record_id = ? ORDER BY julianday(occurred_at) DESC LIMIT 1",
+                (record_id,),
+            ).fetchone()
+            floor = datetime.fromisoformat(latest_at[0]) if latest_at else now
+            submitted_at = datetime.fromisoformat(order["submitted_at"])
+            steps: list[tuple[BrokerExecutionStatus, datetime]] = []
+            # A record committed by a session that died before its SUBMITTED event still
+            # needs that event first, at the submission the record itself states.
+            if current in {None, BrokerExecutionStatus.REVIEWED} and status != (
+                BrokerExecutionStatus.CANCELED
+            ):
+                steps.append((BrokerExecutionStatus.SUBMITTED, max(submitted_at, floor)))
+                floor = max(submitted_at, floor)
+            if status != BrokerExecutionStatus.SUBMITTED or not steps:
+                steps.append((status, min(max(item.occurred_at or now, floor), max(now, floor))))
+            try:
+                for step, occurred_at in steps:
+                    append_execution_event(
+                        conn,
+                        BrokerExecutionEvent(
+                            broker_event_id=f"bev_{kind}_{record_id}_{step.value.lower()}_{stamp}",
+                            broker_execution_record_id=record_id,
+                            order_intent_id=order["order_intent_id"],
+                            execution_packet_id=order["execution_packet_id"],
+                            execution_profile_id=profile.execution_profile_id,
+                            status=step,
+                            occurred_at=occurred_at,
+                            detail=f"{kind}: {item.detail}"[:500],
+                        ),
+                    )
+            except ValueError as error:
+                result["problems"] = ["reconciled_event_rejected"]
+                result["reason"] = str(error).splitlines()[0]
+    return results
+
+
+def swap_sale_state(
+    conn: sqlite3.Connection, intent: OrderIntent, profile: ExecutionProfile
+) -> str | None:
+    """Why a swap's buy must still wait on its sale, or None when the buy may go.
+
+    The buy is funded by the sale and, for a full exit, takes the slot it frees, so only a
+    complete fill releases it: a partial fill leaves both the holding and too little cash.
+    A full exit also waits until a snapshot taken after the fill no longer holds the ticker,
+    since a holding left behind would push the account past its holdings cap.
+    """
+    sale = conn.execute(
+        "SELECT r.broker_execution_record_id, o.intent_json FROM swap_pairs s "
+        "LEFT JOIN order_intents o ON o.decision_id = s.sell_decision_id "
+        "LEFT JOIN broker_execution_records r ON r.order_intent_id = o.order_intent_id "
+        "WHERE s.buy_decision_id = ?",
+        (intent.decision_id,),
+    ).fetchone()
+    if sale is None:
+        return None
+    status = latest_execution_status(conn, sale[0]) if sale[0] else None
+    if status in {BrokerExecutionStatus.CANCELED, BrokerExecutionStatus.FAILED}:
+        return "swap_sell_failed"
+    if status != BrokerExecutionStatus.FILLED:
+        return "awaiting_swap_sale"
+    sold = OrderIntent.model_validate_json(sale[1])
+    if sold.target_weight > 0:
+        return None
+    snapshot = conn.execute(
+        "SELECT snapshot_json FROM live_portfolio_snapshots WHERE execution_profile_id = ? "
+        "AND julianday(captured_at) >= (SELECT MAX(julianday(occurred_at)) FROM "
+        "broker_execution_events WHERE broker_execution_record_id = ? AND status = 'FILLED') "
+        "ORDER BY julianday(captured_at) DESC LIMIT 1",
+        (profile.execution_profile_id, sale[0]),
+    ).fetchone()
+    if snapshot is None or any(
+        position.ticker == sold.ticker
+        for position in LivePortfolioSnapshot.model_validate_json(snapshot[0]).positions
+    ):
+        return "awaiting_swap_position_close"
+    return None
 
 
 RECOVERY_WARNING = (
@@ -240,125 +498,141 @@ def execute_pending(
     max_attempts: int = MAX_ATTEMPTS_PER_INTENT,
     min_retry_interval: timedelta = MIN_RETRY_INTERVAL,
     snapshot: Callable[[], object] | None = None,
+    cancel_stale: bool = False,
 ) -> list[dict[str, Any]]:
     if not profile.enabled:
         raise ValueError(f"execution profile {profile.execution_profile_id} is disabled")
-    started = now or datetime.now(UTC)
-    with closing(connect(db_path)) as conn:
-        pending = pending_live_intents(conn, profile, now=started)
-    # Sales go first and are never held back by the per-tick cap; it only paces buys.
-    intents = [intent for intent in pending if intent.side == OrderSide.SELL] + [
-        intent for intent in pending if intent.side == OrderSide.BUY
-    ][:max_intents]
-    results: list[dict[str, Any]] = []
     log_dir.mkdir(parents=True, exist_ok=True)
-    ledger_path = log_dir / "executions.jsonl"
-    history = attempt_history(ledger_path, session_boundary(started))
-    for intent in intents:
-        attempts, last_attempt = history.get(intent.order_intent_id, (0, None))
-        if attempts >= max_attempts:
-            results.append(
-                {"order_intent_id": intent.order_intent_id, "skipped": "attempt_cap_reached"}
-            )
-            continue
-        if last_attempt is not None and started - last_attempt < min_retry_interval:
-            results.append({"order_intent_id": intent.order_intent_id, "skipped": "retry_backoff"})
-            continue
-        # A swap's buy is sent only once its sale has filled, so it never goes out unfunded. An
-        # unfilled one waits, as does one whose sale policy rejected, and like any intent it
-        # expires at the close.
+    started = now or datetime.now(UTC)
+    # Two executors running at once would each see the other's intent as unattempted.
+    with exclusive(log_dir / f"executor-{profile.execution_profile_id}.lock") as acquired:
+        if not acquired:
+            return [{"skipped": "executor_already_running"}]
+        results = reconcile_open_orders(
+            db_path,
+            profile,
+            session=session,
+            model=model,
+            codex_home=codex_home,
+            log_dir=log_dir,
+            now=started,
+        )
         with closing(connect(db_path)) as conn:
-            sale = conn.execute(
-                "SELECT r.broker_execution_record_id FROM swap_pairs s "
-                "LEFT JOIN order_intents o ON o.decision_id = s.sell_decision_id "
-                "LEFT JOIN broker_execution_records r ON r.order_intent_id = o.order_intent_id "
-                "WHERE s.buy_decision_id = ?",
-                (intent.decision_id,),
-            ).fetchone()
-            sale_status = latest_execution_status(conn, sale[0]) if sale and sale[0] else None
-        if sale is not None and sale_status not in {
-            BrokerExecutionStatus.FILLED,
-            BrokerExecutionStatus.PARTIALLY_FILLED,
-        }:
-            results.append(
-                {
-                    "order_intent_id": intent.order_intent_id,
-                    "skipped": "swap_sell_failed"
-                    if sale_status in {BrokerExecutionStatus.CANCELED, BrokerExecutionStatus.FAILED}
-                    else "awaiting_swap_sale",
-                }
-            )
-            continue
-        for rerun in (False, True):
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-            result: dict[str, Any] = {
-                "order_intent_id": intent.order_intent_id,
-                "ticker": intent.ticker,
-                "side": intent.side.value,
-                "attempted_at": started.isoformat(),
-            }
-            with closing(connect(db_path)) as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO execution_sessions VALUES (?, ?, ?)",
-                    (intent.order_intent_id, started.isoformat(), model),
-                )
-                conn.commit()
-            try:
-                report = session(
-                    execution_prompt(intent, profile, attempts),
-                    schema=ExecutionReport,
-                    model=model,
-                    codex_home=codex_home or default_codex_home(),
-                    sandbox="workspace-write",
-                    cwd=repo_root,
-                    timeout_seconds=720,
-                    log_path=log_dir / f"execute-{intent.order_intent_id}-{stamp}.log",
-                    approved_tools=EXECUTION_TOOLS,
-                )
-            except BrokerSessionFailure as error:
-                report = None
-                result["session_failure"] = str(error)
-            with closing(connect(db_path)) as conn:
-                if report is not None:
-                    result["report"] = report.model_dump(mode="json")
-                    result["problems"] = verify_report(conn, intent, report)
-                else:
-                    row = conn.execute(
-                        "SELECT broker_order_id FROM broker_execution_records "
-                        "WHERE order_intent_id=?",
-                        (intent.order_intent_id,),
-                    ).fetchone()
-                    result["problems"] = [
-                        "session_failed_after_submission" if row else "session_failed"
-                    ]
-            with ledger_path.open("a", encoding="utf-8") as ledger:
-                ledger.write(json.dumps(result) + "\n")
-            results.append(result)
-            attempts += 1
-            # An expired packet or a stale quote says nothing about the price, only that the
-            # session was slow, so waiting a tick to retry just delays the order. One more
-            # session runs at once instead.
-            if (
-                rerun
-                or attempts >= max_attempts
-                or report is None
-                or report.outcome != "blocked"
-                or report.reason_code not in {"packet_expired", "stale_quote"}
-            ):
+            pending = pending_live_intents(conn, profile, now=started)
+            ledger_path = log_dir / "executions.jsonl"
+            history = attempt_history(ledger_path, session_boundary(started), conn)
+        # Sales go first and are never held back by the per-tick cap. The cap paces buys by the
+        # sessions they launch, so buys held back by backoff or a pending swap don't use it up.
+        intents = [intent for intent in pending if intent.side == OrderSide.SELL] + [
+            intent for intent in pending if intent.side == OrderSide.BUY
+        ]
+        launched_buys = 0
+        for intent in intents:
+            if intent.side == OrderSide.BUY and launched_buys >= max_intents:
                 break
-    # Holdings are published only from broker observations, so a fill is invisible to the
-    # public portfolio until the next snapshot. Take one now; a failure is reported, not fatal.
-    if snapshot is not None and any(
-        item.get("report", {}).get("outcome") in {"filled", "partially_filled"} for item in results
-    ):
-        try:
-            taken = snapshot()
-            results.append(
-                {"post_fill_snapshot": getattr(taken, "portfolio_snapshot_id", "recorded")}
+            attempts, last_attempt = history.get(intent.order_intent_id, (0, None))
+            if attempts >= max_attempts:
+                results.append(
+                    {"order_intent_id": intent.order_intent_id, "skipped": "attempt_cap_reached"}
+                )
+                continue
+            if last_attempt is not None and started - last_attempt < min_retry_interval:
+                results.append(
+                    {"order_intent_id": intent.order_intent_id, "skipped": "retry_backoff"}
+                )
+                continue
+            # A swap's buy is sent only once its sale has filled, so it never goes out unfunded. An
+            # unfilled one waits, as does one whose sale policy rejected, and like any intent it
+            # expires at the close.
+            with closing(connect(db_path)) as conn:
+                waiting = swap_sale_state(conn, intent, profile)
+            if waiting is not None:
+                results.append({"order_intent_id": intent.order_intent_id, "skipped": waiting})
+                continue
+            if intent.side == OrderSide.BUY:
+                launched_buys += 1
+            for rerun in (False, True):
+                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+                result: dict[str, Any] = {
+                    "order_intent_id": intent.order_intent_id,
+                    "ticker": intent.ticker,
+                    "side": intent.side.value,
+                    "attempted_at": started.isoformat(),
+                }
+                with closing(connect(db_path)) as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO execution_sessions VALUES (?, ?, ?)",
+                        (intent.order_intent_id, started.isoformat(), model),
+                    )
+                    conn.commit()
+                try:
+                    report = session(
+                        execution_prompt(intent, profile, attempts),
+                        schema=ExecutionReport,
+                        model=model,
+                        codex_home=codex_home or default_codex_home(),
+                        sandbox="workspace-write",
+                        cwd=repo_root,
+                        timeout_seconds=720,
+                        log_path=log_dir / f"execute-{intent.order_intent_id}-{stamp}.log",
+                        approved_tools=EXECUTION_TOOLS,
+                    )
+                except BrokerSessionFailure as error:
+                    report = None
+                    result["session_failure"] = str(error)
+                with closing(connect(db_path)) as conn:
+                    if report is not None:
+                        result["report"] = report.model_dump(mode="json")
+                        result["problems"] = verify_report(conn, intent, report)
+                    else:
+                        row = conn.execute(
+                            "SELECT broker_order_id FROM broker_execution_records "
+                            "WHERE order_intent_id=?",
+                            (intent.order_intent_id,),
+                        ).fetchone()
+                        result["problems"] = [
+                            "session_failed_after_submission" if row else "session_failed"
+                        ]
+                with ledger_path.open("a", encoding="utf-8") as ledger:
+                    ledger.write(json.dumps(result) + "\n")
+                results.append(result)
+                attempts += 1
+                # An expired packet or a stale quote says nothing about the price, only that the
+                # session was slow, so waiting a tick to retry just delays the order. One more
+                # session runs at once instead.
+                if (
+                    rerun
+                    or attempts >= max_attempts
+                    or report is None
+                    or report.outcome != "blocked"
+                    or report.reason_code not in {"packet_expired", "stale_quote"}
+                ):
+                    break
+        # Holdings are published only from broker observations, so a fill is invisible to the
+        # public portfolio until the next snapshot. Take one now; a failure is reported, not fatal.
+        if snapshot is not None and any(
+            item.get("report", {}).get("outcome") in {"filled", "partially_filled"}
+            for item in results
+        ):
+            try:
+                taken = snapshot()
+                results.append(
+                    {"post_fill_snapshot": getattr(taken, "portfolio_snapshot_id", "recorded")}
+                )
+            except (BrokerSessionFailure, ValueError, OSError) as error:
+                results.append({"post_fill_snapshot": "failed", "reason": type(error).__name__})
+        if cancel_stale:
+            results += reconcile_open_orders(
+                db_path,
+                profile,
+                session=session,
+                model=model,
+                codex_home=codex_home,
+                log_dir=log_dir,
+                now=datetime.now(UTC),
+                cancel=True,
             )
-        except (BrokerSessionFailure, ValueError, OSError) as error:
-            results.append({"post_fill_snapshot": "failed", "reason": type(error).__name__})
-    return results
+        return results
 
 
 def main() -> None:
@@ -376,6 +650,9 @@ def main() -> None:
     parser.add_argument(
         "--min-retry-minutes", type=float, default=MIN_RETRY_INTERVAL.total_seconds() / 60
     )
+    # Off until the maintainer has watched a live sweep: it cancels every order the ledger
+    # still shows open, which intents that expire at the close should never leave behind.
+    parser.add_argument("--cancel-stale", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.max_attempts <= 20 or not 0 <= args.min_retry_minutes <= 60:
         parser.error("--max-attempts must be 1-20 and --min-retry-minutes 0-60")
@@ -402,6 +679,7 @@ def main() -> None:
         max_attempts=args.max_attempts,
         min_retry_interval=timedelta(minutes=args.min_retry_minutes),
         snapshot=post_fill_snapshot,
+        cancel_stale=args.cancel_stale,
     )
     print(json.dumps({"executed": results}))
     if any(item.get("problems") for item in results):
