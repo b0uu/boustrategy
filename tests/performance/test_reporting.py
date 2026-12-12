@@ -466,6 +466,29 @@ def test_public_performance_uses_reporting_and_exact_benchmark_dates(tmp_path: P
     assert client.get("/api/public/v2/portfolios/live/performance?range=1D").status_code == 422
 
 
+def test_a_first_fill_republishes_the_comparison_incrementally(tmp_path: Path) -> None:
+    source, public = tmp_path / "source.db", tmp_path / "public.db"
+    conn = connect(source)
+    for observation in (valuation("start", 10, "100"), valuation("end", 12, "110"), coverage()):
+        ingest(conn, observation)
+    conn.commit()
+    publish(source, public, live_account_id=ACCOUNT, live_profiles=("codex",))
+    conn.execute(
+        "INSERT INTO broker_execution_events (broker_event_id, broker_execution_record_id, "
+        "order_intent_id, execution_packet_id, execution_profile_id, status, occurred_at, "
+        "detail, event_json) VALUES ('bev_first', 'ber_first', 'oi_first', 'ep_first', 'codex', "
+        "'FILLED', '2026-06-10T19:59:00+00:00', '', '{}')"
+    )
+    conn.commit()
+    conn.close()
+
+    publish(source, public, live_account_id=ACCOUNT, live_profiles=("codex",))
+
+    client = TestClient(create_public_app(public))
+    overview = client.get("/api/public/v2/portfolios/live/overview").json()
+    assert overview["benchmark_comparison"]["start_at"] == "2026-06-10T19:59:00+00:00"
+
+
 def test_conflicting_valuation_instant_requires_correction(tmp_path: Path) -> None:
     conn = connect(tmp_path / "source.db")
     ingest(conn, valuation("first", 10, "100"))
@@ -782,4 +805,127 @@ def test_formerly_funded_zero_balance_is_not_unfunded() -> None:
     conn = connect(":memory:")
     overview, _ = materialize(conn, [valuation("start", 10, "100"), valuation("end", 12, "0")])
     assert overview["portfolio_state"] == "zero_balance"
+    conn.close()
+
+
+def test_a_range_opening_below_contributed_capital_has_no_drawdown_until_it_falls(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    values: list[ReportingObservation] = [
+        valuation("start", 10, "95"),
+        valuation("middle", 11, "96"),
+        valuation("end", 12, "97"),
+    ]
+
+    ranges = materialize(conn, values, Decimal("100"))[1]
+
+    assert ranges["All"]["return_percent"] == "-3.000000"
+    assert ranges["All"]["observed_drawdown_percent"] == "0.000000"
+    conn.close()
+
+
+def test_a_range_opening_at_zero_measures_drawdown_from_its_first_positive_value(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    values: list[ReportingObservation] = [
+        valuation("start", 10, "0"),
+        valuation("middle", 11, "100"),
+        valuation("end", 12, "80"),
+    ]
+
+    ranges = materialize(conn, values, Decimal("100"))[1]
+
+    assert ranges["All"]["observed_drawdown_percent"] == "-20.000000"
+    conn.close()
+
+
+def test_equity_falling_to_zero_is_a_full_drawdown(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "source.db")
+    values: list[ReportingObservation] = [
+        valuation("start", 10, "100"),
+        valuation("end", 12, "0"),
+    ]
+
+    ranges = materialize(conn, values, Decimal("100"))[1]
+
+    assert ranges["All"]["observed_drawdown_percent"] == "-100.000000"
+    conn.close()
+
+
+@pytest.mark.parametrize("capital", ["0", "-5"])
+def test_contributed_capital_must_be_positive(tmp_path: Path, capital: str) -> None:
+    conn = connect(tmp_path / "source.db")
+
+    with pytest.raises(ValueError, match="contributed capital must be positive"):
+        materialize(conn, [valuation("start", 10, "100")], Decimal(capital))
+
+    conn.close()
+
+
+def test_sub_ranges_on_the_contributed_capital_basis_are_not_compared_with_indexes(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    for day, adjusted_close in (("2026-06-10", 100), ("2026-06-12", 110)):
+        conn.execute(
+            "INSERT INTO daily_prices VALUES('QQQ', ?, ?, ?, ?, ?, ?, 1000, 'test', ?)",
+            (day, *[adjusted_close] * 5, f"{day}T21:00:00+00:00"),
+        )
+
+    ranges = materialize(
+        conn, [valuation("start", 10, "100"), valuation("end", 12, "104")], Decimal("100")
+    )[1]
+
+    qqq = {name: ranges[name]["benchmarks"][0] for name in ("1M", "All")}
+    assert (qqq["1M"]["status"], qqq["1M"]["reason"]) == (
+        "unavailable",
+        "return_since_funding_not_period_matched",
+    )
+    assert (qqq["All"]["status"], qqq["All"]["return_percent"]) == ("available", "10.000000")
+    conn.close()
+
+
+def test_the_period_label_uses_the_new_york_date(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "source.db")
+    evening = valuation(
+        "evening",
+        10,
+        "100",
+        occurred_at=datetime(2026, 6, 11, 1, tzinfo=UTC),
+        recorded_at=datetime(2026, 6, 11, 1, tzinfo=UTC),
+        phase="intraday",
+        session_date=None,
+    )
+
+    ranges = materialize(conn, [evening, valuation("end", 12, "101")])[1]
+
+    assert ranges["All"]["period_label"] == "Since 2026-06-10"
+    conn.close()
+
+
+def test_the_comparison_starts_at_the_first_fill_of_a_published_profile(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "source.db")
+    for profile, filled_at in (
+        ("other", "2026-06-09T19:59:00+00:00"),
+        ("codex", "2026-06-10T19:59:00+00:00"),
+    ):
+        conn.execute(
+            "INSERT INTO broker_execution_events (broker_event_id, broker_execution_record_id, "
+            "order_intent_id, execution_packet_id, execution_profile_id, status, occurred_at, "
+            "detail, event_json) VALUES (?, 'ber', 'oi', 'ep', ?, 'FILLED', ?, '', '{}')",
+            (f"bev_{profile}", profile, filled_at),
+        )
+    values: list[ReportingObservation] = [
+        valuation("start", 10, "100"),
+        valuation("end", 11, "110"),
+        coverage(),
+    ]
+
+    scoped = materialize(conn, values, live_profiles=("codex",))[0]["benchmark_comparison"]
+    unscoped = materialize(conn, values, live_profiles=())[0]["benchmark_comparison"]
+
+    assert scoped["start_at"] == "2026-06-10T19:59:00+00:00"
+    assert (unscoped["start_at"], unscoped["reason"]) == (None, "no_recorded_trade")
     conn.close()

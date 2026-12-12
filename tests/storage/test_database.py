@@ -2,6 +2,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
 from app.storage.database import connect, schema_fingerprint, table_exists
 
 INDEXES = {
@@ -56,6 +58,26 @@ def test_a_current_database_skips_setup_and_an_older_one_is_migrated(tmp_path: P
 
     assert skipped is False
     assert "x_posts_review" in migrated_indexes
+    assert version == schema_fingerprint()
+
+
+def test_a_trigger_version_change_alone_reruns_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.storage import publication_changes
+
+    path = tmp_path / "boustrategy.db"
+    with closing(connect(path)):
+        pass
+    monkeypatch.setattr(
+        publication_changes, "TRIGGER_VERSION", publication_changes.TRIGGER_VERSION + 1
+    )
+
+    with closing(connect(path)) as migrated:
+        stored = migrated.execute("SELECT version FROM publication_trigger_version").fetchone()
+        version = migrated.execute("PRAGMA user_version").fetchone()[0]
+
+    assert stored == (publication_changes.TRIGGER_VERSION,)
     assert version == schema_fingerprint()
 
 

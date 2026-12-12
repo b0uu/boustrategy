@@ -98,9 +98,15 @@ def thesis_prices(
     """A holding's current realization range and invalidation price, and when they were set.
 
     The latest statement wins: a thesis review of this episode, or a BUY or ADD of the ticker.
+    Whether that statement was approved for publication rides along, so a public page can hold
+    back a withheld range without falling back to an older approved one.
     """
     statements = [
-        (datetime.fromisoformat(review["reviewed_at"]), review)
+        (
+            datetime.fromisoformat(review["reviewed_at"]),
+            review,
+            bool(review.get("approved_for_publication")),
+        )
         for review in (
             json.loads(row[0])
             for row in conn.execute(
@@ -112,23 +118,31 @@ def thesis_prices(
             )
         )
     ] + [
-        (datetime.fromisoformat(created_at), json.loads(record_json))
-        for record_json, created_at in conn.execute(
-            "SELECT d.record_json, o.created_at FROM decision_records d JOIN order_intents o "
-            "ON o.decision_id=d.decision_id WHERE o.execution_mode='LIVE' "
-            "AND o.execution_profile_id=? AND o.ticker=? AND d.decision IN ('BUY', 'ADD') "
-            "AND julianday(o.created_at)<=julianday(?) "
-            "AND json_extract(d.record_json, '$.realization_price_low') IS NOT NULL "
-            "ORDER BY julianday(o.created_at) DESC LIMIT 1",
-            (execution_profile_id, ticker, as_of.isoformat()),
+        (
+            datetime.fromisoformat(created_at),
+            record,
+            bool((record.get("public_narrative") or {}).get("approved_for_publication")),
+        )
+        for record, created_at in (
+            (json.loads(record_json), created_at)
+            for record_json, created_at in conn.execute(
+                "SELECT d.record_json, o.created_at FROM decision_records d JOIN order_intents o "
+                "ON o.decision_id=d.decision_id WHERE o.execution_mode='LIVE' "
+                "AND o.execution_profile_id=? AND o.ticker=? AND d.decision IN ('BUY', 'ADD') "
+                "AND julianday(o.created_at)<=julianday(?) "
+                "AND json_extract(d.record_json, '$.realization_price_low') IS NOT NULL "
+                "ORDER BY julianday(o.created_at) DESC LIMIT 1",
+                (execution_profile_id, ticker, as_of.isoformat()),
+            )
         )
     ]
     if not statements:
         return None
-    set_at, statement = max(statements, key=lambda item: item[0])
+    set_at, statement, approved = max(statements, key=lambda item: item[0])
     return {
         **{field: statement.get(field) for field in STATEMENT_FIELDS},
         "set_at": set_at.isoformat(),
+        "approved_for_publication": approved,
     }
 
 

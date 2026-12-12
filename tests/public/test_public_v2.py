@@ -635,3 +635,80 @@ def test_a_public_safe_claim_links_only_its_public_web_sources(tmp_path: Path) -
     detail = client.get(f"/api/public/v2/decisions/{item['public_id']}")
     assert detail.json()["claims"][0]["links"] == ["https://www.sec.gov/Archives/example-8k.htm"]
     assert "PRIVATE_SOURCE_ID" not in detail.text and "api_key" not in detail.text
+
+
+def test_an_approved_short_call_republishes_the_short_list_incrementally(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from tests.storage.test_short_watchlist import paper_context, short_call
+
+    source, public = tmp_path / "source.db", tmp_path / "public.db"
+    seed(source, 1)
+    publish(source, public)
+    conn = connect(source)
+    process_decision(
+        conn,
+        short_call("paper-short", "SHORT_WATCHLIST", 1, 120.0),
+        paper_context(conn),
+        received_at=datetime(2026, 9, 30, tzinfo=UTC),
+    )
+    conn.close()
+
+    publish(source, public)
+    shorts = TestClient(create_public_app(public)).get("/api/public/v2/portfolios/paper/shorts")
+
+    assert [item["ticker"] for item in shorts.json()["items"]] == ["NVDA"]
+
+
+def test_triggers_from_an_older_version_are_replaced_and_every_section_marked_changed(
+    tmp_path: Path,
+) -> None:
+    from app.storage.publication_changes import TRIGGER_VERSION, initialize_changes
+
+    path = tmp_path / "source.db"
+    conn = connect(path)
+    conn.execute("DROP TRIGGER publish_x_triage_insert")
+    conn.execute("DROP TRIGGER publish_decision_records_insert")
+    conn.execute(
+        "CREATE TRIGGER publish_decision_records_insert AFTER INSERT ON decision_records "
+        "BEGIN UPDATE publication_changes SET details=details+1 WHERE singleton=1; END"
+    )
+    conn.execute("DELETE FROM publication_trigger_version")
+    conn.execute("UPDATE publication_changes SET details=5, performance=7, activity=9")
+    conn.commit()
+
+    initialize_changes(conn)
+
+    triggers = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'"))
+    assert "publish_x_triage_insert" in triggers
+    assert "performance=performance+1" in triggers["publish_decision_records_insert"]
+    assert conn.execute(
+        "SELECT details, performance, activity FROM publication_changes"
+    ).fetchone() == (6, 8, 10)
+    assert conn.execute("SELECT details_revision FROM publication_rebuild").fetchone() == (6,)
+    assert conn.execute("SELECT version FROM publication_trigger_version").fetchone() == (
+        TRIGGER_VERSION,
+    )
+    conn.close()
+
+
+def test_a_triage_row_marks_its_runs_activity_changed(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "source.db")
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute(
+        "INSERT INTO runtime_attempts (attempt_id, public_id, run_id, attempt_number, fence, "
+        "status, stage, model, started_at, heartbeat_at) VALUES ('attempt-1', 'public-1', "
+        "'run-1', 1, 1, 'running', 'review', 'model', '2026-09-30', '2026-09-30')"
+    )
+    conn.execute("DELETE FROM publication_activity_changes")
+    conn.commit()
+
+    conn.execute(
+        "INSERT INTO x_triage VALUES ('post-1', 'NVDA', 'account', 0, 'note', 'attempt-1', "
+        "'2026-09-30')"
+    )
+
+    assert conn.execute("SELECT kind, source_id FROM publication_activity_changes").fetchall() == [
+        ("runtime", "run-1")
+    ]
+    conn.close()

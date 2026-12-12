@@ -447,15 +447,15 @@ CREATE INDEX IF NOT EXISTS snapshots_profile_time
 """
 
 # Bump for a migration that lives only in code; changes to the DDL above, the added columns,
-# or the publication change sections alter the fingerprint on their own.
+# the publication change sections or their trigger version alter the fingerprint on their own.
 SCHEMA_REVISION = 1
 
 
 def schema_fingerprint() -> int:
     """The user_version an up-to-date database carries: nonzero, and within SQLite's int32."""
-    from app.storage.publication_changes import _TABLE_SECTIONS
+    from app.storage.publication_changes import _TABLE_SECTIONS, TRIGGER_VERSION
 
-    text = repr((SCHEMA_REVISION, _SCHEMA, _COLUMNS, _INDEXES, _TABLE_SECTIONS))
+    text = repr((SCHEMA_REVISION, _SCHEMA, _COLUMNS, _INDEXES, _TABLE_SECTIONS, TRIGGER_VERSION))
     return zlib.crc32(text.encode("utf-8")) % 0x7FFFFFFF + 1
 
 

@@ -113,23 +113,27 @@ def initialize(path: str | Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.executescript(_SCHEMA)
-    conn.executescript(activity._SCHEMA)
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(public_decisions)")}
-    if "feed_content" not in columns:
+    try:
+        conn.executescript(_SCHEMA)
+        conn.executescript(activity._SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(public_decisions)")}
+        if "feed_content" not in columns:
+            conn.execute(
+                "ALTER TABLE public_decisions ADD COLUMN feed_content TEXT NOT NULL DEFAULT '{}'"
+            )
+            conn.execute("UPDATE public_decisions SET feed_content=content")
         conn.execute(
-            "ALTER TABLE public_decisions ADD COLUMN feed_content TEXT NOT NULL DEFAULT '{}'"
+            "CREATE TABLE IF NOT EXISTS public_policy "
+            "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
         )
-        conn.execute("UPDATE public_decisions SET feed_content=content")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS public_policy "
-        "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS public_short_calls "
-        "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
-    )
-    conn.commit()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS public_short_calls "
+            "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
+        )
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -233,7 +237,7 @@ def publish(
             ).hexdigest()
             checkpoint = json.dumps(
                 {
-                    "version": 16,
+                    "version": 17,
                     "accounting_clock": accounting_clock,
                     "identity": identity,
                     "changes": changes,
@@ -1138,6 +1142,7 @@ def publish(
                         source,
                         observations,
                         live_contributed_capital if portfolio["mode"] == "live" else None,
+                        live_profiles,
                     )
                 if paper_issue:
                     reporting = {
@@ -1230,7 +1235,7 @@ def publish(
                         None,
                     )
                     snapshot_episode = snapshot_episodes.get(position["ticker"])
-                    stated = (
+                    latest_statement = (
                         thesis_prices(
                             source,
                             reporting_account or "",
@@ -1240,6 +1245,13 @@ def publish(
                             datetime.now(UTC),
                         )
                         if snapshot_episode and latest_live
+                        else None
+                    )
+                    # A withheld latest range publishes nothing rather than an older approved one,
+                    # which the holding has moved past.
+                    stated = (
+                        latest_statement
+                        if latest_statement and latest_statement["approved_for_publication"]
                         else None
                     )
                     for field in ("realization_price_low", "realization_price_high"):
@@ -1331,10 +1343,9 @@ def publish(
                     for call in short_call_report(
                         source,
                         "LIVE" if portfolio["mode"] == "live" else "PAPER",
-                        live_profiles[0]
-                        if portfolio["mode"] == "live" and len(live_profiles) == 1
-                        else None,
+                        None,
                         published_at.astimezone(NEW_YORK).date(),
+                        live_profiles if portfolio["mode"] == "live" else None,
                     )
                 ]
                 target.execute(
@@ -1368,6 +1379,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.watch is not None and not 0.1 <= args.watch <= 60:
         parser.error("--watch must be 0.1 through 60 seconds")
+    if args.live_contributed_capital is not None and args.live_contributed_capital <= 0:
+        parser.error("--live-contributed-capital must be positive")
     if Path(args.source).resolve() == Path(args.public_db).resolve():
         raise ValueError("public store must be separate from source")
     if not Path(args.source).is_file():

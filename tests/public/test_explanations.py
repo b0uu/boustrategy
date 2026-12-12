@@ -800,3 +800,65 @@ def test_feed_follows_a_store_upgraded_to_the_compact_schema(tmp_path: Path) -> 
 
     assert upgraded.status_code == 200
     assert "public_run_id" in upgraded.json()["items"][0]
+
+
+def test_a_withheld_latest_range_does_not_resurrect_an_older_approved_one(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    from app.schemas.public_authoring import ThesisReview
+    from app.storage.holding_reviews import live_holding_episodes
+    from app.storage.public_records import save_thesis_review
+    from tests.storage.test_holding_reviews import ACCOUNT, MONDAY_MORNING, snapshot_at
+
+    source, public = tmp_path / "source.db", tmp_path / "public.db"
+    conn = connect(source)
+    snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 230)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    for review_id, minutes, approved, low in (
+        ("approved-review", 10, True, 276.0),
+        ("withheld-review", 20, False, 290.0),
+    ):
+        reviewed = MONDAY_MORNING + timedelta(minutes=minutes)
+        save_thesis_review(
+            conn,
+            ThesisReview(
+                review_id=review_id,
+                mode="live",
+                account_id=ACCOUNT,
+                episode_id=episode,
+                ticker="NVDA",
+                reviewed_at=reviewed,
+                recorded_at=reviewed,
+                author="operator",
+                state="intact",
+                summary="Data-center demand still outruns supply.",
+                approved_for_publication=approved,
+                review_reasons=["scheduled_review"],
+                realization_price_low=low,
+                realization_price_high=320.0,
+                invalidation_price=180.0,
+                range_basis="WITHHELD_BASIS" if not approved else "approved basis",
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    publish(source, public, live_profiles=("codex",))
+    positions = TestClient(create_public_app(public)).get(
+        "/api/public/v2/portfolios/live/positions"
+    )
+
+    item = positions.json()["items"][0]
+    assert [
+        item[field]
+        for field in (
+            "realization_price_low",
+            "realization_price_high",
+            "invalidation_price",
+            "range_basis",
+            "upside_to_fully_priced_percent",
+        )
+    ] == [None, None, None, None, None]
+    assert "WITHHELD_BASIS" not in positions.text
