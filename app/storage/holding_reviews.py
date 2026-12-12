@@ -223,22 +223,29 @@ def holdings_due(
     triage.
     """
     account_id = snapshot.broker_account_fingerprint
-    episodes = live_holding_episodes(conn, account_id, snapshot.captured_at)
     point = latest_review_point(prepared_at)
     session_day = prepared_at.astimezone(NEW_YORK).date()
     session_open = datetime.combine(session_day, time(9, 30), NEW_YORK)
     returns: dict[str, list[tuple[datetime, float]]] = {}
     prices: dict[str, list[tuple[datetime, float]]] = {}
-    for captured_at, positions in conn.execute(
+    # One pass over the account's snapshot history yields both the episodes, opened as
+    # live_holding_episodes opens them, and the price and return series.
+    opened: dict[str, datetime] = {}
+    for captured_at, positions, reported in conn.execute(
         "SELECT json_extract(snapshot_json, '$.captured_at'), "
+        "json_extract(snapshot_json, '$.positions'), "
         "json_extract(snapshot_json, '$.reporting.positions') FROM live_portfolio_snapshots "
         "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
-        "AND json_extract(snapshot_json, '$.reporting') IS NOT NULL "
         "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
         (account_id, snapshot.captured_at.isoformat()),
     ):
         captured = datetime.fromisoformat(captured_at)
-        for held in json.loads(positions) if positions else []:
+        opened = {
+            position["ticker"]: opened.get(position["ticker"], captured)
+            for position in json.loads(positions)
+            if position["market_value"] > 0
+        }
+        for held in json.loads(reported) if reported else []:
             held_price = Decimal(held["price"]) if held.get("price") is not None else None
             held_cost = (
                 Decimal(held["average_cost"]) if held.get("average_cost") is not None else None
@@ -252,8 +259,12 @@ def holdings_due(
     due = []
     for position in snapshot.positions:
         ticker = position.ticker
-        episode = episodes[ticker]
-        opened_at = datetime.fromisoformat(episode["opened_at"])
+        opened_at = opened[ticker]
+        episode = {
+            "episode_id": f"live:{account_id}:{ticker}:{opened_at.isoformat()}",
+            "ticker": ticker,
+            "opened_at": opened_at.isoformat(),
+        }
         reviews = [
             json.loads(row[0])
             for row in conn.execute(

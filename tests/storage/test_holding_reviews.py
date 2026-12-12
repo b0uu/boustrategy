@@ -512,9 +512,13 @@ def test_episode_and_due_checks_read_history_without_rebuilding_snapshots(
         raise AssertionError("a stored snapshot was rebuilt")
 
     monkeypatch.setattr(LivePortfolioSnapshot, "model_validate_json", rebuilt)
+    statements: list[str] = []
     episodes = live_holding_episodes(conn, ACCOUNT, latest.captured_at)
+    conn.set_trace_callback(statements.append)
     due = holdings_due(conn, latest, latest.captured_at)
+    conn.set_trace_callback(None)
 
     assert episodes["NVDA"]["opened_at"] == MONDAY_MORNING.isoformat()
     assert [item["ticker"] for item in due] == ["NVDA"]
+    assert sum("FROM live_portfolio_snapshots" in sql for sql in statements) == 1
     conn.close()
