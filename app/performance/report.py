@@ -378,8 +378,10 @@ def materialize(
                 },
             )
             factor = Decimal(metric["growth_factor"]) if metric["status"] == "available" else None
-            if factor is not None:
+            # A range that opens at zero equity has nothing to fall from until it holds value.
+            if factor is not None and factor > 0:
                 peak = factor if peak is None else max(peak, factor)
+            if factor is not None and peak is not None:
                 drawdown = min(drawdown, factor / peak - 1)
             history.append(
                 {

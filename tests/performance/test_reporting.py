@@ -802,6 +802,35 @@ def test_a_range_opening_below_contributed_capital_has_no_drawdown_until_it_fall
     conn.close()
 
 
+def test_a_range_opening_at_zero_measures_drawdown_from_its_first_positive_value(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    values: list[ReportingObservation] = [
+        valuation("start", 10, "0"),
+        valuation("middle", 11, "100"),
+        valuation("end", 12, "80"),
+    ]
+
+    ranges = materialize(conn, values, Decimal("100"))[1]
+
+    assert ranges["All"]["observed_drawdown_percent"] == "-20.000000"
+    conn.close()
+
+
+def test_equity_falling_to_zero_is_a_full_drawdown(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "source.db")
+    values: list[ReportingObservation] = [
+        valuation("start", 10, "100"),
+        valuation("end", 12, "0"),
+    ]
+
+    ranges = materialize(conn, values, Decimal("100"))[1]
+
+    assert ranges["All"]["observed_drawdown_percent"] == "-100.000000"
+    conn.close()
+
+
 @pytest.mark.parametrize("capital", ["0", "-5"])
 def test_contributed_capital_must_be_positive(tmp_path: Path, capital: str) -> None:
     conn = connect(tmp_path / "source.db")
