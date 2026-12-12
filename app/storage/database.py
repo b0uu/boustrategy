@@ -1,4 +1,5 @@
 import sqlite3
+import zlib
 from pathlib import Path
 
 _SCHEMA = """
@@ -397,73 +398,98 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
+# Columns added after a table first shipped; the live database predates them, and the
+# additive ALTER TABLE keeps existing rows intact.
+_COLUMNS: dict[str, dict[str, str]] = {
+    # Empty-string context is correct for posts fetched before this migration: context is never
+    # backfilled.
+    "x_posts": {
+        "conversation_id": "TEXT NOT NULL DEFAULT ''",
+        "reply_context": "TEXT NOT NULL DEFAULT ''",
+        "media_json": "TEXT NOT NULL DEFAULT '[]'",
+    },
+    "order_intents": {
+        "execution_mode": "TEXT NOT NULL DEFAULT 'PAPER'",
+        "execution_profile_id": "TEXT NOT NULL DEFAULT ''",
+    },
+    "broker_execution_records": {
+        "execution_packet_id": "TEXT NOT NULL DEFAULT ''",
+        "execution_profile_id": "TEXT NOT NULL DEFAULT ''",
+        "account_alias": "TEXT NOT NULL DEFAULT ''",
+    },
+    "broker_execution_events": {
+        "execution_packet_id": "TEXT NOT NULL DEFAULT ''",
+        "execution_profile_id": "TEXT NOT NULL DEFAULT ''",
+    },
+    "reasoning_run_decisions": {"submission_snapshot_id": "TEXT NOT NULL DEFAULT ''"},
+    "x_route_decisions": {"tickers": "TEXT NOT NULL DEFAULT '[]'"},
+    # Stamped by the digester wrapper from its own settings; NULL on notes written before.
+    "x_digest_notes": {"model": "TEXT", "reasoning_effort": "TEXT"},
+    "paper_fills": {"simulation_version": "TEXT NOT NULL DEFAULT 'legacy_close_v1'"},
+    "decision_records": {"runtime_attempt_id": "TEXT NOT NULL DEFAULT ''"},
+    # The input a due review last waited on ("digest", "intake", or "intake_size" when the
+    # assembled intake was over the prompt limit). It outlives the grace_expired reason that
+    # replaces it, so a skipped review can say what it waited for; NULL means no scheduler tick
+    # saw the occurrence while it was due.
+    "schedule_occurrences": {"waited_on": "TEXT"},
+}
+
+# Created after the added columns, which some of them index on older databases.
+_INDEXES = """
+CREATE INDEX IF NOT EXISTS status_events_subject
+    ON status_events(subject_type, subject_id, event_id);
+CREATE INDEX IF NOT EXISTS broker_events_intent ON broker_execution_events(order_intent_id);
+CREATE INDEX IF NOT EXISTS execution_packets_intent
+    ON live_execution_packets(order_intent_id, execution_profile_id);
+CREATE INDEX IF NOT EXISTS x_posts_review ON x_posts(review_status, posted_at);
+CREATE INDEX IF NOT EXISTS snapshots_profile_time
+    ON live_portfolio_snapshots(execution_profile_id, captured_at);
+"""
+
+# Bump for a migration that lives only in code; changes to the DDL above, the added columns,
+# the publication change sections or their trigger version alter the fingerprint on their own.
+SCHEMA_REVISION = 1
+
+
+def schema_fingerprint() -> int:
+    """The user_version an up-to-date database carries: nonzero, and within SQLite's int32."""
+    from app.storage.publication_changes import _TABLE_SECTIONS, TRIGGER_VERSION
+
+    text = repr((SCHEMA_REVISION, _SCHEMA, _COLUMNS, _INDEXES, _TABLE_SECTIONS, TRIGGER_VERSION))
+    return zlib.crc32(text.encode("utf-8")) % 0x7FFFFFFF + 1
+
+
+def table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        is not None
+    )
+
+
 def connect(db_path: str | Path, *, wal: bool = False) -> sqlite3.Connection:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    # The scheduler, the publisher, the executor and reviews share one file; a writer waits for
+    # another's transaction instead of failing at the first lock.
+    conn = sqlite3.connect(db_path, timeout=30.0)
     try:
+        conn.execute("PRAGMA busy_timeout = 30000")
         if wal:
             conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
+        fingerprint = schema_fingerprint()
+        if conn.execute("PRAGMA user_version").fetchone()[0] == fingerprint:
+            return conn
         conn.executescript(_SCHEMA)
-        # Live trial database predates these columns; additive ALTER TABLE keeps
-        # existing rows intact (they get empty-string context, which is correct —
-        # we never backfill context for posts fetched before this migration).
-        _ensure_columns(
-            conn,
-            "x_posts",
-            {
-                "conversation_id": "TEXT NOT NULL DEFAULT ''",
-                "reply_context": "TEXT NOT NULL DEFAULT ''",
-                "media_json": "TEXT NOT NULL DEFAULT '[]'",
-            },
-        )
-        _ensure_columns(
-            conn,
-            "order_intents",
-            {
-                "execution_mode": "TEXT NOT NULL DEFAULT 'PAPER'",
-                "execution_profile_id": "TEXT NOT NULL DEFAULT ''",
-            },
-        )
-        _ensure_columns(
-            conn,
-            "broker_execution_records",
-            {
-                "execution_packet_id": "TEXT NOT NULL DEFAULT ''",
-                "execution_profile_id": "TEXT NOT NULL DEFAULT ''",
-                "account_alias": "TEXT NOT NULL DEFAULT ''",
-            },
-        )
-        _ensure_columns(
-            conn,
-            "broker_execution_events",
-            {
-                "execution_packet_id": "TEXT NOT NULL DEFAULT ''",
-                "execution_profile_id": "TEXT NOT NULL DEFAULT ''",
-            },
-        )
-        _ensure_columns(
-            conn,
-            "reasoning_run_decisions",
-            {"submission_snapshot_id": "TEXT NOT NULL DEFAULT ''"},
-        )
-        _ensure_columns(conn, "x_route_decisions", {"tickers": "TEXT NOT NULL DEFAULT '[]'"})
-        # Stamped by the digester wrapper from its own settings; NULL on notes written before.
-        _ensure_columns(conn, "x_digest_notes", {"model": "TEXT", "reasoning_effort": "TEXT"})
-        _ensure_columns(
-            conn, "paper_fills", {"simulation_version": "TEXT NOT NULL DEFAULT 'legacy_close_v1'"}
-        )
-        _ensure_columns(
-            conn, "decision_records", {"runtime_attempt_id": "TEXT NOT NULL DEFAULT ''"}
-        )
-        # The input a due review last waited on ("digest", "intake", or "intake_size" when the
-        # assembled intake was over the prompt limit). It outlives the
-        # grace_expired reason that replaces it, so a skipped review can say what it waited for;
-        # NULL means no scheduler tick saw the occurrence while it was due.
-        _ensure_columns(conn, "schedule_occurrences", {"waited_on": "TEXT"})
+        for table, columns in _COLUMNS.items():
+            _ensure_columns(conn, table, columns)
+        conn.executescript(_INDEXES)
         from app.storage.publication_changes import initialize_changes
 
         initialize_changes(conn)
+        conn.execute(f"PRAGMA user_version = {fingerprint}")
         conn.commit()
     except BaseException:
         conn.close()

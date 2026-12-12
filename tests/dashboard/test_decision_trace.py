@@ -90,6 +90,7 @@ def test_decision_feed_links_to_full_real_data_trace_and_escapes_content(
     assert "<script>alert('initial')</script>" not in trace.text
     assert "<img src=x" not in trace.text
     assert "&lt;b&gt;five percent&lt;/b&gt;" in trace.text
+    conn.close()
 
 
 def test_decision_trace_returns_404_for_unknown_record(tmp_path: Path) -> None:
@@ -196,3 +197,4 @@ def test_decision_trace_and_execution_ledger_never_render_raw_sensitive_json(
     for sensitive in [*sensitive_values.values(), "RAW_EVENT_DETAIL_SECRET"]:
         assert sensitive not in trace.text
         assert sensitive not in ledger.text
+    conn.close()

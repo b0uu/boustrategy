@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import UTC, date, datetime
 
 import pytest
@@ -48,13 +49,15 @@ def test_live_context_isolates_profile_quotas_and_positions() -> None:
     assert claude_context.buy_add_trades_today == 1
     assert codex_context.primary_theme_weights == {"chips": 0.2}
     assert claude_context.primary_theme_weights == {"cloud": 0.3}
+    conn.close()
 
 
 def test_live_context_fails_closed_for_unknown_holding() -> None:
     snapshot = _snapshot("codex", [{"ticker": "NVDA", "market_value": 20, "primary_theme_id": ""}])
 
     with pytest.raises(ValueError, match="missing primary theme"):
-        live_portfolio_context(connect(":memory:"), snapshot, date(2026, 8, 27))
+        with closing(connect(":memory:")) as conn:
+            live_portfolio_context(conn, snapshot, date(2026, 8, 27))
 
 
 def test_live_context_rejects_position_value_above_equity() -> None:
@@ -63,4 +66,5 @@ def test_live_context_rejects_position_value_above_equity() -> None:
     )
 
     with pytest.raises(ValueError, match="exceeds account equity"):
-        live_portfolio_context(connect(":memory:"), snapshot, date(2026, 8, 27))
+        with closing(connect(":memory:")) as conn:
+            live_portfolio_context(conn, snapshot, date(2026, 8, 27))

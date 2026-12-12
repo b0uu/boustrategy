@@ -1,14 +1,15 @@
 """Whether the market is in the kind of stress that changes how reviews and exits work."""
 
 import sqlite3
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from app.schemas.live_execution import LivePortfolioSnapshot
-from app.x.calendar import NEW_YORK
+from app.x.calendar import NEW_YORK, CalendarCoverageError, is_session, previous_session
 
 CRISIS_DROP = -0.03
 MARKET_INDEXES = ("SPY", "QQQ")
+PRIOR_EQUITY_MAX_AGE = timedelta(days=7)
 
 
 def crisis_reasons(
@@ -21,26 +22,51 @@ def crisis_reasons(
     two agreeing closes, still says GREEN.
     """
     today = as_of.astimezone(NEW_YORK).date()
+    is_session(today)
+    # Past this check only the calendar's first covered sessions can lack a predecessor; there
+    # the index checks that need consecutive sessions are skipped and the equity check stands.
+    try:
+        last_session: date | None = previous_session(today)
+    except CalendarCoverageError:
+        last_session = None
+    try:
+        session_before = previous_session(last_session) if last_session else None
+    except CalendarCoverageError:
+        session_before = None
     reasons = []
     for index in MARKET_INDEXES:
-        closes = [
-            close
-            for (close,) in conn.execute(
-                "SELECT close FROM daily_prices WHERE ticker=? AND bar_date<? "
-                "ORDER BY bar_date DESC LIMIT 2",
-                (index, today.isoformat()),
-            )
-        ]
-        if len(closes) == 2 and closes[0] / closes[1] - 1 <= CRISIS_DROP:
+        bars = conn.execute(
+            "SELECT bar_date, close FROM daily_prices WHERE ticker=? AND bar_date<? "
+            "ORDER BY bar_date DESC LIMIT 2",
+            (index, today.isoformat()),
+        ).fetchall()
+        # A missed refresh leaves older closes behind; measured against them, a drop spread over
+        # several sessions would read as one day's fall.
+        if last_session is None or not bars or bars[0][0] != last_session.isoformat():
+            continue
+        closes = [close for _, close in bars]
+        if (
+            len(bars) == 2
+            and session_before is not None
+            and bars[1][0] == session_before.isoformat()
+            and closes[0] / closes[1] - 1 <= CRISIS_DROP
+        ):
             reasons.append(f"{index.lower()}_fell_3_percent_at_the_last_close")
         price = snapshot.index_prices.get(index)
         if closes and price is not None and price / closes[0] - 1 <= CRISIS_DROP:
             reasons.append(f"{index.lower()}_down_3_percent_today")
     session_open = datetime.combine(today, time(9, 30), NEW_YORK)
+    # After an outage the last snapshot before today's open can be weeks old, and a fall since
+    # then is not a fall today.
     prior = conn.execute(
         "SELECT account_equity FROM live_portfolio_snapshots WHERE execution_profile_id=? "
-        "AND julianday(captured_at)<julianday(?) ORDER BY julianday(captured_at) DESC LIMIT 1",
-        (snapshot.execution_profile_id, session_open.isoformat()),
+        "AND julianday(captured_at)<julianday(?) AND julianday(captured_at)>=julianday(?) "
+        "ORDER BY julianday(captured_at) DESC LIMIT 1",
+        (
+            snapshot.execution_profile_id,
+            session_open.isoformat(),
+            (session_open - PRIOR_EQUITY_MAX_AGE).isoformat(),
+        ),
     ).fetchone()
     if (
         prior

@@ -28,6 +28,7 @@ def test_events_refresh_unions_watchlist_and_position_tickers(
     events_run.main()
 
     assert refreshed == ["HELD", "WATCH"]
+    conn.close()
 
 
 def test_trigger_evaluation_unions_watchlist_and_position_tickers(
@@ -60,3 +61,4 @@ def test_trigger_evaluation_unions_watchlist_and_position_tickers(
 
     assert refreshed == ["HELD", "WATCH"]
     assert evaluated == ["HELD", "WATCH"]
+    conn.close()

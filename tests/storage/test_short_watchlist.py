@@ -127,6 +127,7 @@ def test_history_dates_each_declaration_and_removal() -> None:
     assert first.removal_decision_id == "r1"
     assert [item.decision_id for item in second.declarations] == ["s3"]
     assert second.removed_at is None
+    conn.close()
 
 
 def test_a_due_short_call_must_be_answered_before_the_review_is_accepted(tmp_path: Path) -> None:
@@ -186,6 +187,7 @@ def test_report_scores_a_removed_call_at_its_removal_and_an_open_one_at_the_last
     assert nvda["decision_ids"] == ["s1", "r1"]
     assert (amd["status"], amd["short_return_percent"], amd["days_listed"]) == ("open", 10.8911, 2)
     assert (amd["end_price"], amd["ended_at"], amd["due"]) == (90.0, "2026-09-09", [])
+    conn.close()
 
 
 def test_history_skips_rejected_removals_and_keeps_modes_apart() -> None:
@@ -209,3 +211,55 @@ def test_history_skips_rejected_removals_and_keeps_modes_apart() -> None:
     assert short_watchlist_history(conn, "PAPER") == []
     assert [call.ticker for call in short_watchlist_history(conn, "LIVE", "codex")] == ["NVDA"]
     assert short_watchlist_history(conn, "LIVE", "other") == []
+
+
+def test_two_live_profiles_shorting_one_ticker_keep_separate_calls() -> None:
+    conn = connect(":memory:")
+    for decision_id, decision, day, profile in (
+        ("codex-short", "SHORT_WATCHLIST", 1, "codex"),
+        ("other-short", "SHORT_WATCHLIST", 2, "other"),
+        ("codex-cover", "SHORT_WATCHLIST_REMOVE", 3, "codex"),
+    ):
+        process_decision(
+            conn,
+            short_call(decision_id, decision, day, 120.0),
+            received_at=RECEIVED,
+            execution_mode=ExecutionMode.LIVE,
+            execution_profile_id=profile,
+        )
+
+    calls = short_watchlist_history(conn, "LIVE")
+
+    assert [
+        ([item.decision_id for item in call.declarations], call.removal_decision_id)
+        for call in calls
+    ] == [(["codex-short"], "codex-cover"), (["other-short"], None)]
+    assert [
+        call.declarations[0].decision_id
+        for call in short_watchlist_history(conn, "LIVE", execution_profile_ids=("other",))
+    ] == ["other-short"]
+    assert short_watchlist_history(conn, "LIVE", execution_profile_ids=()) == []
+    conn.close()
+
+
+def test_report_dates_an_evening_call_by_its_new_york_day() -> None:
+    conn = connect(":memory:")
+    process_decision(
+        conn,
+        short_call(
+            "evening",
+            "SHORT_WATCHLIST",
+            1,
+            120.0,
+            created_at=datetime(2026, 9, 2, 1, 30, tzinfo=UTC),
+            reference_price_at=datetime(2026, 9, 2, 1, 25, tzinfo=UTC),
+        ),
+        paper_context(conn),
+        received_at=RECEIVED,
+    )
+
+    (report,) = short_call_report(conn, "PAPER", None, date(2026, 9, 10))
+
+    assert (report["declared_at"], report["days_listed"]) == ("2026-09-01", 9)
+    conn.close()
+    conn.close()

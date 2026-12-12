@@ -2,7 +2,7 @@
 # switching on, or a holding gaining a mandatory reason. app.reason.events decides; a check that
 # finds nothing prints {"cause": null} and starts no model session.
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 $LogDir = Join-Path $RepoRoot "data\logs\runtime"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null

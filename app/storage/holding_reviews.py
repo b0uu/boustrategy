@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from typing import Any
 
 from app.schemas.live_execution import LivePortfolioSnapshot
@@ -61,18 +62,20 @@ def live_holding_episodes(
     and rebuy between two snapshots reads as one episode.
     """
     opened: dict[str, datetime] = {}
-    for (snapshot_json,) in conn.execute(
-        "SELECT snapshot_json FROM live_portfolio_snapshots "
-        "WHERE julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
-        (as_of.isoformat(),),
+    # Every snapshot the account ever took is read here, so only the fields an episode needs are
+    # pulled out of the stored JSON, which the snapshot schema validated when it was saved.
+    for captured_at, positions in conn.execute(
+        "SELECT json_extract(snapshot_json, '$.captured_at'), "
+        "json_extract(snapshot_json, '$.positions') FROM live_portfolio_snapshots "
+        "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
+        "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
+        (account_id, as_of.isoformat()),
     ):
-        snapshot = LivePortfolioSnapshot.model_validate_json(snapshot_json)
-        if snapshot.broker_account_fingerprint != account_id:
-            continue
+        captured = datetime.fromisoformat(captured_at)
         opened = {
-            position.ticker: opened.get(position.ticker, snapshot.captured_at)
-            for position in snapshot.positions
-            if position.market_value > 0
+            position["ticker"]: opened.get(position["ticker"], captured)
+            for position in json.loads(positions)
+            if position["market_value"] > 0
         }
     return {
         ticker: {
@@ -95,9 +98,15 @@ def thesis_prices(
     """A holding's current realization range and invalidation price, and when they were set.
 
     The latest statement wins: a thesis review of this episode, or a BUY or ADD of the ticker.
+    Whether that statement was approved for publication rides along, so a public page can hold
+    back a withheld range without falling back to an older approved one.
     """
     statements = [
-        (datetime.fromisoformat(review["reviewed_at"]), review)
+        (
+            datetime.fromisoformat(review["reviewed_at"]),
+            review,
+            bool(review.get("approved_for_publication")),
+        )
         for review in (
             json.loads(row[0])
             for row in conn.execute(
@@ -109,23 +118,31 @@ def thesis_prices(
             )
         )
     ] + [
-        (datetime.fromisoformat(created_at), json.loads(record_json))
-        for record_json, created_at in conn.execute(
-            "SELECT d.record_json, o.created_at FROM decision_records d JOIN order_intents o "
-            "ON o.decision_id=d.decision_id WHERE o.execution_mode='LIVE' "
-            "AND o.execution_profile_id=? AND o.ticker=? AND d.decision IN ('BUY', 'ADD') "
-            "AND julianday(o.created_at)<=julianday(?) "
-            "AND json_extract(d.record_json, '$.realization_price_low') IS NOT NULL "
-            "ORDER BY julianday(o.created_at) DESC LIMIT 1",
-            (execution_profile_id, ticker, as_of.isoformat()),
+        (
+            datetime.fromisoformat(created_at),
+            record,
+            bool((record.get("public_narrative") or {}).get("approved_for_publication")),
+        )
+        for record, created_at in (
+            (json.loads(record_json), created_at)
+            for record_json, created_at in conn.execute(
+                "SELECT d.record_json, o.created_at FROM decision_records d JOIN order_intents o "
+                "ON o.decision_id=d.decision_id WHERE o.execution_mode='LIVE' "
+                "AND o.execution_profile_id=? AND o.ticker=? AND d.decision IN ('BUY', 'ADD') "
+                "AND julianday(o.created_at)<=julianday(?) "
+                "AND json_extract(d.record_json, '$.realization_price_low') IS NOT NULL "
+                "ORDER BY julianday(o.created_at) DESC LIMIT 1",
+                (execution_profile_id, ticker, as_of.isoformat()),
+            )
         )
     ]
     if not statements:
         return None
-    set_at, statement = max(statements, key=lambda item: item[0])
+    set_at, statement, approved = max(statements, key=lambda item: item[0])
     return {
         **{field: statement.get(field) for field in STATEMENT_FIELDS},
         "set_at": set_at.isoformat(),
+        "approved_for_publication": approved,
     }
 
 
@@ -220,32 +237,48 @@ def holdings_due(
     triage.
     """
     account_id = snapshot.broker_account_fingerprint
-    episodes = live_holding_episodes(conn, account_id, snapshot.captured_at)
     point = latest_review_point(prepared_at)
     session_day = prepared_at.astimezone(NEW_YORK).date()
     session_open = datetime.combine(session_day, time(9, 30), NEW_YORK)
     returns: dict[str, list[tuple[datetime, float]]] = {}
     prices: dict[str, list[tuple[datetime, float]]] = {}
-    for (snapshot_json,) in conn.execute(
-        "SELECT snapshot_json FROM live_portfolio_snapshots "
-        "WHERE julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
-        (snapshot.captured_at.isoformat(),),
+    # One pass over the account's snapshot history yields both the episodes, opened as
+    # live_holding_episodes opens them, and the price and return series.
+    opened: dict[str, datetime] = {}
+    for captured_at, positions, reported in conn.execute(
+        "SELECT json_extract(snapshot_json, '$.captured_at'), "
+        "json_extract(snapshot_json, '$.positions'), "
+        "json_extract(snapshot_json, '$.reporting.positions') FROM live_portfolio_snapshots "
+        "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
+        "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
+        (account_id, snapshot.captured_at.isoformat()),
     ):
-        earlier = LivePortfolioSnapshot.model_validate_json(snapshot_json)
-        if earlier.broker_account_fingerprint != account_id or earlier.reporting is None:
-            continue
-        for held in earlier.reporting.positions or []:
-            if held.price is not None:
-                prices.setdefault(held.ticker, []).append((earlier.captured_at, float(held.price)))
-            if held.average_cost and held.price is not None:
-                returns.setdefault(held.ticker, []).append(
-                    (earlier.captured_at, float(held.price / held.average_cost - 1) * 100)
+        captured = datetime.fromisoformat(captured_at)
+        opened = {
+            position["ticker"]: opened.get(position["ticker"], captured)
+            for position in json.loads(positions)
+            if position["market_value"] > 0
+        }
+        for held in json.loads(reported) if reported else []:
+            held_price = Decimal(held["price"]) if held.get("price") is not None else None
+            held_cost = (
+                Decimal(held["average_cost"]) if held.get("average_cost") is not None else None
+            )
+            if held_price is not None:
+                prices.setdefault(held["ticker"], []).append((captured, float(held_price)))
+            if held_cost and held_price is not None:
+                returns.setdefault(held["ticker"], []).append(
+                    (captured, float(held_price / held_cost - 1) * 100)
                 )
     due = []
     for position in snapshot.positions:
         ticker = position.ticker
-        episode = episodes[ticker]
-        opened_at = datetime.fromisoformat(episode["opened_at"])
+        opened_at = opened[ticker]
+        episode = {
+            "episode_id": f"live:{account_id}:{ticker}:{opened_at.isoformat()}",
+            "ticker": ticker,
+            "opened_at": opened_at.isoformat(),
+        }
         reviews = [
             json.loads(row[0])
             for row in conn.execute(

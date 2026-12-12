@@ -1,5 +1,6 @@
 import json
 import sys
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -41,6 +42,7 @@ def test_pending_intent_refresh_starts_on_new_york_session_date(tmp_path: Path) 
     pending = _pending_intent_dates(conn)
 
     assert pending == {"NVDA": date(2026, 7, 20)}
+    conn.close()
 
 
 def test_intake_renders_every_section_and_does_not_mutate_database(tmp_path: Path) -> None:
@@ -109,6 +111,7 @@ def test_intake_renders_every_section_and_does_not_mutate_database(tmp_path: Pat
     assert "Headline 2026-06-10" in bundle
     assert json.loads((tmp_path / "out" / "portfolio.json").read_text())["equity"] == 6_120
     assert json.loads((tmp_path / "out" / "triggers.json").read_text())[0]["subject"] == "NVDA"
+    conn.close()
 
 
 def test_the_latest_digest_reaches_the_review_whole_and_earlier_days_as_headlines(
@@ -141,6 +144,7 @@ def test_the_latest_digest_reaches_the_review_whole_and_earlier_days_as_headline
     assert "Synthesis 2026-06-10" in bundle and "Headline 2026-06-09" in bundle
     for text in ("Notable 2026-06-09", "Context 2026-06-09", "ops 2026-06-10"):
         assert text not in bundle
+    conn.close()
 
 
 def test_intake_shows_regime_banner_before_signoff(tmp_path: Path) -> None:
@@ -151,6 +155,7 @@ def test_intake_shows_regime_banner_before_signoff(tmp_path: Path) -> None:
     ).read_text(encoding="utf-8")
 
     assert "RULES NOT YET SIGNED OFF" in bundle
+    conn.close()
 
 
 def test_live_runs_share_exact_intake_and_keep_separate_snapshots(tmp_path: Path) -> None:
@@ -197,6 +202,7 @@ def test_live_runs_share_exact_intake_and_keep_separate_snapshots(tmp_path: Path
     assert "Paper portfolio" not in bundle
     assert "intake quota state" not in bundle
     assert not (tmp_path / "out" / "portfolio.json").exists()
+    conn.close()
 
 
 def test_live_run_preparation_rejects_stale_initial_snapshot(tmp_path: Path) -> None:
@@ -232,6 +238,7 @@ def test_live_run_preparation_rejects_stale_initial_snapshot(tmp_path: Path) -> 
             digest_dir=tmp_path / "digests",
             started_at=start,
         )
+    conn.close()
 
 
 def test_intake_excludes_nonpending_future_and_stale_queue_items(tmp_path: Path) -> None:
@@ -281,6 +288,7 @@ def test_intake_excludes_nonpending_future_and_stale_queue_items(tmp_path: Path)
     assert "https://example.com/stale" not in articles
     assert "Left out as older than 2026-06-08: 1 queued articles." in articles
     assert [item["trigger_id"] for item in triggers] == ["current"]
+    conn.close()
 
 
 def test_prepare_requires_completed_same_day_digest_before_mutation(
@@ -306,6 +314,7 @@ def test_prepare_requires_completed_same_day_digest_before_mutation(
         )
 
     assert refreshed is False
+    conn.close()
 
 
 def test_a_failed_digester_run_does_not_hold_back_reviews_but_one_in_progress_does(
@@ -428,6 +437,9 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
         "app.reason.run.score_date", lambda conn, on_date: (RegimeState.GREEN, score)
     )
     monkeypatch.setattr("app.reason.run.build_intake", fake_build)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 6, 9)
+    )
 
     result = prepare_session(
         conn,
@@ -437,12 +449,16 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
         watchlist_path=watchlist,
     )
 
-    assert set(refreshed) == {"AMD", "NVDA", "QQQ", "SPY"}
-    assert refreshed["AMD"][0] == date(2026, 3, 25)
+    assert set(refreshed) == {"AMD", "NVDA", "QQQ", "SMH", "SPY"}
+    assert refreshed["AMD"][0] == date(2026, 3, 2)
+    assert refreshed["NVDA"][0] == date(2026, 3, 2)
+    assert refreshed["SMH"][0] == refreshed["SPY"][0] == date(2024, 5, 11)
+    assert {end for _, end in refreshed.values()} == {date(2026, 6, 10)}
     assert result.fills_created == 1
     assert result.completed_digest_runs == ["2026-06-10-morning"]
     receipt = json.loads((tmp_path / "out" / "preparation.json").read_text(encoding="utf-8"))
     assert receipt["bundle_path"].endswith("bundle.md")
+    conn.close()
 
 
 @pytest.mark.parametrize(
@@ -473,6 +489,7 @@ def test_submit_trigger_consumption_matrix(
         "SELECT status FROM trigger_events WHERE trigger_id = ?", (trigger,)
     ).fetchone()[0]
     assert status == ("consumed" if consumed else "pending")
+    conn.close()
 
 
 def test_intake_extracts_headlines_from_a_real_rendered_digest(tmp_path: Path) -> None:
@@ -524,6 +541,7 @@ def test_intake_extracts_headlines_from_a_real_rendered_digest(tmp_path: Path) -
         "https://x.com/analyst/status/1"
     ) in bundle
     assert "No ACTIONABLE headline items." not in bundle
+    conn.close()
 
 
 def test_submit_rejects_self_reported_regime_mismatch(tmp_path: Path) -> None:
@@ -541,6 +559,7 @@ def test_submit_rejects_self_reported_regime_mismatch(tmp_path: Path) -> None:
 
     assert outcome.final_status == DecisionStatus.POLICY_REJECTED
     assert "regime_state_mismatch" in outcome.policy_reasons
+    conn.close()
 
 
 def test_submit_uses_latest_snapshot_on_or_before_the_submit_date(tmp_path: Path) -> None:
@@ -558,6 +577,7 @@ def test_submit_uses_latest_snapshot_on_or_before_the_submit_date(tmp_path: Path
 
     assert outcome.final_status == DecisionStatus.ORDER_INTENT_CREATED
     assert "regime_state_mismatch" not in outcome.policy_reasons
+    conn.close()
 
 
 def test_submit_passes_record_ticker_to_portfolio_context(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -592,7 +612,8 @@ def test_submit_passes_record_ticker_to_portfolio_context(monkeypatch: pytest.Mo
     monkeypatch.setattr("app.reason.run.portfolio_context", fake_context)
     monkeypatch.setattr("app.reason.run.process_decision", fake_process)
 
-    submit_decision(connect(":memory:"), {"ticker": "nvda"}, date(2026, 6, 10))
+    with closing(connect(":memory:")) as conn:
+        submit_decision(conn, {"ticker": "nvda"}, date(2026, 6, 10))
 
     assert captured == {
         "ticker": "nvda",

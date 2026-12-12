@@ -34,6 +34,7 @@ def test_ingest_reconciles_archive_after_move_before_insert(tmp_path: Path) -> N
         "citrini",
         "power",
     )
+    conn.close()
 
 
 def test_duplicate_drop_is_removed_and_not_reinserted(tmp_path: Path) -> None:
@@ -46,6 +47,7 @@ def test_duplicate_drop_is_removed_and_not_reinserted(tmp_path: Path) -> None:
     assert ingest(conn, root) == (0, 1)
     assert not duplicate.exists()
     assert conn.execute("SELECT COUNT(*) FROM newsletter_docs").fetchone()[0] == 1
+    conn.close()
 
 
 def test_bad_filename_uses_unknown_and_pdf_is_unparsed(
@@ -63,6 +65,7 @@ def test_bad_filename_uses_unknown_and_pdf_is_unparsed(
         "lazy",
         "unparsed",
     )
+    conn.close()
 
 
 def test_annotate_validates_enums_is_idempotent_and_lists_counts(tmp_path: Path) -> None:
@@ -93,6 +96,7 @@ def test_annotate_validates_enums_is_idempotent_and_lists_counts(tmp_path: Path)
         annotate(conn, doc_id, path)
     with pytest.raises(ValueError, match="unknown newsletter"):
         annotate(conn, "missing", path)
+    conn.close()
 
 
 def test_changed_claim_with_same_position_crashes(tmp_path: Path) -> None:
@@ -116,6 +120,7 @@ def test_changed_claim_with_same_position_crashes(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="different content"):
         annotate(conn, doc_id, path)
+    conn.close()
 
 
 def test_newsletter_archive_paths_are_gitignored() -> None:

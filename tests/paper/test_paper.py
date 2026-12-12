@@ -85,6 +85,7 @@ def test_settle_uses_earliest_bar_after_intent_and_replay_matches(tmp_path: Path
             VALUES ('duplicate', 'oi_buy', 'NVDA', 'BUY', 1, 1, '2026-07-21', 'now')
             """
         )
+    conn.close()
 
 
 def test_evening_et_intent_fills_at_next_session_open_not_the_one_after(tmp_path: Path) -> None:
@@ -112,6 +113,7 @@ def test_evening_et_intent_fills_at_next_session_open_not_the_one_after(tmp_path
         100.0,
         "2026-07-21",
     )
+    conn.close()
 
 
 def test_settle_awaits_missing_bar(tmp_path: Path) -> None:
@@ -119,6 +121,7 @@ def test_settle_awaits_missing_bar(tmp_path: Path) -> None:
     _intent(conn, "buy", "BUY", 0.10, date(2026, 7, 20))
 
     assert settle(conn) == (0, 1)
+    conn.close()
 
 
 def test_settle_does_not_use_bars_after_requested_date(tmp_path: Path) -> None:
@@ -128,6 +131,7 @@ def test_settle_does_not_use_bars_after_requested_date(tmp_path: Path) -> None:
 
     assert settle(conn, through_date=date(2026, 7, 20)) == (0, 1)
     assert settle(conn, through_date=date(2026, 7, 21)) == (1, 0)
+    conn.close()
 
 
 def test_settle_rejects_stale_sign_mismatch(tmp_path: Path) -> None:
@@ -137,6 +141,7 @@ def test_settle_rejects_stale_sign_mismatch(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="non-negative delta"):
         settle(conn)
+    conn.close()
 
 
 def test_buy_average_cost_sell_cap_and_close_delete(tmp_path: Path) -> None:
@@ -162,6 +167,7 @@ def test_buy_average_cost_sell_cap_and_close_delete(tmp_path: Path) -> None:
         "SELECT shares FROM paper_fills WHERE order_intent_id = 'oi_sell'"
     ).fetchone()[0]
     assert sold == pytest.approx(shares)
+    conn.close()
 
 
 def test_fill_equity_uses_contemporaneous_opens_for_other_holdings(tmp_path: Path) -> None:
@@ -184,6 +190,7 @@ def test_fill_equity_uses_contemporaneous_opens_for_other_holdings(tmp_path: Pat
         "SELECT shares FROM paper_positions WHERE ticker = 'NVDA'"
     ).fetchone()[0]
     assert nvda_shares == pytest.approx(5.0)
+    conn.close()
 
 
 def test_portfolio_context_counts_intents_and_excludes_ticker(tmp_path: Path) -> None:
@@ -209,6 +216,7 @@ def test_portfolio_context_counts_intents_and_excludes_ticker(tmp_path: Path) ->
     assert context.buy_add_trades_today == 2
     assert context.sell_trim_trades_today == 0
     assert sum(context.primary_theme_weights.values()) < 1
+    conn.close()
 
 
 def test_live_intents_never_settle_into_paper_or_consume_paper_quota(tmp_path: Path) -> None:
@@ -229,6 +237,7 @@ def test_live_intents_never_settle_into_paper_or_consume_paper_quota(tmp_path: P
     assert portfolio_context(conn, date(2026, 7, 20)).buy_add_trades_today == 0
     assert conn.execute("SELECT COUNT(*) FROM paper_fills").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0
+    conn.close()
 
 
 def test_reporting_reconstructs_paper_without_changing_fill_economics(tmp_path: Path) -> None:
@@ -247,6 +256,7 @@ def test_reporting_reconstructs_paper_without_changing_fill_economics(tmp_path: 
     assert ranges["All"]["return_percent"] == "1.000000"
     assert overview["recent_fills"][0]["fee"] == "0"
     assert conn.execute("SELECT shares, price FROM paper_fills").fetchone() == before
+    conn.close()
 
 
 def test_contaminated_paper_fills_and_mismatched_positions_are_quarantined(tmp_path: Path) -> None:
@@ -261,6 +271,7 @@ def test_contaminated_paper_fills_and_mismatched_positions_are_quarantined(tmp_p
     conn.execute("UPDATE order_intents SET execution_mode='LIVE', execution_profile_id='live'")
     assert paper_observations(conn) == ([], "paper_ledger_contains_unscoped_or_live_fills")
     assert conn.execute("SELECT shares FROM paper_positions").fetchone()[0] == 999
+    conn.close()
 
 
 def test_unaffordable_buy_rolls_back_entire_settlement(tmp_path: Path) -> None:

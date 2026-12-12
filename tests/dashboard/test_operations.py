@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -182,14 +183,16 @@ def test_schedule_pause_and_resume_record_new_revisions(tmp_path: Path) -> None:
         data={"csrf_token": token, "schedule_id": "paper-close", "action": "pause"},
         follow_redirects=False,
     )
-    after_pause = latest_schedule(connect(db_path), "paper-close")
+    with closing(connect(db_path)) as read:
+        after_pause = latest_schedule(read, "paper-close")
     page_paused = client.get("/operations").text
     resumed = client.post(
         "/operations/schedule",
         data={"csrf_token": token, "schedule_id": "paper-close", "action": "resume"},
         follow_redirects=False,
     )
-    after_resume = latest_schedule(connect(db_path), "paper-close")
+    with closing(connect(db_path)) as read:
+        after_resume = latest_schedule(read, "paper-close")
     unknown = client.post(
         "/operations/schedule",
         data={"csrf_token": token, "schedule_id": "missing", "action": "pause"},
@@ -225,7 +228,8 @@ def test_attempt_cancel_then_retry_spawns_detached_cli(tmp_path: Path) -> None:
         data={"csrf_token": token, "attempt_id": attempt.attempt_id, "action": "cancel"},
         follow_redirects=False,
     )
-    stored = get_attempt(connect(db_path), attempt.attempt_id)
+    with closing(connect(db_path)) as read:
+        stored = get_attempt(read, attempt.attempt_id)
     retried = client.post(
         "/operations/attempt",
         data={"csrf_token": token, "attempt_id": attempt.attempt_id, "action": "retry"},
@@ -367,6 +371,7 @@ def test_pipeline_health_reports_each_slot_against_the_clock(tmp_path: Path) -> 
     assert by_item["review chain"]["status"] == "disabled"
     assert by_item["X read budget"]["status"] == "done"
     assert f"{MAX_MONTHLY_POST_READS - 1099:,} reads left" in by_item["X read budget"]["detail"]
+    conn.close()
 
 
 def test_pipeline_health_flags_missed_slot_and_failed_task(tmp_path: Path) -> None:
@@ -383,6 +388,7 @@ def test_pipeline_health_flags_missed_slot_and_failed_task(tmp_path: Path) -> No
     assert by_item["morning digest"]["status"] == "failed"
     assert "missing" in by_item["morning digest"]["detail"]
     assert by_item["task boustrategy-digester-morning"]["status"] == "failed"
+    conn.close()
 
 
 def test_operations_page_shows_today_health_strip(tmp_path: Path) -> None:

@@ -709,3 +709,160 @@ def test_a_live_snapshot_episode_review_is_published_without_the_account(tmp_pat
     )
     assert ACCOUNT not in positions.text
     assert "PRIVATE_REVIEW" not in positions.text
+
+
+def _legacy_copy(public: Path, legacy: Path) -> None:
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    shutil.copyfile(public, legacy)
+    with closing(sqlite3.connect(legacy)) as conn:
+        conn.execute("ALTER TABLE public_decisions DROP COLUMN feed_content")
+        conn.commit()
+
+
+def test_feed_follows_a_store_restored_to_the_prior_schema(tmp_path: Path) -> None:
+    import shutil
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, public)
+    _legacy_copy(public, legacy)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id" in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    shutil.copyfile(legacy, public)
+    restored = client.get("/api/public/v2/decisions", params=params)
+
+    assert restored.status_code == 200
+    assert restored.json()["items"][0]["public_summary"]
+    assert "public_run_id" not in restored.json()["items"][0]
+
+
+def test_feed_follows_a_store_restored_in_place_with_the_same_file_metadata(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, public)
+    _legacy_copy(public, legacy)
+    legacy_bytes = legacy.read_bytes()
+    with public.open("ab") as handle:
+        handle.write(bytes(len(legacy_bytes) - public.stat().st_size))
+    before = public.stat()
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id" in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    with public.open("r+b") as handle:
+        handle.write(legacy_bytes)
+    os.utime(public, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = public.stat()
+    restored = client.get("/api/public/v2/decisions", params=params)
+
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+    assert restored.status_code == 200
+    assert "public_run_id" not in restored.json()["items"][0]
+
+
+def test_feed_follows_a_store_upgraded_to_the_compact_schema(tmp_path: Path) -> None:
+    import os
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    current = tmp_path / "new.db"
+    seed(source)
+    publish(source, current)
+    _legacy_copy(current, legacy)
+    os.replace(legacy, public)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id"
+        not in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    os.replace(current, public)
+    upgraded = client.get("/api/public/v2/decisions", params=params)
+
+    assert upgraded.status_code == 200
+    assert "public_run_id" in upgraded.json()["items"][0]
+
+
+def test_a_withheld_latest_range_does_not_resurrect_an_older_approved_one(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    from app.schemas.public_authoring import ThesisReview
+    from app.storage.holding_reviews import live_holding_episodes
+    from app.storage.public_records import save_thesis_review
+    from tests.storage.test_holding_reviews import ACCOUNT, MONDAY_MORNING, snapshot_at
+
+    source, public = tmp_path / "source.db", tmp_path / "public.db"
+    conn = connect(source)
+    snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 230)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    for review_id, minutes, approved, low in (
+        ("approved-review", 10, True, 276.0),
+        ("withheld-review", 20, False, 290.0),
+    ):
+        reviewed = MONDAY_MORNING + timedelta(minutes=minutes)
+        save_thesis_review(
+            conn,
+            ThesisReview(
+                review_id=review_id,
+                mode="live",
+                account_id=ACCOUNT,
+                episode_id=episode,
+                ticker="NVDA",
+                reviewed_at=reviewed,
+                recorded_at=reviewed,
+                author="operator",
+                state="intact",
+                summary="Data-center demand still outruns supply.",
+                approved_for_publication=approved,
+                review_reasons=["scheduled_review"],
+                realization_price_low=low,
+                realization_price_high=320.0,
+                invalidation_price=180.0,
+                range_basis="WITHHELD_BASIS" if not approved else "approved basis",
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    publish(source, public, live_profiles=("codex",))
+    positions = TestClient(create_public_app(public)).get(
+        "/api/public/v2/portfolios/live/positions"
+    )
+
+    item = positions.json()["items"][0]
+    assert [
+        item[field]
+        for field in (
+            "realization_price_low",
+            "realization_price_high",
+            "invalidation_price",
+            "range_basis",
+            "upside_to_fully_priced_percent",
+        )
+    ] == [None, None, None, None, None]
+    assert "WITHHELD_BASIS" not in positions.text

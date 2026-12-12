@@ -16,7 +16,7 @@
 
 param([switch]$Enable)
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $PrepareScript = Join-Path $RepoRoot "ops\run-live-prepare.ps1"
 $PollerScript = Join-Path $RepoRoot "ops\run-review-poller.ps1"
 $ExecuteScript = Join-Path $RepoRoot "ops\run-live-execution.ps1"
