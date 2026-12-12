@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.storage.crisis import crisis_reasons, exposure_check, market_relative_move
@@ -112,4 +112,34 @@ def test_a_holding_moving_with_its_beta_has_little_excess_move(tmp_path: Path) -
     assert relative["qqq_move_since_last_close_percent"] == -5.0
     assert relative["beta_to_qqq"] == 1.0
     assert relative["excess_move_percent"] == 0.0
+    conn.close()
+
+
+def test_the_first_session_the_calendar_covers_still_weighs_account_equity(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    first_session_morning = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
+    close_bar(conn, "QQQ", "2025-12-31", 500.0)
+    snapshot_at(conn, tmp_path, datetime(2026, 1, 2, 13, 0, tzinfo=UTC), {"NVDA": (0.1, 200, 200)})
+    snapshot = snapshot_at(
+        conn, tmp_path, first_session_morning, {"NVDA": (0.1, 200, 150)}, equity=95.0, qqq=480.0
+    )
+
+    assert crisis_reasons(conn, snapshot, first_session_morning) == ["account_down_3_percent_today"]
+    conn.close()
+
+
+def test_a_last_close_whose_previous_session_the_calendar_does_not_cover_is_not_a_fall(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    second_session_morning = datetime(2026, 1, 5, 15, 0, tzinfo=UTC)
+    for day, close in (("2025-12-31", 500.0), ("2026-01-02", 480.0)):
+        close_bar(conn, "QQQ", day, close)
+    snapshot = snapshot_at(
+        conn, tmp_path, second_session_morning, {"NVDA": (0.1, 200, 200)}, qqq=460.0
+    )
+
+    assert crisis_reasons(conn, snapshot, second_session_morning) == ["qqq_down_3_percent_today"]
     conn.close()

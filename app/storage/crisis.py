@@ -1,11 +1,11 @@
 """Whether the market is in the kind of stress that changes how reviews and exits work."""
 
 import sqlite3
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from app.schemas.live_execution import LivePortfolioSnapshot
-from app.x.calendar import NEW_YORK, previous_session
+from app.x.calendar import NEW_YORK, CalendarCoverageError, is_session, previous_session
 
 CRISIS_DROP = -0.03
 MARKET_INDEXES = ("SPY", "QQQ")
@@ -22,7 +22,17 @@ def crisis_reasons(
     two agreeing closes, still says GREEN.
     """
     today = as_of.astimezone(NEW_YORK).date()
-    last_session = previous_session(today)
+    is_session(today)
+    # Past this check only the calendar's first covered sessions can lack a predecessor; there
+    # the index checks that need consecutive sessions are skipped and the equity check stands.
+    try:
+        last_session: date | None = previous_session(today)
+    except CalendarCoverageError:
+        last_session = None
+    try:
+        session_before = previous_session(last_session) if last_session else None
+    except CalendarCoverageError:
+        session_before = None
     reasons = []
     for index in MARKET_INDEXES:
         bars = conn.execute(
@@ -32,12 +42,13 @@ def crisis_reasons(
         ).fetchall()
         # A missed refresh leaves older closes behind; measured against them, a drop spread over
         # several sessions would read as one day's fall.
-        if not bars or bars[0][0] != last_session.isoformat():
+        if last_session is None or not bars or bars[0][0] != last_session.isoformat():
             continue
         closes = [close for _, close in bars]
         if (
             len(bars) == 2
-            and bars[1][0] == previous_session(last_session).isoformat()
+            and session_before is not None
+            and bars[1][0] == session_before.isoformat()
             and closes[0] / closes[1] - 1 <= CRISIS_DROP
         ):
             reasons.append(f"{index.lower()}_fell_3_percent_at_the_last_close")
