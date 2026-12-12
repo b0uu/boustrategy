@@ -158,7 +158,7 @@ def main() -> None:
                 refresh_ticker(
                     conn, ticker, completed - timedelta(days=760), completed + timedelta(days=1)
                 )
-            published, score = score_date(conn, target)
+            published, score = score_date(conn, completed)
             print(f"regime={published.value} raw={score.raw_regime.value} score={score.score}")
             print(_components_json(score))
         else:
