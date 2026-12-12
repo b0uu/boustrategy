@@ -384,3 +384,67 @@ def test_a_write_inside_a_callers_transaction_is_the_callers_to_commit(tmp_path:
     assert conn.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone() == (0,)
     other.close()
     conn.close()
+
+
+class _CommitFailsOnce(sqlite3.Connection):
+    failed = False
+
+    def commit(self) -> None:
+        if not self.failed:
+            self.failed = True
+            raise sqlite3.OperationalError("disk I/O error")
+        super().commit()
+
+
+def test_a_failed_commit_rolls_back_and_releases_the_write_lock(tmp_path: Path) -> None:
+    path = tmp_path / "boustrategy.db"
+    setup = connect(path)
+    intent = _live(setup)
+    setup.close()
+    writer = sqlite3.connect(path, factory=_CommitFailsOnce, timeout=0)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        save_execution_packet(writer, live_execution_packet(intent))
+    other = sqlite3.connect(path, timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    other.rollback()
+
+    assert writer.in_transaction is False
+    assert other.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone() == (0,)
+    other.close()
+    writer.close()
+
+
+def test_two_writers_racing_for_one_intent_leave_exactly_one_packet(tmp_path: Path) -> None:
+    import threading
+
+    path = tmp_path / "boustrategy.db"
+    setup = connect(path)
+    intent = _live(setup)
+    setup.close()
+    first = live_execution_packet(intent)
+    packets = [first, first.model_copy(update={"execution_packet_id": "ep_racing"})]
+    start = threading.Barrier(2)
+    refused: list[str] = []
+
+    def write(packet: LiveExecutionPacket) -> None:
+        writer = sqlite3.connect(path, timeout=10)
+        start.wait()
+        try:
+            save_execution_packet(writer, packet)
+        except ValueError as error:
+            refused.append(str(error))
+        finally:
+            writer.close()
+
+    threads = [threading.Thread(target=write, args=(packet,)) for packet in packets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    check = connect(path)
+    count = check.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone()
+    check.close()
+    assert count == (1,)
+    assert refused == ["order intent already has an unexpired execution packet"]
