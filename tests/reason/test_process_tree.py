@@ -6,7 +6,9 @@ import pytest
 
 CHILD = (
     "import subprocess, sys, time\n"
-    "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+    "grandchild = subprocess.Popen(\n"
+    "    [sys.executable, '-c', 'import time; time.sleep(120)'], stdout=subprocess.DEVNULL\n"
+    ")\n"
     "print(grandchild.pid, flush=True)\n"
     "time.sleep(120)\n"
 )
@@ -32,15 +34,17 @@ def test_closing_the_tree_ends_the_child_and_every_descendant() -> None:
         text=True,
         creationflags=0x00000004,  # CREATE_SUSPENDED, so nothing runs before the job owns it
     )
-    # A child that never reports its grandchild is killed, so the read below ends instead of
-    # hanging the suite.
-    watchdog = threading.Timer(30, child.kill)
     tree = None
+    watchdog = None
     grandchild = None
     try:
         tree = WindowsProcessTree(child.pid)
-        tree.resume(child.pid)
+        # A child that never reports its grandchild has its whole job ended, so the read below
+        # sees the pipe close instead of hanging the suite. The grandchild writes nowhere, so
+        # it cannot hold that pipe open after the child is gone.
+        watchdog = threading.Timer(30, tree.close)
         watchdog.start()
+        tree.resume(child.pid)
         assert child.stdout is not None
         grandchild_pid = int(child.stdout.readline())
         # SYNCHRONIZE to wait on it, PROCESS_TERMINATE to end it if the test fails first.
@@ -53,7 +57,8 @@ def test_closing_the_tree_ends_the_child_and_every_descendant() -> None:
         assert alive
         assert kernel.WaitForSingleObject(grandchild, 10_000) == 0
     finally:
-        watchdog.cancel()
+        if watchdog is not None:
+            watchdog.cancel()
         if tree is not None:
             tree.close()
         if child.poll() is None:
