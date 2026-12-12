@@ -30,7 +30,7 @@ from app.schemas.live_execution import (
 from app.schemas.reporting import ReportingPosition, ValuationObservation, balance_reconciles
 from app.storage.database import connect
 from app.storage.records import save_live_portfolio_snapshot
-from app.x.calendar import NEW_YORK, is_session, previous_session, session_close
+from app.x.calendar import NEW_YORK, completed_session, is_session, previous_session, session_close
 
 DEFAULT_COLLECTOR_MODEL = "gpt-5.6-luna"
 _FINGERPRINT_COMMAND = (
@@ -153,22 +153,6 @@ def theme_for_ticker(conn: sqlite3.Connection, ticker: str, execution_profile_id
 QUOTE_CLOCK_SKEW = timedelta(seconds=5)
 
 
-def quote_is_current(quote_at: datetime, captured: datetime, profile: ExecutionProfile) -> bool:
-    """Whether a held position's quote can value it at the moment of the snapshot.
-
-    In the regular session a quote must be as fresh as one an order may use; outside it, the
-    last session's prices are the current ones, but nothing older.
-    """
-    if quote_at > captured + QUOTE_CLOCK_SKEW:
-        return False
-    local = captured.astimezone(NEW_YORK)
-    close = session_close(local.date())
-    if close is not None and datetime.combine(local.date(), time(9, 30), NEW_YORK) <= local < close:
-        return captured - quote_at <= timedelta(seconds=profile.max_quote_age_seconds)
-    last_session = previous_session(local.date())
-    return quote_at >= datetime.combine(last_session, time(9, 30), NEW_YORK)
-
-
 def _money(value: float) -> Decimal:
     return Decimal(str(value)).quantize(Decimal("0.01"))
 
@@ -256,20 +240,27 @@ def collect_snapshot(
         raise ValueError("collector_account_mismatch")
     # The observation happened when the broker answered, which is after the session started
     # and never before a quote it contains; stamping the start made every held position's
-    # quote "follow" its own valuation.
-    # A quote stamped in the future is a broker or clock error, so it never moves the snapshot
-    # forward with it.
-    observed_at = datetime.now(UTC)
-    captured = now or max(
-        [
-            observed_at,
-            *(
-                item.quote_at
-                for item in observed.positions
-                if item.quote_at and item.quote_at <= observed_at + QUOTE_CLOCK_SKEW
-            ),
-        ]
+    # quote "follow" its own valuation. Every quote is judged against that one clock, so a
+    # slightly early broker clock cannot move the threshold for the next quote.
+    observed_at = now or datetime.now(UTC)
+    local = observed_at.astimezone(NEW_YORK)
+    close = session_close(local.date())
+    opened = datetime.combine(local.date(), time(9, 30), NEW_YORK)
+    # In the regular session a quote must be as fresh as one an order may use; outside it, the
+    # last completed session's prices are the current ones, but nothing older.
+    oldest_current = (
+        observed_at - timedelta(seconds=profile.max_quote_age_seconds)
+        if close is not None and opened <= local < close
+        else datetime.combine(completed_session(observed_at), time(9, 30), NEW_YORK)
     )
+    current_quotes = {
+        item.ticker: item.quote_at
+        for item in observed.positions
+        if item.price is not None
+        and item.quote_at is not None
+        and oldest_current <= item.quote_at <= observed_at + QUOTE_CLOCK_SKEW
+    }
+    captured = max([observed_at, *current_quotes.values()])
     positions: list[LivePosition] = []
     reporting_positions: list[ReportingPosition] = []
     for observation in observed.positions:
@@ -292,11 +283,7 @@ def collect_snapshot(
                 primary_theme_id=theme,
             )
         )
-        current = (
-            price is not None
-            and observation.quote_at is not None
-            and quote_is_current(observation.quote_at, captured, profile)
-        )
+        current = observation.ticker in current_quotes
         reporting_positions.append(
             ReportingPosition(
                 ticker=observation.ticker,

@@ -378,8 +378,27 @@ def test_a_stalled_account_read_is_tried_once_more_then_given_up(tmp_path: Path)
     conn.close()
 
 
-def _held(quote_at: str) -> dict[str, Any]:
-    return {
+@pytest.mark.parametrize(
+    ("now", "quote_at", "quality"),
+    [
+        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T14:59:30+00:00", "current"),
+        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T14:50:00+00:00", "missing"),
+        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T15:10:00+00:00", "missing"),
+        (datetime(2026, 9, 10, 20, 1, tzinfo=UTC), "2026-09-09T13:30:00+00:00", "missing"),
+        (datetime(2026, 9, 10, 20, 1, tzinfo=UTC), "2026-09-10T14:00:00+00:00", "current"),
+        (datetime(2026, 11, 27, 18, 5, tzinfo=UTC), "2026-11-27T17:59:00+00:00", "current"),
+        (datetime(2026, 11, 27, 18, 5, tzinfo=UTC), "2026-11-25T20:00:00+00:00", "missing"),
+        (datetime(2026, 9, 12, 15, 0, tzinfo=UTC), "2026-09-11T20:00:00+00:00", "current"),
+        (datetime(2026, 9, 12, 15, 0, tzinfo=UTC), "2026-09-10T19:00:00+00:00", "missing"),
+        (datetime(2026, 9, 11, 12, 0, tzinfo=UTC), "2026-09-10T19:59:00+00:00", "current"),
+        (datetime(2026, 9, 11, 12, 0, tzinfo=UTC), "2026-09-09T19:59:00+00:00", "missing"),
+    ],
+)
+def test_a_stale_or_future_quote_does_not_value_a_holding_as_current(
+    tmp_path: Path, now: datetime, quote_at: str, quality: str
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    payload = {
         "broker_account_fingerprint": FINGERPRINT,
         "account_number_last4": "0001",
         "account_equity": 118.5,
@@ -398,24 +417,8 @@ def _held(quote_at: str) -> dict[str, Any]:
         "broker_reported_at": "",
     }
 
-
-@pytest.mark.parametrize(
-    ("now", "quote_at", "quality"),
-    [
-        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T14:59:30+00:00", "current"),
-        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T14:50:00+00:00", "missing"),
-        (datetime(2026, 9, 10, 15, 0, tzinfo=UTC), "2026-09-10T15:10:00+00:00", "missing"),
-        (datetime(2026, 9, 12, 15, 0, tzinfo=UTC), "2026-09-11T20:00:00+00:00", "current"),
-        (datetime(2026, 9, 12, 15, 0, tzinfo=UTC), "2026-09-09T20:00:00+00:00", "missing"),
-    ],
-)
-def test_a_stale_or_future_quote_does_not_value_a_holding_as_current(
-    tmp_path: Path, now: datetime, quote_at: str, quality: str
-) -> None:
-    conn = connect(tmp_path / "boustrategy.db")
-
     snapshot = collect_snapshot(
-        conn, _profile(), now=now, session=_session(_held(quote_at), {}), codex_home=tmp_path
+        conn, _profile(), now=now, session=_session(payload, {}), codex_home=tmp_path
     )
 
     assert snapshot.reporting is not None
@@ -423,16 +426,35 @@ def test_a_stale_or_future_quote_does_not_value_a_holding_as_current(
     conn.close()
 
 
-def test_a_future_quote_does_not_move_the_snapshot_into_the_future(tmp_path: Path) -> None:
+def test_future_quotes_are_judged_against_one_clock_and_never_follow_the_snapshot(
+    tmp_path: Path,
+) -> None:
     conn = connect(tmp_path / "boustrategy.db")
-    before = datetime.now(UTC)
-    future = (before + timedelta(hours=1)).isoformat()
+    now = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)
+    held = {"market_value": 38.25, "quantity": 0.2, "average_cost": 180.0, "price": 191.25}
+    payload = {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 194.75,
+        "buying_power": 80.0,
+        "cash": 80.0,
+        "positions": [
+            {**held, "ticker": "NVDA", "quote_at": (now + timedelta(seconds=4)).isoformat()},
+            {**held, "ticker": "AMD", "quote_at": (now + timedelta(seconds=8)).isoformat()},
+            {**held, "ticker": "TSM", "quote_at": (now + timedelta(hours=1)).isoformat()},
+        ],
+        "broker_reported_at": "",
+    }
 
     snapshot = collect_snapshot(
-        conn, _profile(), session=_session(_held(future), {}), codex_home=tmp_path
+        conn, _profile(), now=now, session=_session(payload, {}), codex_home=tmp_path
     )
 
-    assert snapshot.captured_at < before + timedelta(minutes=1)
+    assert snapshot.captured_at == now + timedelta(seconds=4)
     assert snapshot.reporting is not None
-    assert [p.price_quality for p in snapshot.reporting.positions or []] == ["missing"]
+    assert [p.price_quality for p in snapshot.reporting.positions or []] == [
+        "current",
+        "missing",
+        "missing",
+    ]
     conn.close()
