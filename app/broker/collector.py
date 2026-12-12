@@ -30,7 +30,14 @@ from app.schemas.live_execution import (
 from app.schemas.reporting import ReportingPosition, ValuationObservation, balance_reconciles
 from app.storage.database import connect
 from app.storage.records import save_live_portfolio_snapshot
-from app.x.calendar import NEW_YORK, completed_session, is_session, previous_session, session_close
+from app.x.calendar import (
+    NEW_YORK,
+    CalendarCoverageError,
+    completed_session,
+    is_session,
+    previous_session,
+    session_close,
+)
 
 DEFAULT_COLLECTOR_MODEL = "gpt-5.6-luna"
 _FINGERPRINT_COMMAND = (
@@ -238,29 +245,34 @@ def collect_snapshot(
                 raise
     if observed.broker_account_fingerprint != profile.broker_account_fingerprint:
         raise ValueError("collector_account_mismatch")
-    # The observation happened when the broker answered, which is after the session started
-    # and never before a quote it contains; stamping the start made every held position's
-    # quote "follow" its own valuation. Every quote is judged against that one clock, so a
-    # slightly early broker clock cannot move the threshold for the next quote.
+    # The observation happened when the broker answered, which is after the session started.
+    # That one clock decides freshness, the snapshot time and whether the snapshot is a closing
+    # valuation; a broker clock a few seconds early must not carry the snapshot across the open
+    # or the close, so such a quote is accepted as of the observation instead.
     observed_at = now or datetime.now(UTC)
     local = observed_at.astimezone(NEW_YORK)
     close = session_close(local.date())
     opened = datetime.combine(local.date(), time(9, 30), NEW_YORK)
+    quoted = [item for item in observed.positions if item.price is not None and item.quote_at]
+    oldest_current: datetime | None = None
     # In the regular session a quote must be as fresh as one an order may use; outside it, the
     # last completed session's prices are the current ones, but nothing older.
-    oldest_current = (
-        observed_at - timedelta(seconds=profile.max_quote_age_seconds)
-        if close is not None and opened <= local < close
-        else datetime.combine(completed_session(observed_at), time(9, 30), NEW_YORK)
-    )
+    if close is not None and opened <= local < close:
+        oldest_current = observed_at - timedelta(seconds=profile.max_quote_age_seconds)
+    elif quoted:
+        try:
+            oldest_current = datetime.combine(completed_session(observed_at), time(9, 30), NEW_YORK)
+        except CalendarCoverageError:
+            # Before the calendar covers a completed session, no quote can be shown to be from it.
+            oldest_current = None
     current_quotes = {
-        item.ticker: item.quote_at
-        for item in observed.positions
-        if item.price is not None
-        and item.quote_at is not None
+        item.ticker: min(item.quote_at, observed_at)
+        for item in quoted
+        if item.quote_at is not None
+        and oldest_current is not None
         and oldest_current <= item.quote_at <= observed_at + QUOTE_CLOCK_SKEW
     }
-    captured = max([observed_at, *current_quotes.values()])
+    captured = observed_at
     positions: list[LivePosition] = []
     reporting_positions: list[ReportingPosition] = []
     for observation in observed.positions:
@@ -293,7 +305,7 @@ def collect_snapshot(
                 if observation.average_cost is not None
                 else None,
                 price=price,
-                quote_at=observation.quote_at if current else None,
+                quote_at=current_quotes[observation.ticker] if current else None,
                 price_quality="current" if current else "missing",
                 theme=theme,
                 asset_class="equity",

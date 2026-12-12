@@ -80,9 +80,13 @@ def test_a_held_position_quoted_during_the_session_does_not_break_the_valuation(
     assert snapshot.collector_model == "gpt-5.6-luna"
     reporting = snapshot.reporting
     assert reporting is not None
-    assert snapshot.captured_at >= quoted > started
+    assert snapshot.captured_at >= started
     assert snapshot.captured_at == reporting.occurred_at
     assert [p.price_quality for p in reporting.positions or []] == ["current"]
+    assert all(
+        p.quote_at is not None and p.quote_at <= snapshot.captured_at
+        for p in reporting.positions or []
+    )
     conn.close()
 
 
@@ -450,11 +454,130 @@ def test_future_quotes_are_judged_against_one_clock_and_never_follow_the_snapsho
         conn, _profile(), now=now, session=_session(payload, {}), codex_home=tmp_path
     )
 
-    assert snapshot.captured_at == now + timedelta(seconds=4)
+    assert snapshot.captured_at == now
     assert snapshot.reporting is not None
     assert [p.price_quality for p in snapshot.reporting.positions or []] == [
         "current",
         "missing",
         "missing",
     ]
+    assert [p.quote_at for p in snapshot.reporting.positions or []] == [now, None, None]
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 9, 10, 13, 29, 58, tzinfo=UTC),
+        datetime(2026, 9, 10, 19, 59, 58, tzinfo=UTC),
+        datetime(2026, 11, 27, 17, 59, 58, tzinfo=UTC),
+    ],
+)
+def test_an_early_broker_clock_cannot_move_a_snapshot_across_the_open_or_close(
+    tmp_path: Path, now: datetime
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    held = {"market_value": 38.25, "quantity": 0.2, "average_cost": 180.0, "price": 191.25}
+    payload = {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 156.5,
+        "buying_power": 80.0,
+        "cash": 80.0,
+        "positions": [
+            {**held, "ticker": "NVDA", "quote_at": (now + timedelta(seconds=4)).isoformat()},
+            {**held, "ticker": "AMD", "quote_at": (now - timedelta(hours=15)).isoformat()},
+        ],
+        "broker_reported_at": "",
+    }
+
+    snapshot = collect_snapshot(
+        conn, _profile(), now=now, session=_session(payload, {}), codex_home=tmp_path
+    )
+
+    assert snapshot.captured_at == now
+    assert snapshot.reporting is not None
+    assert snapshot.reporting.phase == "intraday"
+    assert snapshot.reporting.session_date is None
+    assert [p.quote_at for p in snapshot.reporting.positions or []][0] == now
+    conn.close()
+
+
+def test_an_in_session_snapshot_does_not_count_an_overnight_quote_as_current(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    now = datetime(2026, 9, 10, 13, 30, 2, tzinfo=UTC)
+    payload = {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 118.25,
+        "buying_power": 80.0,
+        "cash": 80.0,
+        "positions": [
+            {
+                "ticker": "AMD",
+                "market_value": 38.25,
+                "quantity": 0.2,
+                "average_cost": 180.0,
+                "price": 191.25,
+                "quote_at": (now - timedelta(hours=15)).isoformat(),
+            }
+        ],
+        "broker_reported_at": "",
+    }
+
+    snapshot = collect_snapshot(
+        conn, _profile(), now=now, session=_session(payload, {}), codex_home=tmp_path
+    )
+
+    assert snapshot.reporting is not None
+    assert [p.price_quality for p in snapshot.reporting.positions or []] == ["missing"]
+    assert snapshot.reporting.complete is False
+    conn.close()
+
+
+def test_before_the_calendar_covers_a_previous_session_an_empty_account_still_snapshots(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    now = datetime(2026, 1, 2, 13, 0, tzinfo=UTC)
+    empty = {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 100.0,
+        "buying_power": 100.0,
+        "cash": 100.0,
+        "positions": [],
+        "broker_reported_at": "",
+    }
+    held = {
+        **empty,
+        "account_equity": 138.25,
+        "positions": [
+            {
+                "ticker": "NVDA",
+                "market_value": 38.25,
+                "quantity": 0.2,
+                "average_cost": 180.0,
+                "price": 191.25,
+                "quote_at": "2025-12-31T20:00:00+00:00",
+            }
+        ],
+    }
+
+    bare = collect_snapshot(
+        conn, _profile(), now=now, session=_session(empty, {}), codex_home=tmp_path
+    )
+    holding = collect_snapshot(
+        conn,
+        _profile(),
+        now=now + timedelta(minutes=1),
+        session=_session(held, {}),
+        codex_home=tmp_path,
+    )
+
+    assert bare.account_equity == 100.0
+    assert holding.reporting is not None
+    assert [p.price_quality for p in holding.reporting.positions or []] == ["missing"]
     conn.close()
