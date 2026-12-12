@@ -86,13 +86,6 @@ def portfolio(
     }
 
 
-def has_compact_feed(conn: sqlite3.Connection) -> bool:
-    """Whether the store carries the compact feed column every publish since it shipped adds."""
-    return any(
-        row[1] == "feed_content" for row in conn.execute("PRAGMA table_info(public_decisions)")
-    )
-
-
 def feed(
     conn: sqlite3.Connection,
     *,
@@ -179,7 +172,11 @@ def feed(
     ordering = "exact_ticker DESC, " if q.strip() else ""
     if q.strip():
         params.insert(0, search_ticker)
-    has_compact = has_compact_feed(conn) if compact is None else compact
+    has_compact = (
+        any(row[1] == "feed_content" for row in conn.execute("PRAGMA table_info(public_decisions)"))
+        if compact is None
+        else compact
+    )
     content_column = "feed_content" if has_compact else "content"
     rows = conn.execute(
         f"SELECT created_at, public_id, {content_column}, {rank} AS exact_ticker "

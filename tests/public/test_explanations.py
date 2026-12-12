@@ -705,3 +705,93 @@ def test_a_live_snapshot_episode_review_is_published_without_the_account(tmp_pat
     )
     assert ACCOUNT not in positions.text
     assert "PRIVATE_REVIEW" not in positions.text
+
+
+def _legacy_copy(public: Path, legacy: Path) -> None:
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    shutil.copyfile(public, legacy)
+    with closing(sqlite3.connect(legacy)) as conn:
+        conn.execute("ALTER TABLE public_decisions DROP COLUMN feed_content")
+        conn.commit()
+
+
+def test_feed_follows_a_store_restored_to_the_prior_schema(tmp_path: Path) -> None:
+    import shutil
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, public)
+    _legacy_copy(public, legacy)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id" in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    shutil.copyfile(legacy, public)
+    restored = client.get("/api/public/v2/decisions", params=params)
+
+    assert restored.status_code == 200
+    assert restored.json()["items"][0]["public_summary"]
+    assert "public_run_id" not in restored.json()["items"][0]
+
+
+def test_feed_follows_a_store_upgraded_to_the_compact_schema(tmp_path: Path) -> None:
+    import os
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    current = tmp_path / "new.db"
+    seed(source)
+    publish(source, current)
+    _legacy_copy(current, legacy)
+    os.replace(legacy, public)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id"
+        not in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    os.replace(current, public)
+    upgraded = client.get("/api/public/v2/decisions", params=params)
+
+    assert upgraded.status_code == 200
+    assert "public_run_id" in upgraded.json()["items"][0]
+
+
+def test_feed_checks_the_store_schema_once_per_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    from app.public.database import open_readonly
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, legacy)
+    _legacy_copy(legacy, public)
+    statements: list[str] = []
+
+    @contextmanager
+    def traced(path: Path) -> Iterator[object]:
+        with open_readonly(path) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr("app.public.server.open_readonly", traced)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+
+    for _ in range(3):
+        assert client.get("/api/public/v2/decisions", params=params).status_code == 200
+
+    assert sum("table_info(public_decisions)" in sql for sql in statements) == 1
