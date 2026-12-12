@@ -82,25 +82,6 @@ def _session_returning(
     return session
 
 
-def _snapshot(db_path: Path, at: datetime, tickers: list[str]) -> None:
-    snapshot = LivePortfolioSnapshot(
-        portfolio_snapshot_id=f"snap_{at.isoformat()}",
-        execution_profile_id="codex",
-        broker_account_fingerprint="f00dfeedcafe0001",
-        captured_at=at,
-        account_equity=100,
-        buying_power=50,
-        positions=[{"ticker": ticker, "market_value": 10} for ticker in tickers],
-    )
-    conn = connect(db_path)
-    conn.execute(
-        "INSERT INTO live_portfolio_snapshots VALUES (?, 'codex', ?, 100, ?)",
-        (snapshot.portfolio_snapshot_id, at.isoformat(), snapshot.model_dump_json()),
-    )
-    conn.commit()
-    conn.close()
-
-
 def _for(results: list[dict[str, Any]], intent: OrderIntent) -> dict[str, Any]:
     return next(item for item in results if item.get("order_intent_id") == intent.order_intent_id)
 
@@ -206,7 +187,23 @@ def test_a_swap_buy_waits_for_its_sale_to_fill(tmp_path: Path) -> None:
     submitted = tick()
     _sale_status(db_path, "FILLED", now - timedelta(minutes=4))
     filled = tick()
-    _snapshot(db_path, now - timedelta(minutes=3), ["NVDA"])
+    closed_at = now - timedelta(minutes=3)
+    snapshot = LivePortfolioSnapshot(
+        portfolio_snapshot_id=f"snap_{closed_at.isoformat()}",
+        execution_profile_id="codex",
+        broker_account_fingerprint="f00dfeedcafe0001",
+        captured_at=closed_at,
+        account_equity=100,
+        buying_power=50,
+        positions=[{"ticker": "NVDA", "market_value": 10}],
+    )
+    conn = connect(db_path)
+    conn.execute(
+        "INSERT INTO live_portfolio_snapshots VALUES (?, 'codex', ?, 100, ?)",
+        (snapshot.portfolio_snapshot_id, closed_at.isoformat(), snapshot.model_dump_json()),
+    )
+    conn.commit()
+    conn.close()
     closed = tick()
 
     assert [_for(result, buy).get("skipped") for result in (unsold, submitted, filled)] == [
@@ -1110,7 +1107,7 @@ def test_reconcile_extends_a_recorded_history_only_by_legal_steps(
         model="gpt-5.6-sol",
         codex_home=tmp_path,
         log_dir=tmp_path / "logs",
-        now=now,
+        clock=lambda: now,
     )
 
     assert _statuses(db_path, "ber_sale") == expected
@@ -1127,7 +1124,22 @@ def test_a_fill_found_by_reconcile_is_snapshotted_so_its_swap_buy_goes_the_same_
     seen: dict[str, Any] = {}
 
     def snapshot() -> object:
-        _snapshot(db_path, now, ["NVDA"])
+        snapshot = LivePortfolioSnapshot(
+            portfolio_snapshot_id=f"snap_{now.isoformat()}",
+            execution_profile_id="codex",
+            broker_account_fingerprint="f00dfeedcafe0001",
+            captured_at=now,
+            account_equity=100,
+            buying_power=50,
+            positions=[{"ticker": "NVDA", "market_value": 10}],
+        )
+        conn = connect(db_path)
+        conn.execute(
+            "INSERT INTO live_portfolio_snapshots VALUES (?, 'codex', ?, 100, ?)",
+            (snapshot.portfolio_snapshot_id, now.isoformat(), snapshot.model_dump_json()),
+        )
+        conn.commit()
+        conn.close()
         return object()
 
     results = execute_pending(
@@ -1179,8 +1191,203 @@ def test_a_backlog_over_one_session_is_reconciled_in_batches(tmp_path: Path) -> 
         model="gpt-5.6-sol",
         codex_home=tmp_path,
         log_dir=tmp_path / "logs",
-        now=datetime(2026, 9, 10, 15, 32, tzinfo=UTC),
+        clock=lambda: datetime(2026, 9, 10, 15, 32, tzinfo=UTC),
     )
 
     assert [len(batch) for batch in batches] == [50, 1]
     assert [item["reconcile"] for item in results] == [f"ber_{index}" for index in range(51)]
+
+
+def test_a_failed_reconcile_holds_a_sale_that_only_funds_a_held_buy(tmp_path: Path) -> None:
+    db_path = tmp_path / "boustrategy.db"
+    now = datetime(2026, 9, 10, 15, 32, tzinfo=UTC)
+    stuck = _intent(db_path, "dec_amd", "AMD", "BUY", now - timedelta(hours=2))
+    _recorded(db_path, stuck, "ber_amd", now - timedelta(minutes=30))
+    funding = _intent(db_path, "dec_fund", "MU", "SELL", now - timedelta(minutes=20))
+    _intent(db_path, "dec_nvda", "NVDA", "BUY", now - timedelta(minutes=20))
+    required = _intent(db_path, "dec_exit", "INTC", "SELL", now - timedelta(minutes=19))
+    _intent(db_path, "dec_avgo", "AVGO", "BUY", now - timedelta(minutes=19))
+    independent = _intent(db_path, "dec_tsla", "TSLA", "SELL", now - timedelta(minutes=18))
+    conn = connect(db_path)
+    conn.executemany(
+        "INSERT INTO swap_pairs VALUES (?, ?, ?)",
+        [("dec_nvda", "dec_fund", now.isoformat()), ("dec_avgo", "dec_exit", now.isoformat())],
+    )
+    conn.execute(
+        "INSERT INTO thesis_reviews VALUES ('rev_intc', 'live', 'f00dfeedcafe0001', 'ep_intc', "
+        "?, ?)",
+        (
+            (now - timedelta(hours=1)).isoformat(),
+            json.dumps({"ticker": "INTC", "state": "invalidated"}),
+        ),
+    )
+    conn.commit()
+    conn.close()
+    launched: list[str] = []
+
+    def session(prompt: str, *, schema: Any, **kwargs: Any) -> Any:
+        if schema is ReconciliationReport:
+            raise BrokerSessionFailure("broker unreachable")
+        intent_id = prompt.split("order intent: ")[1].split(" ")[0]
+        launched.append(intent_id)
+        return schema.model_validate({"order_intent_id": intent_id, "outcome": "not_placed"})
+
+    results = execute_pending(
+        db_path,
+        _profile(),
+        now=now,
+        session=session,
+        codex_home=tmp_path,
+        log_dir=tmp_path / "logs",
+    )
+
+    assert _for(results, funding)["skipped"] == "awaiting_order_reconciliation"
+    assert launched == [required.order_intent_id, independent.order_intent_id]
+
+
+def test_the_sweep_refuses_to_start_at_the_close(tmp_path: Path) -> None:
+    db_path = tmp_path / "boustrategy.db"
+
+    def session(prompt: str, *, schema: Any, **kwargs: Any) -> Any:
+        raise AssertionError("no session should start")
+
+    results = execute_pending(
+        db_path,
+        _profile(),
+        now=datetime(2026, 11, 27, 18, 0, tzinfo=UTC),
+        session=session,
+        codex_home=tmp_path,
+        log_dir=tmp_path / "logs",
+        cancel_stale=True,
+    )
+
+    assert results == [{"skipped": "outside_cancel_window"}]
+
+
+def test_a_sweep_defers_a_batch_the_close_would_overtake(tmp_path: Path) -> None:
+    db_path = tmp_path / "boustrategy.db"
+    start = datetime(2026, 11, 27, 17, 50, tzinfo=UTC)
+    clock = iter(
+        [
+            start + timedelta(minutes=6),
+            start + timedelta(minutes=8),
+            datetime(2026, 11, 27, 18, 0, tzinfo=UTC),
+        ]
+    )
+    for index in range(51):
+        intent = _intent(
+            db_path, f"dec_{index}", "NVDA", "BUY", start - timedelta(hours=2, minutes=index)
+        )
+        _recorded(db_path, intent, f"ber_{index}", start - timedelta(hours=1))
+    timeouts: list[int] = []
+
+    def session(prompt: str, *, schema: Any, **kwargs: Any) -> Any:
+        timeouts.append(kwargs["timeout_seconds"])
+        listed = re.findall(r"record (ber_\d+):", prompt)
+        return schema.model_validate(
+            {"orders": [{"broker_execution_record_id": r, "status": "CANCELED"} for r in listed]}
+        )
+
+    results = execute_pending(
+        db_path,
+        _profile(),
+        now=start,
+        clock=lambda: next(clock),
+        session=session,
+        codex_home=tmp_path,
+        log_dir=tmp_path / "logs",
+        cancel_stale=True,
+    )
+
+    assert timeouts == [240]
+    deferred = [item for item in results if item.get("problems") == ["cancel_window_closed"]]
+    assert len(deferred) == 1 and "status" not in deferred[0]
+
+
+def test_a_sweep_that_leaves_an_order_open_reports_it(tmp_path: Path) -> None:
+    db_path = tmp_path / "boustrategy.db"
+    now = datetime(2026, 9, 10, 19, 50, tzinfo=UTC)
+    old = _intent(db_path, "dec_old", "NVDA", "BUY", now - timedelta(hours=2))
+    _recorded(db_path, old, "ber_old", now - timedelta(minutes=30))
+
+    def session(prompt: str, *, schema: Any, **kwargs: Any) -> Any:
+        return schema.model_validate(
+            {"orders": [{"broker_execution_record_id": "ber_old", "status": "SUBMITTED"}]}
+        )
+
+    results = execute_pending(
+        db_path,
+        _profile(),
+        now=now,
+        session=session,
+        codex_home=tmp_path,
+        log_dir=tmp_path / "logs",
+        cancel_stale=True,
+    )
+
+    assert results == [
+        {
+            "cancel": "ber_old",
+            "ticker": "NVDA",
+            "status": "SUBMITTED",
+            "problems": ["cancel_not_confirmed"],
+        }
+    ]
+
+
+def test_a_fill_reported_by_a_later_batch_keeps_its_own_time(tmp_path: Path) -> None:
+    db_path = tmp_path / "boustrategy.db"
+    started = datetime(2026, 9, 10, 15, 32, tzinfo=UTC)
+    for index in range(51):
+        intent = _intent(
+            db_path, f"dec_{index}", "NVDA", "BUY", started - timedelta(hours=2, minutes=index)
+        )
+        _recorded(db_path, intent, f"ber_{index}", started - timedelta(hours=1, minutes=-index))
+    returned = iter(
+        [
+            started,
+            datetime(2026, 9, 10, 15, 33, tzinfo=UTC),
+            datetime(2026, 9, 10, 15, 34, tzinfo=UTC),
+            datetime(2026, 9, 10, 15, 36, tzinfo=UTC),
+        ]
+    )
+
+    def session(prompt: str, *, schema: Any, **kwargs: Any) -> Any:
+        listed = re.findall(r"record (ber_\d+):", prompt)
+        return schema.model_validate(
+            {
+                "orders": [
+                    {
+                        "broker_execution_record_id": r,
+                        "status": "FILLED",
+                        "occurred_at": "2026-09-10T15:35:00+00:00",
+                    }
+                    if r == "ber_50"
+                    else {"broker_execution_record_id": r, "status": "SUBMITTED"}
+                    for r in listed
+                ]
+            }
+        )
+
+    conn = connect(db_path)
+    orders = unresolved_broker_orders(conn, _profile())
+    conn.close()
+
+    reconcile_open_orders(
+        db_path,
+        _profile(),
+        orders,
+        session=session,
+        model="gpt-5.6-sol",
+        codex_home=tmp_path,
+        log_dir=tmp_path / "logs",
+        clock=lambda: next(returned),
+    )
+
+    conn = connect(db_path)
+    filled_at = conn.execute(
+        "SELECT occurred_at FROM broker_execution_events "
+        "WHERE broker_execution_record_id = 'ber_50' AND status = 'FILLED'"
+    ).fetchone()[0]
+    conn.close()
+    assert datetime.fromisoformat(filled_at) == datetime(2026, 9, 10, 15, 35, tzinfo=UTC)

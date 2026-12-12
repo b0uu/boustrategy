@@ -267,17 +267,18 @@ def reconcile_open_orders(
     model: str,
     codex_home: str | Path | None,
     log_dir: Path,
-    now: datetime,
+    clock: Callable[[], datetime],
     cancel: bool = False,
+    deadline: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Bring each listed order's ledger up to what the broker reports.
 
     Runs before any new placement, so a swap's buy sees its sale's fill and a crashed
     session's order is known before another is considered. With ``cancel`` it cancels the
-    listed orders that are still open, which only the opt-in close-of-session sweep asks for.
-    An order left with a problem is one whose broker state is still unknown.
+    listed orders that are still open, which only the opt-in close-of-session sweep asks for;
+    no batch starts at or after ``deadline``, and none may run past it. An order left with a
+    problem is one whose broker state is still unknown or, for a cancel, still open.
     """
-    stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
     kind = "cancel" if cancel else "reconcile"
     action = (
         "If an order is still open (queued, confirmed or partially filled), cancel it with "
@@ -289,6 +290,19 @@ def reconcile_open_orders(
     results: list[dict[str, Any]] = []
     for offset in range(0, len(orders), RECONCILE_BATCH):
         batch = orders[offset : offset + RECONCILE_BATCH]
+        checked = clock()
+        stamp = checked.strftime("%Y%m%dT%H%M%S%fZ")
+        remaining = 300.0 if deadline is None else (deadline - checked).total_seconds()
+        if remaining < 1:
+            results += [
+                {
+                    kind: order["broker_execution_record_id"],
+                    "ticker": order["ticker"],
+                    "problems": ["cancel_window_closed"],
+                }
+                for order in orders[offset:]
+            ]
+            break
         listed = "; ".join(
             f"record {order['broker_execution_record_id']}: broker order id "
             f"{order['broker_order_id']}, {order['side']} {order['ticker']}, submitted "
@@ -314,7 +328,7 @@ def reconcile_open_orders(
                 model=model,
                 codex_home=codex_home or default_codex_home(),
                 sandbox="read-only",
-                timeout_seconds=300,
+                timeout_seconds=int(min(300.0, remaining)),
                 log_path=log_dir
                 / f"{kind}-{profile.execution_profile_id}-{stamp}-{offset // RECONCILE_BATCH}.log",
                 approved_tools=("cancel_equity_order",) if cancel else (),
@@ -346,6 +360,9 @@ def reconcile_open_orders(
             ]
             continue
         reported = {item.broker_execution_record_id: item for item in report.orders}
+        # A state is stamped no later than when the broker was read for it, so a fill a later
+        # batch finds keeps its own time instead of the tick's start.
+        observed = clock()
         with closing(connect(db_path)) as conn:
             for order in batch:
                 record_id = order["broker_execution_record_id"]
@@ -359,11 +376,13 @@ def reconcile_open_orders(
                 if item.status == "NOT_FOUND":
                     result["problems"] = ["reconciled_order_not_found"]
                     continue
+                if cancel and item.status in {"SUBMITTED", "PARTIALLY_FILLED"}:
+                    result["problems"] = ["cancel_not_confirmed"]
                 current = latest_execution_status(conn, record_id)
                 # Every record is saved after its REVIEWED event, so one with no events at all
                 # came from outside that path and the ledger has no history to extend.
                 if current is None:
-                    result["problems"] = ["missing_event_history"]
+                    result.setdefault("problems", []).append("missing_event_history")
                     continue
                 status = BrokerExecutionStatus(item.status)
                 if status == current:
@@ -383,7 +402,10 @@ def reconcile_open_orders(
                     steps.append((BrokerExecutionStatus.SUBMITTED, floor))
                 if not steps or status != BrokerExecutionStatus.SUBMITTED:
                     steps.append(
-                        (status, min(max(item.occurred_at or now, floor), max(now, floor)))
+                        (
+                            status,
+                            min(max(item.occurred_at or observed, floor), max(observed, floor)),
+                        )
                     )
                 try:
                     for step, occurred_at in steps:
@@ -403,7 +425,7 @@ def reconcile_open_orders(
                             ),
                         )
                 except ValueError as error:
-                    result["problems"] = ["reconciled_event_rejected"]
+                    result.setdefault("problems", []).append("reconciled_event_rejected")
                     result["reason"] = str(error).splitlines()[0]
     return results
 
@@ -488,6 +510,7 @@ def execute_pending(
     repo_root: str | Path = ".",
     log_dir: Path,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     session: Callable[..., Any] = run_broker_session,
     max_intents: int = 2,
     max_attempts: int = MAX_ATTEMPTS_PER_INTENT,
@@ -499,6 +522,8 @@ def execute_pending(
         raise ValueError(f"execution profile {profile.execution_profile_id} is disabled")
     log_dir.mkdir(parents=True, exist_ok=True)
     started = now or datetime.now(UTC)
+    # A fixed ``now`` fixes the whole tick unless a clock is given too.
+    read_clock = clock or ((lambda: started) if now is not None else (lambda: datetime.now(UTC)))
     database = Path(db_path)
     # Two executors on one database and profile would each see the other's intent as
     # unattempted, whatever log folder each was given.
@@ -515,7 +540,7 @@ def execute_pending(
                 close = session_close(day)
             except CalendarCoverageError:
                 close = None
-            if close is None or not close - CANCEL_WINDOW <= started <= close:
+            if close is None or not close - CANCEL_WINDOW <= started < close:
                 return [{"skipped": "outside_cancel_window"}]
             with closing(connect(db_path)) as conn:
                 stale = [
@@ -534,8 +559,9 @@ def execute_pending(
                 model=model,
                 codex_home=codex_home,
                 log_dir=log_dir,
-                now=started,
+                clock=read_clock,
                 cancel=True,
+                deadline=close,
             )
         with closing(connect(db_path)) as conn:
             unresolved = unresolved_broker_orders(conn, profile)
@@ -548,7 +574,7 @@ def execute_pending(
                 model=model,
                 codex_home=codex_home,
                 log_dir=log_dir,
-                now=started,
+                clock=read_clock,
             )
             if unresolved
             else []
@@ -578,6 +604,26 @@ def execute_pending(
                 if reconcile_failed
                 else set()
             )
+            # Held buys hold the sales that only fund them: selling for a buy that can't go
+            # would leave the cash idle. A sale of a holding whose latest thesis review, as of
+            # the pairing, judged it invalidated goes anyway, as the worker submits it anyway.
+            funding_only = (
+                {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT s.sell_decision_id FROM swap_pairs s JOIN decision_records d "
+                        "ON d.decision_id = s.sell_decision_id WHERE COALESCE(("
+                        "SELECT json_extract(t.record_json, '$.state') FROM thesis_reviews t "
+                        "WHERE t.mode = 'live' AND t.account_id = ? "
+                        "AND json_extract(t.record_json, '$.ticker') = d.ticker "
+                        "AND julianday(t.reviewed_at) <= julianday(s.created_at) "
+                        "ORDER BY julianday(t.reviewed_at) DESC LIMIT 1), '') != 'invalidated'",
+                        (profile.broker_account_fingerprint,),
+                    )
+                }
+                if reconcile_failed
+                else set()
+            )
         # Sales go first and are never held back by the per-tick cap. The cap paces buys by the
         # sessions they launch, so buys held back by backoff or a pending swap don't use it up.
         intents = [intent for intent in pending if intent.side == OrderSide.SELL] + [
@@ -588,7 +634,9 @@ def execute_pending(
             if intent.side == OrderSide.BUY and launched_buys >= max_intents:
                 break
             if reconcile_failed and (
-                intent.side == OrderSide.BUY or intent.ticker in unknown_tickers
+                intent.side == OrderSide.BUY
+                or intent.ticker in unknown_tickers
+                or intent.decision_id in funding_only
             ):
                 results.append(
                     {
