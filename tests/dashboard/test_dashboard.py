@@ -39,6 +39,8 @@ def test_queries_degrade_on_empty_and_partial_databases(tmp_path: Path) -> None:
     assert "paper" not in empty_payload
     assert partial_payload["accounts"] is None
     assert partial_payload["runs"] is None
+    empty.close()
+    partial.close()
 
 
 def test_every_page_returns_200_for_empty_migrated_database(tmp_path: Path) -> None:
@@ -86,6 +88,7 @@ def test_every_page_returns_200_for_populated_database_and_escapes_content(
     assert "<td><script>" not in decisions
     assert "&lt;script&gt;" in decisions
     assert "<img>" not in triggers
+    conn.close()
 
 
 def test_dashboard_registers_only_supervised_preparation_mutation(tmp_path: Path) -> None:
@@ -200,6 +203,7 @@ def test_operator_prepare_runs_and_unlocks_reasoning_prompt(tmp_path: Path) -> N
     assert called == [date(2026, 8, 25)]
     assert "Preparation completed." in response.text
     assert "data-copy='reasoning-prompt' disabled" not in response.text
+    conn.close()
 
 
 def test_overview_tiles_link_to_detail_pages(tmp_path: Path) -> None:
@@ -230,6 +234,7 @@ def test_portfolio_shows_paper_intent_and_executions_remain_disabled(tmp_path: P
     assert "PAPER" in portfolio.text
     assert "Dashboard placement is disabled" in executions.text
     assert "data-copy='execution-prompt' disabled" in executions.text
+    conn.close()
 
 
 def test_execution_page_shows_public_profile_limits_without_credentials(tmp_path: Path) -> None:
@@ -311,6 +316,7 @@ def _insert_execution_packet(
             (datetime.now(UTC).isoformat(),),
         )
     conn.commit()
+    conn.close()
 
 
 def test_execution_prompt_is_enabled_for_current_unexecuted_packet(tmp_path: Path) -> None:
@@ -353,3 +359,30 @@ def test_execution_prompt_is_disabled_for_disabled_profile(tmp_path: Path) -> No
     response = TestClient(create_app(db_path, live_config_path=config_path)).get("/executions")
 
     assert "data-copy='execution-prompt' disabled" in response.text
+
+
+def test_decisions_are_bounded_and_read_their_histories_in_one_query(tmp_path: Path) -> None:
+    from app.dashboard.queries import decisions
+    from app.state.pipeline import process_decision
+    from app.storage.database import connect
+    from tests.fixtures.decision_records import valid_decision_record_data
+
+    conn = connect(tmp_path / "boustrategy.db")
+    for index in range(3):
+        data = valid_decision_record_data()
+        data.update(
+            decision_id=f"dec_{index}", created_at=datetime(2026, 6, 10 + index, 15, tzinfo=UTC)
+        )
+        process_decision(conn, data, received_at=datetime(2026, 6, 13, tzinfo=UTC))
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+
+    latest = decisions(conn, limit=2)
+    bounded_queries = len(statements)
+    statements.clear()
+    everything = decisions(conn)
+
+    assert [item["decision_id"] for item in latest or []] == ["dec_2", "dec_1"]
+    assert [item["final_status"] for item in everything or []] == ["order_intent_created"] * 3
+    assert len(statements) == bounded_queries
+    conn.close()

@@ -9,7 +9,7 @@ param(
     [string]$Schedule = "live-close"
 )
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 
 $LogDir = Join-Path $RepoRoot "data\logs\runtime"

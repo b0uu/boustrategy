@@ -82,6 +82,7 @@ def test_database_creates_pipeline_tables(tmp_path: Path) -> None:
     }
 
     assert {"x_runs", "x_route_decisions", "x_article_queue", "x_digest_notes"} <= names
+    conn.close()
 
 
 def test_cycle_calendar_no_op_creates_no_run(tmp_path: Path) -> None:
@@ -90,6 +91,7 @@ def test_cycle_calendar_no_op_creates_no_run(tmp_path: Path) -> None:
     cycle(conn, "morning", date(2026, 7, 18), tmp_path / "out", lambda _: None)
 
     assert conn.execute("SELECT COUNT(*) FROM x_runs").fetchone()[0] == 0
+    conn.close()
 
 
 def test_weekly_cycle_creates_completed_anchor_and_repeats_as_no_op(tmp_path: Path) -> None:
@@ -99,6 +101,7 @@ def test_weekly_cycle_creates_completed_anchor_and_repeats_as_no_op(tmp_path: Pa
     cycle(conn, "weekly", date(2026, 7, 19), tmp_path / "out", lambda _: None)
 
     assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "routed"
+    conn.close()
 
 
 def test_verify_rejects_missing_scheduled_run(tmp_path: Path) -> None:
@@ -106,6 +109,7 @@ def test_verify_rejects_missing_scheduled_run(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="status=missing"):
         _cmd_verify(conn, "morning", date(2026, 7, 20))
+    conn.close()
 
 
 def test_verify_accepts_complete_run_and_calendar_no_op(
@@ -118,6 +122,7 @@ def test_verify_accepts_complete_run_and_calendar_no_op(
     _cmd_verify(conn, "morning", date(2026, 7, 18))
 
     assert "verified status=digested" in capsys.readouterr().out
+    conn.close()
 
 
 def test_verify_renders_a_run_routed_again_after_its_digest(
@@ -133,6 +138,7 @@ def test_verify_renders_a_run_routed_again_after_its_digest(
     assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "digested"
     assert (tmp_path / "2026-07-20.md").is_file()
     assert "rendered the digest it was missing" in capsys.readouterr().out
+    conn.close()
 
 
 def test_cycle_retries_failed_run(tmp_path: Path) -> None:
@@ -142,6 +148,7 @@ def test_cycle_retries_failed_run(tmp_path: Path) -> None:
     cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
 
     assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "exported"
+    conn.close()
 
 
 def test_cycle_crashes_for_nonretryable_stuck_run(tmp_path: Path) -> None:
@@ -150,6 +157,7 @@ def test_cycle_crashes_for_nonretryable_stuck_run(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="stuck"):
         cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
+    conn.close()
 
 
 def test_cycle_records_fetch_failure(tmp_path: Path) -> None:
@@ -162,6 +170,7 @@ def test_cycle_records_fetch_failure(tmp_path: Path) -> None:
         cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", fail)
 
     assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "failed"
+    conn.close()
 
 
 def test_cycle_retry_preserves_partial_fetch_usage(tmp_path: Path) -> None:
@@ -186,6 +195,7 @@ def test_cycle_retry_preserves_partial_fetch_usage(tmp_path: Path) -> None:
         3,
         "exported",
     )
+    conn.close()
 
 
 def test_cycle_records_exhausted_budget_as_failed_without_fetching(tmp_path: Path) -> None:
@@ -197,6 +207,7 @@ def test_cycle_records_exhausted_budget_as_failed_without_fetching(tmp_path: Pat
 
     assert fetched == []
     assert conn.execute("SELECT posts_exported, status FROM x_runs").fetchone() == (0, "failed")
+    conn.close()
 
 
 def test_fetch_uses_all_active_accounts(tmp_path: Path) -> None:
@@ -218,6 +229,7 @@ def test_fetch_uses_all_active_accounts(tmp_path: Path) -> None:
     _cmd_fetch(conn, resolve_ids=lambda _: {}, fetch_posts=fetch)
 
     assert handles == ["core", "scan"]
+    conn.close()
 
 
 def test_cycle_auto_routes_only_link_only_posts(tmp_path: Path) -> None:
@@ -252,6 +264,7 @@ def test_cycle_auto_routes_only_link_only_posts(tmp_path: Path) -> None:
     assert conn.execute(
         "SELECT posts_fetched, posts_exported, reads_used, status FROM x_runs"
     ).fetchone() == (3, 2, 3, "exported")
+    conn.close()
 
 
 def test_cycle_export_excludes_pre_cutoff_unreviewed_post(tmp_path: Path) -> None:
@@ -278,6 +291,7 @@ def test_cycle_export_excludes_pre_cutoff_unreviewed_post(tmp_path: Path) -> Non
         ).fetchone()[0]
         == 0
     )
+    conn.close()
 
 
 @pytest.mark.parametrize(
@@ -300,6 +314,7 @@ def test_route_rejects_bad_rank_combinations(tmp_path: Path, prediction: str, ra
 
     with pytest.raises(ValueError):
         route_predictions(conn, "2026-07-20-morning", "judge", source)
+    conn.close()
 
 
 def test_route_stores_the_tickers_a_post_bears_on_and_warns_when_a_list_is_missing(
@@ -336,6 +351,7 @@ def test_route_stores_the_tickers_a_post_bears_on_and_warns_when_a_list_is_missi
     assert "WARNING: 1 significant posts have no tickers list" in capsys.readouterr().out
     with pytest.raises(ValueError, match="uppercase"):
         route_predictions(conn, "2026-07-20-morning", "judge", lowercase)
+    conn.close()
 
 
 def test_route_rejects_unknown_post(tmp_path: Path) -> None:
@@ -347,6 +363,7 @@ def test_route_rejects_unknown_post(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="unknown post_id"):
         route_predictions(conn, "2026-07-20-morning", "judge", source)
+    conn.close()
 
 
 def test_route_rejects_cross_run_and_same_run_replaces_without_touching_label(
@@ -376,6 +393,7 @@ def test_route_rejects_cross_run_and_same_run_replaces_without_touching_label(
 
     with pytest.raises(ValueError, match="already routed"):
         route_predictions(conn, "2026-07-20-midday", "judge-3", first)
+    conn.close()
 
 
 def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
@@ -435,6 +453,7 @@ def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
         )
     )
     assert "weekly synthesis" in weekly
+    conn.close()
 
 
 def test_digest_has_no_actionable_marker_without_headlines(tmp_path: Path) -> None:
@@ -445,6 +464,7 @@ def test_digest_has_no_actionable_marker_without_headlines(tmp_path: Path) -> No
     assert text.startswith("# X digest: 2026-07-20\n")
     assert "ACTIONABLE" not in text
     assert "## Calendar" not in text
+    conn.close()
 
 
 def test_digest_renders_calendar_events_in_next_seven_days(tmp_path: Path) -> None:
@@ -464,6 +484,7 @@ def test_digest_renders_calendar_events_in_next_seven_days(tmp_path: Path) -> No
     assert "2026-07-20 | earnings | NVDA | estimated" in text
     assert "2026-07-26 | earnings | NVDA | estimated" in text
     assert "2026-07-27" not in text
+    conn.close()
 
 
 def test_default_digest_path_is_gitignored() -> None:
@@ -560,6 +581,7 @@ def test_render_digest_marks_earlier_exported_run_failed_once_later_slot_complet
     }
     assert "midday: fetched=0 exported=0 routed=0 reads_used=0 status=failed" in first
     assert first == second
+    conn.close()
 
 
 def test_render_digest_keeps_later_in_progress_exported_run(tmp_path: Path) -> None:
@@ -594,6 +616,7 @@ def test_render_digest_keeps_later_in_progress_exported_run(tmp_path: Path) -> N
         "SELECT status FROM x_runs WHERE run_id = '2026-07-20-midday'"
     ).fetchone()[0]
     assert status == "exported"
+    conn.close()
 
 
 def test_cycle_sweeps_unrouted_posts_across_consecutive_exported_runs(tmp_path: Path) -> None:
@@ -649,3 +672,4 @@ def test_cycle_sweeps_unrouted_posts_across_consecutive_exported_runs(tmp_path: 
         for line in (out / "batch_001.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert exported_ids == ["afternoon_post", "midday_post"]
+    conn.close()

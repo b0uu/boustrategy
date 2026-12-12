@@ -26,6 +26,7 @@ def test_seed_from_manual_readme_imports_every_handle_and_is_idempotent():
 
     second_run = seed_from_manual_readme(conn, README_PATH)
     assert second_run == 0
+    conn.close()
 
 
 def test_upsert_account_logs_event_on_insert_and_change_but_not_on_repeat():
@@ -58,6 +59,7 @@ def test_upsert_account_logs_event_on_insert_and_change_but_not_on_repeat():
 
     assert changed_again is True
     assert events_after_change == 2
+    conn.close()
 
 
 def test_handle_normalization_treats_variants_as_the_same_account():
@@ -69,6 +71,7 @@ def test_handle_normalization_treats_variants_as_the_same_account():
     assert first is True
     assert second is False
     assert len(list_active_accounts(conn)) == 1
+    conn.close()
 
 
 def test_seed_parks_removed_handles_and_preserves_provider_ids(tmp_path: Path) -> None:
@@ -91,6 +94,7 @@ def test_seed_parks_removed_handles_and_preserves_provider_ids(tmp_path: Path) -
         conn.execute("SELECT status FROM x_accounts WHERE handle = 'remove'").fetchone()[0]
         == "parked"
     )
+    conn.close()
 
 
 def test_seed_clears_checkpoint_when_reply_tag_is_added(tmp_path: Path) -> None:
@@ -105,6 +109,7 @@ def test_seed_clears_checkpoint_when_reply_tag_is_added(tmp_path: Path) -> None:
     seed_from_manual_readme(conn, roster)
 
     assert conn.execute("SELECT COUNT(*) FROM x_fetch_checkpoints").fetchone()[0] == 0
+    conn.close()
 
 
 def test_seed_clears_checkpoint_when_reply_tag_is_removed(tmp_path: Path) -> None:
@@ -119,6 +124,7 @@ def test_seed_clears_checkpoint_when_reply_tag_is_removed(tmp_path: Path) -> Non
     seed_from_manual_readme(conn, roster)
 
     assert conn.execute("SELECT COUNT(*) FROM x_fetch_checkpoints").fetchone()[0] == 0
+    conn.close()
 
 
 def test_seed_keeps_checkpoint_when_other_tags_change(tmp_path: Path) -> None:
@@ -133,6 +139,7 @@ def test_seed_keeps_checkpoint_when_other_tags_change(tmp_path: Path) -> None:
     seed_from_manual_readme(conn, roster)
 
     assert conn.execute("SELECT next_token FROM x_fetch_checkpoints").fetchone()[0] == "page2"
+    conn.close()
 
 
 def test_seed_accepts_new_account_already_tagged(tmp_path: Path) -> None:
@@ -143,3 +150,4 @@ def test_seed_accepts_new_account_already_tagged(tmp_path: Path) -> None:
     seed_from_manual_readme(conn, roster)
 
     assert list_active_accounts(conn)[0].categories == ["no-replies-to-others"]
+    conn.close()

@@ -44,6 +44,7 @@ def test_upsert_and_get_round_trip():
 
     assert written == 3
     assert loaded == sorted(bars, key=lambda bar: bar.bar_date)
+    conn.close()
 
 
 def test_upsert_same_day_replaces():
@@ -57,6 +58,7 @@ def test_upsert_same_day_replaces():
 
     assert len(loaded) == 1
     assert loaded[0].close == 110.0
+    conn.close()
 
 
 def test_get_with_date_range_filters():
@@ -77,6 +79,7 @@ def test_get_with_date_range_filters():
         date(2026, 6, 3),
         date(2026, 6, 4),
     ]
+    conn.close()
 
 
 def test_latest_bar_date():
@@ -92,6 +95,7 @@ def test_latest_bar_date():
 
     assert latest == date(2026, 6, 3)
     assert missing is None
+    conn.close()
 
 
 def test_refresh_ticker_uses_injected_fetcher():
@@ -110,6 +114,7 @@ def test_refresh_ticker_uses_injected_fetcher():
 
     assert written == 2
     assert get_daily_prices(conn, "QQQ") == expected
+    conn.close()
 
 
 def test_bars_for_different_tickers_do_not_collide():
@@ -121,6 +126,7 @@ def test_bars_for_different_tickers_do_not_collide():
 
     assert get_daily_prices(conn, "QQQ") == [qqq]
     assert get_daily_prices(conn, "SPY") == [spy]
+    conn.close()
 
 
 @pytest.mark.parametrize(

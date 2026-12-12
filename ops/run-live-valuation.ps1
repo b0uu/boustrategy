@@ -14,7 +14,7 @@ param(
     [switch]$WhatIf
 )
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 $PublicConfigFile = Join-Path $RepoRoot "ops\public.local.psd1"
 

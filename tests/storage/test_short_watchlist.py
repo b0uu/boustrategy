@@ -127,6 +127,7 @@ def test_history_dates_each_declaration_and_removal() -> None:
     assert first.removal_decision_id == "r1"
     assert [item.decision_id for item in second.declarations] == ["s3"]
     assert second.removed_at is None
+    conn.close()
 
 
 def test_a_due_short_call_must_be_answered_before_the_review_is_accepted(tmp_path: Path) -> None:
@@ -186,6 +187,7 @@ def test_report_scores_a_removed_call_at_its_removal_and_an_open_one_at_the_last
     assert nvda["decision_ids"] == ["s1", "r1"]
     assert (amd["status"], amd["short_return_percent"], amd["days_listed"]) == ("open", 10.8911, 2)
     assert (amd["end_price"], amd["ended_at"], amd["due"]) == (90.0, "2026-09-09", [])
+    conn.close()
 
 
 def test_history_skips_rejected_removals_and_keeps_modes_apart() -> None:
@@ -209,3 +211,4 @@ def test_history_skips_rejected_removals_and_keeps_modes_apart() -> None:
     assert short_watchlist_history(conn, "PAPER") == []
     assert [call.ticker for call in short_watchlist_history(conn, "LIVE", "codex")] == ["NVDA"]
     assert short_watchlist_history(conn, "LIVE", "other") == []
+    conn.close()

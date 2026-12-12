@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -86,6 +87,7 @@ def test_execution_lifecycle_is_append_only_and_idempotent() -> None:
 
     assert latest_execution_status(conn, "be_001") == BrokerExecutionStatus.FILLED
     assert conn.execute("SELECT COUNT(*) FROM broker_execution_events").fetchone()[0] == 3
+    conn.close()
 
 
 def test_submission_event_requires_persisted_execution_record() -> None:
@@ -96,6 +98,7 @@ def test_submission_event_requires_persisted_execution_record() -> None:
 
     with pytest.raises(ValueError, match="missing broker execution record"):
         append_execution_event(conn, _event(intent.order_intent_id, "SUBMITTED", 1, "submit"))
+    conn.close()
 
 
 def test_execution_event_rejects_paper_intent_and_illegal_transition() -> None:
@@ -109,7 +112,8 @@ def test_execution_event_rejects_paper_intent_and_illegal_transition() -> None:
             _event(paper_intent.order_intent_id, "REVIEWED", 0, "paper_review"),
         )
 
-    live_intent = _live_intent(connect(":memory:"))
+    with closing(connect(":memory:")) as source:
+        live_intent = _live_intent(source)
     other_conn = connect(":memory:")
     save_order_intent(other_conn, live_intent)
     with pytest.raises(ValueError, match="illegal broker transition"):
@@ -117,6 +121,8 @@ def test_execution_event_rejects_paper_intent_and_illegal_transition() -> None:
             other_conn,
             _event(live_intent.order_intent_id, "FILLED", 0, "filled"),
         )
+    conn.close()
+    other_conn.close()
 
 
 def test_execution_event_time_cannot_move_backward() -> None:
@@ -127,6 +133,7 @@ def test_execution_event_time_cannot_move_backward() -> None:
 
     with pytest.raises(ValueError, match="cannot move backward"):
         append_execution_event(conn, _event(intent.order_intent_id, "FAILED", 0, "failure"))
+    conn.close()
 
 
 def test_review_requires_current_execution_packet() -> None:
@@ -148,6 +155,7 @@ def test_review_requires_current_execution_packet() -> None:
     )
     with pytest.raises(ValueError, match="expired before broker review"):
         append_execution_event(conn, expired_review)
+    conn.close()
 
 
 def test_cancel_reviewed_packet_without_order_and_after_expiry() -> None:

@@ -705,3 +705,98 @@ def test_a_live_snapshot_episode_review_is_published_without_the_account(tmp_pat
     )
     assert ACCOUNT not in positions.text
     assert "PRIVATE_REVIEW" not in positions.text
+
+
+def _legacy_copy(public: Path, legacy: Path) -> None:
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    shutil.copyfile(public, legacy)
+    with closing(sqlite3.connect(legacy)) as conn:
+        conn.execute("ALTER TABLE public_decisions DROP COLUMN feed_content")
+        conn.commit()
+
+
+def test_feed_follows_a_store_restored_to_the_prior_schema(tmp_path: Path) -> None:
+    import shutil
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, public)
+    _legacy_copy(public, legacy)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id" in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    shutil.copyfile(legacy, public)
+    restored = client.get("/api/public/v2/decisions", params=params)
+
+    assert restored.status_code == 200
+    assert restored.json()["items"][0]["public_summary"]
+    assert "public_run_id" not in restored.json()["items"][0]
+
+
+def test_feed_follows_a_store_restored_in_place_with_the_same_file_metadata(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, public)
+    _legacy_copy(public, legacy)
+    legacy_bytes = legacy.read_bytes()
+    with public.open("ab") as handle:
+        handle.write(bytes(len(legacy_bytes) - public.stat().st_size))
+    before = public.stat()
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id" in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    with public.open("r+b") as handle:
+        handle.write(legacy_bytes)
+    os.utime(public, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = public.stat()
+    restored = client.get("/api/public/v2/decisions", params=params)
+
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+    assert restored.status_code == 200
+    assert "public_run_id" not in restored.json()["items"][0]
+
+
+def test_feed_follows_a_store_upgraded_to_the_compact_schema(tmp_path: Path) -> None:
+    import os
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    current = tmp_path / "new.db"
+    seed(source)
+    publish(source, current)
+    _legacy_copy(current, legacy)
+    os.replace(legacy, public)
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id"
+        not in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    os.replace(current, public)
+    upgraded = client.get("/api/public/v2/decisions", params=params)
+
+    assert upgraded.status_code == 200
+    assert "public_run_id" in upgraded.json()["items"][0]

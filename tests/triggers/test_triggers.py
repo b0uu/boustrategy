@@ -49,6 +49,7 @@ def test_price_threshold_boundary_fires_idempotently(tmp_path: Path) -> None:
     assert first["price_move"] == 1
     assert second["price_move"] == 0
     assert conn.execute("SELECT COUNT(*) FROM trigger_events").fetchone()[0] == 1
+    conn.close()
 
 
 def test_consumed_trigger_is_not_resurrected(tmp_path: Path) -> None:
@@ -68,6 +69,7 @@ def test_consumed_trigger_is_not_resurrected(tmp_path: Path) -> None:
         ]
         == "consumed"
     )
+    conn.close()
 
 
 def test_a_short_call_whose_cover_price_is_reached_raises_one_trigger(tmp_path: Path) -> None:
@@ -91,6 +93,7 @@ def test_a_short_call_whose_cover_price_is_reached_raises_one_trigger(tmp_path: 
     assert first["short_removal_due"] == 1
     assert second.get("short_removal_due", 0) == 0
     assert json.loads(details[0])["due"] == ["cover_below_hit"]
+    conn.close()
 
 
 def test_volume_requires_twenty_prior_bars(tmp_path: Path) -> None:
@@ -101,6 +104,7 @@ def test_volume_requires_twenty_prior_bars(tmp_path: Path) -> None:
     counts = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
 
     assert counts["volume_spike"] == 0
+    conn.close()
 
 
 def test_volume_boundary_fires_with_twenty_prior_bars(tmp_path: Path) -> None:
@@ -111,6 +115,7 @@ def test_volume_boundary_fires_with_twenty_prior_bars(tmp_path: Path) -> None:
     counts = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
 
     assert counts["volume_spike"] == 1
+    conn.close()
 
 
 def test_missing_prior_bar_skips_price_move(tmp_path: Path) -> None:
@@ -121,6 +126,7 @@ def test_missing_prior_bar_skips_price_move(tmp_path: Path) -> None:
     counts = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
 
     assert counts["price_move"] == 0
+    conn.close()
 
 
 def test_calendar_window_fires_once_across_evaluations(tmp_path: Path) -> None:
@@ -138,6 +144,7 @@ def test_calendar_window_fires_once_across_evaluations(tmp_path: Path) -> None:
 
     assert first["calendar_upcoming"] == 1
     assert second["calendar_upcoming"] == 0
+    conn.close()
 
 
 def test_only_headline_routes_fire_digest_trigger(tmp_path: Path) -> None:
@@ -166,6 +173,7 @@ def test_only_headline_routes_fire_digest_trigger(tmp_path: Path) -> None:
     assert conn.execute(
         "SELECT subject FROM trigger_events WHERE trigger_type = 'digest_headline'"
     ).fetchall() == [("1",)]
+    conn.close()
 
 
 def test_expiry_boundary_and_mark_validation(tmp_path: Path) -> None:
@@ -189,6 +197,7 @@ def test_expiry_boundary_and_mark_validation(tmp_path: Path) -> None:
     mark_triggers(conn, [item], "consumed")
     with pytest.raises(ValueError, match="cannot transition"):
         mark_triggers(conn, [item], "expired")
+    conn.close()
 
 
 def test_zero_volume_baseline_is_skipped(tmp_path: Path) -> None:

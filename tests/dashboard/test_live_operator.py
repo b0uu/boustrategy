@@ -144,6 +144,7 @@ def _populate(db_path: Path, config_path: Path) -> None:
         (NOW.isoformat(),),
     )
     conn.commit()
+    conn.close()
 
 
 def test_live_operator_query_degrades_empty_and_projects_safe_diverged_state(
@@ -189,6 +190,7 @@ def test_live_operator_query_degrades_empty_and_projects_safe_diverged_state(
 
     authored = live_operator_status(conn, profiles, now=NOW)
     assert authored["profiles"][0]["run"]["decision_count"] == 1
+    conn.close()
 
 
 def test_live_operator_page_renders_isolated_prompts_and_escapes_private_state(
@@ -232,6 +234,7 @@ def test_live_operator_page_renders_isolated_prompts_and_escapes_private_state(
     assert "data-copy='reasoning-claude' disabled" in response.text
     assert "ep_codex" in response.text
     assert "data-copy='execution-codex' disabled" not in response.text
+    conn.close()
 
 
 def test_live_operator_disables_prompts_for_disabled_profile(tmp_path: Path) -> None:
@@ -327,6 +330,7 @@ def test_reasoning_prompt_requires_the_latest_matching_shared_intake(tmp_path: P
 
     assert "The reasoning run doesn&#x27;t match the latest shared intake." in response.text
     assert "data-copy='reasoning-codex' disabled" in response.text
+    conn.close()
 
 
 def test_private_operator_reports_actual_runtime_attempt(tmp_path: Path) -> None:

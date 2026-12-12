@@ -5,16 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from app.paper.broker import STARTING_CASH, cash_balance
+from app.storage.database import table_exists as table_exists
 from app.x.posts import MAX_MONTHLY_POST_READS
-
-
-def table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-        ).fetchone()
-        is not None
-    )
 
 
 def rows(conn: sqlite3.Connection, table: str, query: str) -> list[dict[str, Any]] | None:
@@ -114,8 +106,7 @@ def overview(conn: sqlite3.Connection, digest_dir: Path) -> dict[str, Any]:
             """
         ).fetchone()[0]
     result["positions"] = portfolio(conn)["positions"]
-    recent_decisions = decisions(conn)
-    result["recent_decisions"] = recent_decisions[:8] if recent_decisions else recent_decisions
+    result["recent_decisions"] = decisions(conn, limit=8)
     result["operational"] = {
         "digest": "available" if result["last_digest"] else "unavailable",
         "regime": "available" if result["regime"] else "unavailable",
@@ -207,17 +198,26 @@ def equity_series(conn: sqlite3.Connection) -> list[float] | None:
     ]
 
 
-def decisions(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
-    items = rows(
+def decisions(conn: sqlite3.Connection, limit: int = 100) -> list[dict[str, Any]] | None:
+    """The latest decisions, each with its status history."""
+    if not table_exists(conn, "decision_records"):
+        return None
+    items = selected_rows(
         conn,
-        "decision_records",
         """
         SELECT decision_id, created_at, ticker, decision, record_json
-        FROM decision_records ORDER BY created_at DESC
+        FROM decision_records ORDER BY created_at DESC LIMIT ?
         """,
+        (limit,),
     )
-    if items is None:
-        return None
+    events: dict[str, list[tuple[str, str, str]]] = {}
+    if items and table_exists(conn, "status_events"):
+        for subject_id, *event in conn.execute(
+            "SELECT subject_id, status, occurred_at, detail FROM status_events "
+            f"WHERE subject_id IN ({', '.join('?' for _ in items)}) ORDER BY event_id",
+            [item["decision_id"] for item in items],
+        ):
+            events.setdefault(subject_id, []).append(tuple(event))
     for item in items:
         record = json.loads(item["record_json"])
         item["regime"] = record.get("regime_state")
@@ -227,20 +227,10 @@ def decisions(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
         item["target_weight"] = record.get("final_target_weight")
         item["operating_mode"] = record.get("operating_mode")
         del item["record_json"]
-        events = (
-            conn.execute(
-                """
-                SELECT status, occurred_at, detail FROM status_events
-                WHERE subject_id = ? ORDER BY event_id
-                """,
-                (item["decision_id"],),
-            ).fetchall()
-            if table_exists(conn, "status_events")
-            else []
-        )
-        item["events"] = events
-        item["final_status"] = events[-1][0] if events else ""
-        item["policy_reasons"] = events[-1][2] if events else ""
+        history = events.get(item["decision_id"], [])
+        item["events"] = history
+        item["final_status"] = history[-1][0] if history else ""
+        item["policy_reasons"] = history[-1][2] if history else ""
     return items
 
 

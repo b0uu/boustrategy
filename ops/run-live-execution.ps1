@@ -4,7 +4,7 @@
 # against the session's report. Safe to run repeatedly: intents that already
 # have an execution record are skipped.
 
-$RepoRoot = "C:\Users\Administrator\Documents\projects\boustrategy"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $LocalConfigFile = Join-Path $RepoRoot "ops\digester.local.psd1"
 
 $LogDir = Join-Path $RepoRoot "data\logs\runtime"

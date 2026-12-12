@@ -38,6 +38,7 @@ def test_an_entry_keeps_its_listing_date_and_takes_the_latest_bound() -> None:
     assert (entries["NVDA"].decision_id, entries["NVDA"].statements) == ("w2", 2)
     assert entries["NVDA"].entry_price_max == 98.0
     assert entries["AMD"].statements == 1
+    conn.close()
 
 
 def test_acting_on_a_ticker_takes_it_off_the_watchlist() -> None:
@@ -51,6 +52,7 @@ def test_acting_on_a_ticker_takes_it_off_the_watchlist() -> None:
         process_decision(conn, listing(decision_id, decision, day, **extra), received_at=RECEIVED)
 
     assert open_watchlist_entries(conn, "PAPER") == {}
+    conn.close()
 
 
 def test_a_later_listing_reopens_a_closed_entry() -> None:
@@ -66,6 +68,7 @@ def test_a_later_listing_reopens_a_closed_entry() -> None:
 
     assert entries["NVDA"].listed_at.day == 6
     assert entries["NVDA"].statements == 1
+    conn.close()
 
 
 def test_entries_keep_execution_modes_apart() -> None:
@@ -81,3 +84,4 @@ def test_entries_keep_execution_modes_apart() -> None:
     assert open_watchlist_entries(conn, "PAPER") == {}
     assert sorted(open_watchlist_entries(conn, "LIVE", "codex")) == ["NVDA"]
     assert open_watchlist_entries(conn, "LIVE", "other") == {}
+    conn.close()

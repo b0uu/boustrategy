@@ -100,6 +100,7 @@ def test_live_submit_requires_run_and_fresh_namespaced_snapshot() -> None:
     assert outcome.order_intent_id == f"oi_{RUN_ID}_dec_001"
     assert conn.execute("SELECT COUNT(*) FROM reasoning_run_decisions").fetchone()[0] == 1
     assert conn.execute("SELECT execution_profile_id FROM order_intents").fetchone()[0] == "codex"
+    conn.close()
 
 
 def test_live_submit_rejects_stale_snapshot_and_wrong_namespace() -> None:
@@ -118,6 +119,7 @@ def test_live_submit_rejects_stale_snapshot_and_wrong_namespace() -> None:
             submission_snapshot_id="snap_codex",
             submitted_at=SUBMITTED_AT,
         )
+    stale.close()
 
 
 def test_live_submit_requires_explicit_submission_snapshot() -> None:
@@ -135,6 +137,7 @@ def test_live_submit_requires_explicit_submission_snapshot() -> None:
             execution_profile=_profile(),
             submitted_at=SUBMITTED_AT,
         )
+    conn.close()
 
 
 def test_live_submit_rejects_wrong_profile_and_account() -> None:
@@ -168,6 +171,7 @@ def test_live_submit_rejects_wrong_profile_and_account() -> None:
             submission_snapshot_id="snap_codex",
             submitted_at=SUBMITTED_AT,
         )
+    conn.close()
 
 
 def test_live_submit_retry_is_idempotent() -> None:
@@ -199,6 +203,7 @@ def test_live_submit_retry_is_idempotent() -> None:
 
     assert second == first
     assert conn.execute("SELECT COUNT(*) FROM reasoning_run_decisions").fetchone()[0] == 1
+    conn.close()
 
 
 def test_live_submit_rolls_back_decision_writes_on_failure(
@@ -251,6 +256,8 @@ def test_live_submit_rolls_back_decision_writes_on_failure(
             submission_snapshot_id="snap_codex",
             submitted_at=SUBMITTED_AT,
         )
+    conn.close()
+    fresh.close()
 
 
 def test_live_submit_preserves_initial_snapshot_and_links_fresh_submission_snapshot() -> None:
@@ -289,6 +296,7 @@ def test_live_submit_preserves_initial_snapshot_and_links_fresh_submission_snaps
     ).fetchone()
     assert outcome.order_intent_id == f"oi_{RUN_ID}_dec_001"
     assert linked == (RUN_ID, "snap_codex_submit")
+    conn.close()
 
 
 @pytest.mark.parametrize("mode", ["missing", "future_only", "valid_and_premature"])
