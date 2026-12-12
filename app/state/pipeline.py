@@ -325,7 +325,7 @@ def process_decision(
 ) -> ProcessOutcome:
     started_transaction = not conn.in_transaction
     if started_transaction:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
     conn.execute("SAVEPOINT decision_processing")
     try:
         result = _process_decision(
@@ -345,6 +345,8 @@ def process_decision(
             conn.rollback()
         raise
     conn.execute("RELEASE decision_processing")
-    if commit:
+    # A caller that opened the transaction owns it, and commits or rolls back with the rest
+    # of its own work.
+    if started_transaction and commit:
         conn.commit()
     return result

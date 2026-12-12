@@ -1,7 +1,7 @@
 import json
 import sys
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -90,13 +90,35 @@ def test_broker_cli_records_submission_and_event(
     assert record_result == {"created": True, "broker_execution_record_id": "be_001"}
 
 
+IN_SESSION = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)
+
+
+class _InSession(datetime):
+    @classmethod
+    def now(cls, tz: object = None) -> "_InSession":
+        return cls.fromtimestamp(IN_SESSION.timestamp(), UTC)
+
+
 def test_broker_cli_builds_packet_without_placing_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     db_path = tmp_path / "broker.db"
-    intent = _live_intent(db_path)
+    conn = connect(db_path)
+    record = valid_decision_record().model_copy(
+        update={"reference_price": 200.1, "reference_price_at": IN_SESSION - timedelta(minutes=5)}
+    )
+    intent = create_order_intent(
+        record,
+        PolicyResult(approved=True),
+        execution_mode=ExecutionMode.LIVE,
+        execution_profile_id="codex",
+    )
+    save_decision_record(conn, record)
+    save_order_intent(conn, intent)
+    conn.close()
+    monkeypatch.setattr("app.broker.packet.datetime", _InSession)
     profiles_path = tmp_path / "profiles.json"
     preflight_path = tmp_path / "preflight.json"
     profiles_path.write_text(
@@ -130,7 +152,7 @@ def test_broker_cli_builds_packet_without_placing_order(
                 "ticker": "NVDA",
                 "bid": 199.9,
                 "ask": 200.1,
-                "quote_at": datetime.now(UTC).isoformat(),
+                "quote_at": (IN_SESSION - timedelta(seconds=2)).isoformat(),
                 "tradable": True,
                 "fractionable": True,
                 "regular_market_hours": True,
@@ -164,7 +186,7 @@ def test_broker_cli_builds_packet_without_placing_order(
 
     # A price that moved out of the allowed range is a labeled block, not a traceback.
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
-    preflight.update(bid=225.0, ask=225.2, quote_at=datetime.now(UTC).isoformat())
+    preflight.update(bid=225.0, ask=225.2, quote_at=(IN_SESSION - timedelta(seconds=2)).isoformat())
     preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
     with pytest.raises(SystemExit) as exited:
         main()

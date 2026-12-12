@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from app.reason.intake import build_intake
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import (
@@ -382,8 +384,9 @@ def test_a_candidate_cash_cannot_fund_is_tested_against_a_reviewed_holding(
     conn.close()
 
 
+@pytest.mark.parametrize(("mu_state", "required_exit"), [("intact", 0), ("invalidated", 1)])
 def test_a_swap_submits_its_buy_first_and_pairs_it_outside_the_daily_limit(
-    tmp_path: Path,
+    tmp_path: Path, mu_state: str, required_exit: int
 ) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -408,7 +411,9 @@ def test_a_swap_submits_its_buy_first_and_pairs_it_outside_the_daily_limit(
             ],
             thesis_reviews=[
                 complete_review(episodes["NVDA"]["episode_id"]),
-                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73).model_copy(
+                    update={"state": mu_state}
+                ),
             ],
             candidates_considered=[amd_clears_the_bar()],
             challenger_reviews=[
@@ -438,9 +443,11 @@ def test_a_swap_submits_its_buy_first_and_pairs_it_outside_the_daily_limit(
         "SELECT ticker, side, decision_id FROM order_intents WHERE ticker IN ('AMD', 'MU') "
         "ORDER BY rowid"
     ).fetchall()
-    pairs = conn.execute("SELECT buy_decision_id, sell_decision_id FROM swap_pairs").fetchall()
+    pairs = conn.execute(
+        "SELECT buy_decision_id, sell_decision_id, required_exit FROM swap_pairs"
+    ).fetchall()
     assert [(ticker, side) for ticker, side, _ in intents] == [("AMD", "BUY"), ("MU", "SELL")]
-    assert pairs == [(intents[0][2], intents[1][2])]
+    assert pairs == [(intents[0][2], intents[1][2], required_exit)]
     conn.close()
 
 

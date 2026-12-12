@@ -1,10 +1,12 @@
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from app.broker.lifecycle import append_execution_event
 from app.orders.create_order_intent import create_order_intent
+from app.performance.storage import ingest
 from app.policy.decision_policy import PolicyResult
 from app.schemas.broker_execution import BrokerExecutionEvent, BrokerExecutionRecord
 from app.schemas.live_execution import LiveExecutionPacket
@@ -310,3 +312,150 @@ def test_execution_packet_round_trips_for_matching_live_profile() -> None:
     assert save_execution_packet(conn, refreshed) is True
     assert conn.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone()[0] == 2
     conn.close()
+
+
+def _live(conn: sqlite3.Connection) -> OrderIntent:
+    intent = create_order_intent(
+        valid_decision_record(),
+        PolicyResult(approved=True),
+        execution_mode=ExecutionMode.LIVE,
+        execution_profile_id="codex",
+    )
+    save_order_intent(conn, intent)
+    save_decision_record(conn, valid_decision_record())
+    return intent
+
+
+def test_a_second_packet_is_refused_while_the_first_is_live_or_after_an_order() -> None:
+    from datetime import timedelta
+
+    conn = connect(":memory:")
+    intent = _live(conn)
+    first = live_execution_packet(intent)
+    save_execution_packet(conn, first)
+    overlapping = first.model_copy(
+        update={
+            "execution_packet_id": "ep_overlapping",
+            "created_at": first.created_at + timedelta(minutes=1),
+        }
+    )
+    later = first.model_copy(
+        update={
+            "execution_packet_id": "ep_later",
+            "created_at": first.expires_at,
+            "quote_at": first.expires_at,
+            "expires_at": first.expires_at + timedelta(minutes=2),
+        }
+    )
+
+    with pytest.raises(ValueError, match="unexpired execution packet"):
+        save_execution_packet(conn, overlapping)
+    assert save_execution_packet(conn, first) is False
+    _review(conn, intent, first.created_at)
+    save_broker_execution_record(conn, _submission(intent, first.created_at))
+    with pytest.raises(ValueError, match="already has a broker execution record"):
+        save_execution_packet(conn, later)
+    conn.close()
+
+
+def test_a_snapshot_whose_write_fails_after_ingest_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.storage.test_holding_reviews import MONDAY_MORNING, snapshot_at
+
+    conn = connect(tmp_path / "boustrategy.db")
+
+    def ingest_then_fail(conn: sqlite3.Connection, observation: object) -> bool:
+        ingest(conn, observation)  # type: ignore[arg-type]
+        raise ValueError("write failed after ingest")
+
+    monkeypatch.setattr("app.storage.records.ingest", ingest_then_fail)
+
+    with pytest.raises(ValueError, match="write failed after ingest"):
+        snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+
+    assert conn.in_transaction is False
+    assert conn.execute("SELECT COUNT(*) FROM reporting_observations").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM live_portfolio_snapshots").fetchone() == (0,)
+    conn.close()
+
+
+def test_a_write_inside_a_callers_transaction_is_the_callers_to_commit(tmp_path: Path) -> None:
+    path = tmp_path / "boustrategy.db"
+    conn = connect(path)
+    intent = _live(conn)
+    conn.execute("BEGIN IMMEDIATE")
+
+    save_execution_packet(conn, live_execution_packet(intent))
+    other = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    seen_before = other.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone()
+    conn.rollback()
+
+    assert seen_before == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone() == (0,)
+    other.close()
+    conn.close()
+
+
+class _CommitFailsOnce(sqlite3.Connection):
+    failed = False
+
+    def commit(self) -> None:
+        if not self.failed:
+            self.failed = True
+            raise sqlite3.OperationalError("disk I/O error")
+        super().commit()
+
+
+def test_a_failed_commit_rolls_back_and_releases_the_write_lock(tmp_path: Path) -> None:
+    path = tmp_path / "boustrategy.db"
+    setup = connect(path)
+    intent = _live(setup)
+    setup.close()
+    writer = sqlite3.connect(path, factory=_CommitFailsOnce, timeout=0)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        save_execution_packet(writer, live_execution_packet(intent))
+    other = sqlite3.connect(path, timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    other.rollback()
+
+    assert writer.in_transaction is False
+    assert other.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone() == (0,)
+    other.close()
+    writer.close()
+
+
+def test_two_writers_racing_for_one_intent_leave_exactly_one_packet(tmp_path: Path) -> None:
+    import threading
+
+    path = tmp_path / "boustrategy.db"
+    setup = connect(path)
+    intent = _live(setup)
+    setup.close()
+    first = live_execution_packet(intent)
+    packets = [first, first.model_copy(update={"execution_packet_id": "ep_racing"})]
+    start = threading.Barrier(2)
+    refused: list[str] = []
+
+    def write(packet: LiveExecutionPacket) -> None:
+        writer = sqlite3.connect(path, timeout=10)
+        start.wait()
+        try:
+            save_execution_packet(writer, packet)
+        except ValueError as error:
+            refused.append(str(error))
+        finally:
+            writer.close()
+
+    threads = [threading.Thread(target=write, args=(packet,)) for packet in packets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    check = connect(path)
+    count = check.execute("SELECT COUNT(*) FROM live_execution_packets").fetchone()
+    check.close()
+    assert count == (1,)
+    assert refused == ["order intent already has an unexpired execution packet"]

@@ -1268,8 +1268,14 @@ def execute_attempt(
                 with immediate(conn):
                     validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
                     conn.execute(
-                        "INSERT INTO swap_pairs VALUES (?, ?, ?)",
-                        (record.decision_id, funding_sale.decision_id, now.isoformat()),
+                        "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, "
+                        "required_exit) VALUES (?, ?, ?, ?)",
+                        (
+                            record.decision_id,
+                            funding_sale.decision_id,
+                            now.isoformat(),
+                            int(funding_sale.ticker in must_exit),
+                        ),
                     )
             snapshot_id = ""
             if run.mode == "live":

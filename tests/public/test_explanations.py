@@ -71,6 +71,7 @@ def test_public_narrative_feed_exports_and_source_retraction(tmp_path: Path) -> 
             ],
         },
     )
+    conn.commit()
     process_decision(conn, data, received_at=NOW)
     conn.close()
     publish(source, public)
@@ -192,6 +193,7 @@ def test_x_typed_source_never_publishes_an_excerpt(tmp_path: Path) -> None:
             },
         ],
     }
+    conn.commit()
     process_decision(conn, data, received_at=NOW)
     conn.close()
     publish(source, public)
@@ -406,6 +408,7 @@ def test_future_source_is_not_decision_evidence_and_private_drafts_stay_private(
         ],
         "stages": [{"stage": "refined_thesis", "summary": "FUTURE_STAGE", "claim_ids": ["later"]}],
     }
+    conn.commit()
     process_decision(conn, data, received_at=NOW)
     conn.close()
     publish(source, public)
@@ -464,6 +467,7 @@ def test_source_published_on_the_utc_date_of_an_evening_et_decision_is_not_eligi
             ],
         },
     )
+    conn.commit()
     process_decision(conn, data, received_at=created_at)
     conn.close()
     publish(source, public)

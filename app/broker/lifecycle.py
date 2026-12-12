@@ -113,6 +113,22 @@ def _append_execution_event(conn: sqlite3.Connection, event: BrokerExecutionEven
             and event.occurred_at >= packet.expires_at
         ):
             raise ValueError("execution packet expired before broker review")
+        if event.status == BrokerExecutionStatus.REVIEWED and (
+            conn.execute(
+                "SELECT 1 FROM broker_execution_records WHERE order_intent_id = ?",
+                (event.order_intent_id,),
+            ).fetchone()
+            or conn.execute(
+                "SELECT 1 FROM live_execution_packets WHERE order_intent_id = ? "
+                "AND execution_packet_id != ? AND julianday(expires_at) > julianday(?)",
+                (
+                    event.order_intent_id,
+                    event.execution_packet_id,
+                    event.occurred_at.astimezone(UTC).isoformat(),
+                ),
+            ).fetchone()
+        ):
+            raise ValueError("order intent already has an order or another live packet")
 
     execution = get_broker_execution_record(conn, event.broker_execution_record_id)
     if event.status in {

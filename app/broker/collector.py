@@ -122,7 +122,15 @@ def snapshot_prompt(profile: ExecutionProfile) -> str:
     )
 
 
-def preflight_prompt(profile: ExecutionProfile, ticker: str) -> str:
+def preflight_prompt(profile: ExecutionProfile, ticker: str, now: datetime | None = None) -> str:
+    today = (now or datetime.now(UTC)).astimezone(NEW_YORK).date()
+    close = session_close(today)
+    hours = (
+        f"Set regular_market_hours to true only if the current New York time is inside today's "
+        f"regular session, 09:30 to {close:%H:%M}."
+        if close is not None
+        else "Today is not a trading day, so set regular_market_hours to false."
+    )
     return (
         "You are a read-only quote collector for an autonomous investment harness. "
         + account_selection(profile)
@@ -130,10 +138,10 @@ def preflight_prompt(profile: ExecutionProfile, ticker: str) -> str:
         "the broker's quote timestamp; call get_equity_tradability for that account to learn "
         "whether the symbol is tradable and whether fractional shares are allowed; call "
         "get_portfolio for account_equity and buying_power; call get_equity_positions and report "
-        f"current_position_value as the market value held in {ticker}, or 0 if none. Set "
-        "regular_market_hours to true only if the current New York time is inside the regular "
-        "09:30 to 16:00 session on a trading day. quote_at must be an ISO 8601 timestamp with a "
-        "timezone offset. Return only the JSON object required by the schema."
+        f"current_position_value as the market value held in {ticker}, or 0 if none. "
+        + hours
+        + " quote_at must be an ISO 8601 timestamp with a timezone offset. Return only the JSON "
+        "object required by the schema."
     )
 
 

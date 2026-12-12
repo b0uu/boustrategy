@@ -225,3 +225,42 @@ def test_legacy_offset_timestamps_sort_by_instant() -> None:
     conn.commit()
     assert latest_execution_status(conn, "be_001") == BrokerExecutionStatus.SUBMITTED
     conn.close()
+
+
+def test_a_packet_cannot_be_reviewed_once_its_intent_has_an_order() -> None:
+    conn = connect(":memory:")
+    intent = _live_intent(conn)
+    first = live_execution_packet(intent)
+    save_execution_packet(conn, first)
+    append_execution_event(conn, _event(intent.order_intent_id, "REVIEWED", 0, "ev_reviewed"))
+    _save_submitted_record(conn, intent)
+    second = first.model_copy(
+        update={
+            "execution_packet_id": "ep_second",
+            "created_at": first.expires_at,
+            "quote_at": first.expires_at,
+            "expires_at": first.expires_at + timedelta(minutes=2),
+        }
+    )
+    conn.execute(
+        "INSERT INTO live_execution_packets (execution_packet_id, order_intent_id, "
+        "execution_profile_id, created_at, expires_at, ticker, side, notional, limit_price, "
+        "packet_json) VALUES (?, ?, 'codex', ?, ?, 'NVDA', 'BUY', 12, 200, ?)",
+        (
+            second.execution_packet_id,
+            intent.order_intent_id,
+            second.created_at.isoformat(),
+            second.expires_at.isoformat(),
+            second.model_dump_json(),
+        ),
+    )
+    conn.commit()
+
+    with pytest.raises(ValueError, match="already has an order"):
+        append_execution_event(
+            conn,
+            _event(intent.order_intent_id, "REVIEWED", 3, "ev_second").model_copy(
+                update={"broker_execution_record_id": "be_002", "execution_packet_id": "ep_second"}
+            ),
+        )
+    conn.close()

@@ -233,3 +233,15 @@ def test_replay_cannot_change_execution_scope() -> None:
     assert process_decision(conn, data) == first
     assert not conn.in_transaction
     conn.close()
+
+
+def test_a_decision_processed_inside_a_callers_transaction_is_not_committed_for_it() -> None:
+    conn = connect(":memory:")
+    conn.execute("BEGIN IMMEDIATE")
+
+    process_decision(conn, valid_decision_record_data())
+
+    assert conn.in_transaction is True
+    conn.rollback()
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
+    conn.close()

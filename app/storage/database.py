@@ -432,6 +432,9 @@ _COLUMNS: dict[str, dict[str, str]] = {
     # replaces it, so a skipped review can say what it waited for; NULL means no scheduler tick
     # saw the occurrence while it was due.
     "schedule_occurrences": {"waited_on": "TEXT"},
+    # Whether the worker judged the funding sale a required exit, so a reconcile failure that
+    # holds the buy doesn't hold that sale. Pairs written before the flag are held, as before.
+    "swap_pairs": {"required_exit": "INTEGER NOT NULL DEFAULT 0"},
 }
 
 # Created after the added columns, which some of them index on older databases.
