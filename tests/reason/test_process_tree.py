@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -24,18 +25,26 @@ def test_closing_the_tree_ends_the_child_and_every_descendant() -> None:
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     child = subprocess.Popen(
         [sys.executable, "-c", CHILD],
         stdout=subprocess.PIPE,
         text=True,
         creationflags=0x00000004,  # CREATE_SUSPENDED, so nothing runs before the job owns it
     )
-    tree = WindowsProcessTree(child.pid)
+    # A child that never reports its grandchild is killed, so the read below ends instead of
+    # hanging the suite.
+    watchdog = threading.Timer(30, child.kill)
+    tree = None
+    grandchild = None
     try:
+        tree = WindowsProcessTree(child.pid)
         tree.resume(child.pid)
+        watchdog.start()
         assert child.stdout is not None
         grandchild_pid = int(child.stdout.readline())
-        grandchild = kernel.OpenProcess(0x00100000, False, grandchild_pid)  # SYNCHRONIZE
+        # SYNCHRONIZE to wait on it, PROCESS_TERMINATE to end it if the test fails first.
+        grandchild = kernel.OpenProcess(0x00100001, False, grandchild_pid)
         alive = child.poll() is None and kernel.WaitForSingleObject(grandchild, 0) != 0
 
         tree.close()
@@ -43,11 +52,16 @@ def test_closing_the_tree_ends_the_child_and_every_descendant() -> None:
         child.wait(timeout=10)
         assert alive
         assert kernel.WaitForSingleObject(grandchild, 10_000) == 0
-        kernel.CloseHandle(grandchild)
     finally:
-        tree.close()
+        watchdog.cancel()
+        if tree is not None:
+            tree.close()
         if child.poll() is None:
             child.kill()
             child.wait()
         if child.stdout is not None:
             child.stdout.close()
+        if grandchild:
+            if kernel.WaitForSingleObject(grandchild, 0) != 0:
+                kernel.TerminateProcess(grandchild, 1)
+            kernel.CloseHandle(grandchild)
