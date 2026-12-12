@@ -604,12 +604,16 @@ def execute_pending(
                 if reconcile_failed
                 else set()
             )
-            # Held buys hold every sale paired with one: selling for a buy that can't go would
-            # leave the cash idle. That includes a paired sale the worker judged a required exit,
-            # since which holding a review judged is not recorded with the pairing; it waits one
-            # tick for a clean reconcile instead of being guessed at.
+            # Held buys hold the sales that only fund them: selling for a buy that can't go would
+            # leave the cash idle. A paired sale the worker judged a required exit goes anyway,
+            # unless its own ticker's exposure is unknown.
             paired_sales = (
-                {row[0] for row in conn.execute("SELECT sell_decision_id FROM swap_pairs")}
+                {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT sell_decision_id FROM swap_pairs WHERE required_exit = 0"
+                    )
+                }
                 if reconcile_failed
                 else set()
             )
