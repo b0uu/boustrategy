@@ -521,8 +521,8 @@ def execute_pending(
     if not profile.enabled:
         raise ValueError(f"execution profile {profile.execution_profile_id} is disabled")
     log_dir.mkdir(parents=True, exist_ok=True)
-    started = now or datetime.now(UTC)
-    # A fixed ``now`` fixes the whole tick unless a clock is given too.
+    # A fixed ``now`` starts the tick and, without a clock, fixes the whole of it.
+    started = now or (clock or (lambda: datetime.now(UTC)))()
     read_clock = clock or ((lambda: started) if now is not None else (lambda: datetime.now(UTC)))
     database = Path(db_path)
     # Two executors on one database and profile would each see the other's intent as

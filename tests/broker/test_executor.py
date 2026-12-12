@@ -1282,6 +1282,26 @@ def test_the_sweep_refuses_to_start_at_the_close(tmp_path: Path) -> None:
     assert results == [{"skipped": "outside_cancel_window"}]
 
 
+def test_a_sweep_given_only_a_clock_starts_at_that_clock(tmp_path: Path) -> None:
+    db_path = tmp_path / "boustrategy.db"
+    half_day_12_50 = datetime(2026, 11, 27, 17, 50, tzinfo=UTC)
+
+    def session(prompt: str, *, schema: Any, **kwargs: Any) -> Any:
+        raise AssertionError("no session should start")
+
+    results = execute_pending(
+        db_path,
+        _profile(),
+        clock=lambda: half_day_12_50,
+        session=session,
+        codex_home=tmp_path,
+        log_dir=tmp_path / "logs",
+        cancel_stale=True,
+    )
+
+    assert results == []
+
+
 def test_a_sweep_defers_a_batch_the_close_would_overtake(tmp_path: Path) -> None:
     db_path = tmp_path / "boustrategy.db"
     start = datetime(2026, 11, 27, 17, 50, tzinfo=UTC)
