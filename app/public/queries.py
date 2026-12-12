@@ -100,12 +100,7 @@ def feed(
     since: str | None = None,
     until: str | None = None,
     run_id: str | None = None,
-    compact: bool | None = None,
 ) -> dict[str, Any]:
-    """One page of the decision feed.
-
-    ``compact`` says whether the store has the compact feed column; None looks it up.
-    """
     if any(ord(char) < 32 and not char.isspace() or ord(char) == 127 for char in q):
         raise ValueError("invalid_search_control_character")
     q = " ".join(q.split())
@@ -172,10 +167,10 @@ def feed(
     ordering = "exact_ticker DESC, " if q.strip() else ""
     if q.strip():
         params.insert(0, search_ticker)
-    has_compact = (
-        any(row[1] == "feed_content" for row in conn.execute("PRAGMA table_info(public_decisions)"))
-        if compact is None
-        else compact
+    # Asked on every request's own connection: a restore can bring back an older layout
+    # without changing anything a file check would see.
+    has_compact = any(
+        row[1] == "feed_content" for row in conn.execute("PRAGMA table_info(public_decisions)")
     )
     content_column = "feed_content" if has_compact else "content"
     rows = conn.execute(

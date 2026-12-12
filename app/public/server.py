@@ -37,9 +37,6 @@ def create_public_app(
         title="BouStrategy public dashboard", docs_url=None, redoc_url=None, openapi_url=None
     )
     published = Path(public_db_path)
-    # Whether the store has the compact feed column, remembered per store file: a restore can
-    # bring back an older layout, so a replaced or rewritten file is asked again.
-    compact_feed_by_store: dict[tuple[int, int, int], bool] = {}
     assets = Path(frontend_dir)
     api_limiter = limiter if limiter is not None else RateLimiter()
     app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
@@ -313,19 +310,10 @@ def create_public_app(
             raise HTTPException(422, "filter_times_require_timezone")
         if since and until and since >= until:
             raise HTTPException(422, "invalid_date_range")
-        stat = published.stat() if published.exists() else None
-        store = (stat.st_ino, stat.st_size, stat.st_mtime_ns) if stat else (0, 0, 0)
         with open_readonly(published) as conn:
-            if store not in compact_feed_by_store:
-                compact_feed_by_store.clear()
-                compact_feed_by_store[store] = any(
-                    row[1] == "feed_content"
-                    for row in conn.execute("PRAGMA table_info(public_decisions)")
-                )
             try:
                 return queries.feed(
                     conn,
-                    compact=compact_feed_by_store[store],
                     portfolio_id=portfolio_id,
                     limit=limit,
                     cursor=cursor,

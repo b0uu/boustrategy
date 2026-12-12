@@ -741,6 +741,42 @@ def test_feed_follows_a_store_restored_to_the_prior_schema(tmp_path: Path) -> No
     assert "public_run_id" not in restored.json()["items"][0]
 
 
+def test_feed_follows_a_store_restored_in_place_with_the_same_file_metadata(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from tests.public.test_public_v2 import seed
+
+    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
+    seed(source)
+    publish(source, public)
+    _legacy_copy(public, legacy)
+    legacy_bytes = legacy.read_bytes()
+    with public.open("ab") as handle:
+        handle.write(bytes(len(legacy_bytes) - public.stat().st_size))
+    before = public.stat()
+    client = TestClient(create_public_app(public))
+    params = {"portfolio_id": "paper"}
+    assert (
+        "public_run_id" in client.get("/api/public/v2/decisions", params=params).json()["items"][0]
+    )
+
+    with public.open("r+b") as handle:
+        handle.write(legacy_bytes)
+    os.utime(public, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = public.stat()
+    restored = client.get("/api/public/v2/decisions", params=params)
+
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+    assert restored.status_code == 200
+    assert "public_run_id" not in restored.json()["items"][0]
+
+
 def test_feed_follows_a_store_upgraded_to_the_compact_schema(tmp_path: Path) -> None:
     import os
 
@@ -764,34 +800,3 @@ def test_feed_follows_a_store_upgraded_to_the_compact_schema(tmp_path: Path) -> 
 
     assert upgraded.status_code == 200
     assert "public_run_id" in upgraded.json()["items"][0]
-
-
-def test_feed_checks_the_store_schema_once_per_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from collections.abc import Iterator
-    from contextlib import contextmanager
-
-    from app.public.database import open_readonly
-    from tests.public.test_public_v2 import seed
-
-    source, public, legacy = tmp_path / "source.db", tmp_path / "public.db", tmp_path / "old.db"
-    seed(source)
-    publish(source, legacy)
-    _legacy_copy(legacy, public)
-    statements: list[str] = []
-
-    @contextmanager
-    def traced(path: Path) -> Iterator[object]:
-        with open_readonly(path) as conn:
-            conn.set_trace_callback(statements.append)
-            yield conn
-
-    monkeypatch.setattr("app.public.server.open_readonly", traced)
-    client = TestClient(create_public_app(public))
-    params = {"portfolio_id": "paper"}
-
-    for _ in range(3):
-        assert client.get("/api/public/v2/decisions", params=params).status_code == 200
-
-    assert sum("table_info(public_decisions)" in sql for sql in statements) == 1
