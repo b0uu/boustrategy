@@ -604,23 +604,12 @@ def execute_pending(
                 if reconcile_failed
                 else set()
             )
-            # Held buys hold the sales that only fund them: selling for a buy that can't go
-            # would leave the cash idle. A sale of a holding whose latest thesis review, as of
-            # the pairing, judged it invalidated goes anyway, as the worker submits it anyway.
-            funding_only = (
-                {
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT s.sell_decision_id FROM swap_pairs s JOIN decision_records d "
-                        "ON d.decision_id = s.sell_decision_id WHERE COALESCE(("
-                        "SELECT json_extract(t.record_json, '$.state') FROM thesis_reviews t "
-                        "WHERE t.mode = 'live' AND t.account_id = ? "
-                        "AND json_extract(t.record_json, '$.ticker') = d.ticker "
-                        "AND julianday(t.reviewed_at) <= julianday(s.created_at) "
-                        "ORDER BY julianday(t.reviewed_at) DESC LIMIT 1), '') != 'invalidated'",
-                        (profile.broker_account_fingerprint,),
-                    )
-                }
+            # Held buys hold every sale paired with one: selling for a buy that can't go would
+            # leave the cash idle. That includes a paired sale the worker judged a required exit,
+            # since which holding a review judged is not recorded with the pairing; it waits one
+            # tick for a clean reconcile instead of being guessed at.
+            paired_sales = (
+                {row[0] for row in conn.execute("SELECT sell_decision_id FROM swap_pairs")}
                 if reconcile_failed
                 else set()
             )
@@ -636,7 +625,7 @@ def execute_pending(
             if reconcile_failed and (
                 intent.side == OrderSide.BUY
                 or intent.ticker in unknown_tickers
-                or intent.decision_id in funding_only
+                or intent.decision_id in paired_sales
             ):
                 results.append(
                     {

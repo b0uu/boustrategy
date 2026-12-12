@@ -1198,28 +1198,45 @@ def test_a_backlog_over_one_session_is_reconciled_in_batches(tmp_path: Path) -> 
     assert [item["reconcile"] for item in results] == [f"ber_{index}" for index in range(51)]
 
 
-def test_a_failed_reconcile_holds_a_sale_that_only_funds_a_held_buy(tmp_path: Path) -> None:
+def test_a_failed_reconcile_holds_every_sale_paired_with_a_held_buy(tmp_path: Path) -> None:
     db_path = tmp_path / "boustrategy.db"
     now = datetime(2026, 9, 10, 15, 32, tzinfo=UTC)
     stuck = _intent(db_path, "dec_amd", "AMD", "BUY", now - timedelta(hours=2))
     _recorded(db_path, stuck, "ber_amd", now - timedelta(minutes=30))
     funding = _intent(db_path, "dec_fund", "MU", "SELL", now - timedelta(minutes=20))
     _intent(db_path, "dec_nvda", "NVDA", "BUY", now - timedelta(minutes=20))
-    required = _intent(db_path, "dec_exit", "INTC", "SELL", now - timedelta(minutes=19))
+    invalidated = _intent(db_path, "dec_exit", "INTC", "SELL", now - timedelta(minutes=19))
     _intent(db_path, "dec_avgo", "AVGO", "BUY", now - timedelta(minutes=19))
-    independent = _intent(db_path, "dec_tsla", "TSLA", "SELL", now - timedelta(minutes=18))
+    reentered = _intent(db_path, "dec_qcom", "QCOM", "SELL", now - timedelta(minutes=18))
+    _intent(db_path, "dec_arm", "ARM", "BUY", now - timedelta(minutes=18))
+    independent = _intent(db_path, "dec_tsla", "TSLA", "SELL", now - timedelta(minutes=17))
     conn = connect(db_path)
     conn.executemany(
         "INSERT INTO swap_pairs VALUES (?, ?, ?)",
-        [("dec_nvda", "dec_fund", now.isoformat()), ("dec_avgo", "dec_exit", now.isoformat())],
+        [
+            ("dec_nvda", "dec_fund", now.isoformat()),
+            ("dec_avgo", "dec_exit", now.isoformat()),
+            ("dec_arm", "dec_qcom", now.isoformat()),
+        ],
     )
-    conn.execute(
-        "INSERT INTO thesis_reviews VALUES ('rev_intc', 'live', 'f00dfeedcafe0001', 'ep_intc', "
-        "?, ?)",
-        (
-            (now - timedelta(hours=1)).isoformat(),
-            json.dumps({"ticker": "INTC", "state": "invalidated"}),
-        ),
+    # INTC's current holding is invalidated; QCOM's invalidation belongs to a holding that was
+    # sold before the current one was bought.
+    conn.executemany(
+        "INSERT INTO thesis_reviews VALUES (?, 'live', 'f00dfeedcafe0001', ?, ?, ?)",
+        [
+            (
+                "rev_intc",
+                "ep_intc",
+                (now - timedelta(hours=1)).isoformat(),
+                json.dumps({"ticker": "INTC", "state": "invalidated"}),
+            ),
+            (
+                "rev_qcom_old",
+                "ep_qcom_old",
+                (now - timedelta(days=30)).isoformat(),
+                json.dumps({"ticker": "QCOM", "state": "invalidated"}),
+            ),
+        ],
     )
     conn.commit()
     conn.close()
@@ -1241,8 +1258,9 @@ def test_a_failed_reconcile_holds_a_sale_that_only_funds_a_held_buy(tmp_path: Pa
         log_dir=tmp_path / "logs",
     )
 
-    assert _for(results, funding)["skipped"] == "awaiting_order_reconciliation"
-    assert launched == [required.order_intent_id, independent.order_intent_id]
+    for paired in (funding, invalidated, reentered):
+        assert _for(results, paired)["skipped"] == "awaiting_order_reconciliation"
+    assert launched == [independent.order_intent_id]
 
 
 def test_the_sweep_refuses_to_start_at_the_close(tmp_path: Path) -> None:
