@@ -15,7 +15,8 @@ _TABLE_SECTIONS = {
     "policy_evaluations": ("details", "performance"),
     "live_execution_packets": ("details",),
     "broker_execution_records": ("details",),
-    "broker_execution_events": ("details",),
+    # The live benchmark comparison starts at the first fill.
+    "broker_execution_events": ("details", "performance"),
     "execution_sessions": ("details",),
     "public_source_records": ("details", "performance"),
     "thesis_reviews": ("performance", "activity"),

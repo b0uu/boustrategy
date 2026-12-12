@@ -466,6 +466,29 @@ def test_public_performance_uses_reporting_and_exact_benchmark_dates(tmp_path: P
     assert client.get("/api/public/v2/portfolios/live/performance?range=1D").status_code == 422
 
 
+def test_a_first_fill_republishes_the_comparison_incrementally(tmp_path: Path) -> None:
+    source, public = tmp_path / "source.db", tmp_path / "public.db"
+    conn = connect(source)
+    for observation in (valuation("start", 10, "100"), valuation("end", 12, "110"), coverage()):
+        ingest(conn, observation)
+    conn.commit()
+    publish(source, public, live_account_id=ACCOUNT, live_profiles=("codex",))
+    conn.execute(
+        "INSERT INTO broker_execution_events (broker_event_id, broker_execution_record_id, "
+        "order_intent_id, execution_packet_id, execution_profile_id, status, occurred_at, "
+        "detail, event_json) VALUES ('bev_first', 'ber_first', 'oi_first', 'ep_first', 'codex', "
+        "'FILLED', '2026-06-10T19:59:00+00:00', '', '{}')"
+    )
+    conn.commit()
+    conn.close()
+
+    publish(source, public, live_account_id=ACCOUNT, live_profiles=("codex",))
+
+    client = TestClient(create_public_app(public))
+    overview = client.get("/api/public/v2/portfolios/live/overview").json()
+    assert overview["benchmark_comparison"]["start_at"] == "2026-06-10T19:59:00+00:00"
+
+
 def test_conflicting_valuation_instant_requires_correction(tmp_path: Path) -> None:
     conn = connect(tmp_path / "source.db")
     ingest(conn, valuation("first", 10, "100"))
