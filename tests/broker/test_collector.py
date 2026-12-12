@@ -537,6 +537,51 @@ def test_an_in_session_snapshot_does_not_count_an_overnight_quote_as_current(
     conn.close()
 
 
+@pytest.mark.parametrize("closed_first", [True, False])
+def test_a_closed_line_does_not_lend_its_quote_to_a_held_line_of_the_same_ticker(
+    tmp_path: Path, closed_first: bool
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    now = datetime(2026, 9, 10, 15, 0, tzinfo=UTC)
+    closed = {
+        "ticker": "NVDA",
+        "market_value": 0.0,
+        "quantity": 0.0,
+        "average_cost": 180.0,
+        "price": 191.25,
+        "quote_at": now.isoformat(),
+    }
+    held = {
+        "ticker": "NVDA",
+        "market_value": 38.25,
+        "quantity": 0.2,
+        "average_cost": 180.0,
+        "price": 191.25,
+        "quote_at": (now - timedelta(hours=15)).isoformat(),
+    }
+    payload = {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 118.25,
+        "buying_power": 80.0,
+        "cash": 80.0,
+        "positions": [closed, held] if closed_first else [held, closed],
+        "broker_reported_at": "",
+    }
+
+    snapshot = collect_snapshot(
+        conn, _profile(), now=now, session=_session(payload, {}), codex_home=tmp_path
+    )
+
+    assert snapshot.reporting is not None
+    reported = snapshot.reporting.positions or []
+    assert [(p.ticker, p.price_quality, p.quote_at) for p in reported] == [
+        ("NVDA", "missing", None)
+    ]
+    assert snapshot.reporting.complete is False
+    conn.close()
+
+
 def test_before_the_calendar_covers_a_previous_session_an_empty_account_still_snapshots(
     tmp_path: Path,
 ) -> None:

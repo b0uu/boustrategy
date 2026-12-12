@@ -253,28 +253,7 @@ def collect_snapshot(
     local = observed_at.astimezone(NEW_YORK)
     close = session_close(local.date())
     opened = datetime.combine(local.date(), time(9, 30), NEW_YORK)
-    quoted = [item for item in observed.positions if item.price is not None and item.quote_at]
-    oldest_current: datetime | None = None
-    # In the regular session a quote must be as fresh as one an order may use; outside it, the
-    # last completed session's prices are the current ones, but nothing older.
-    if close is not None and opened <= local < close:
-        oldest_current = observed_at - timedelta(seconds=profile.max_quote_age_seconds)
-    elif quoted:
-        try:
-            oldest_current = datetime.combine(completed_session(observed_at), time(9, 30), NEW_YORK)
-        except CalendarCoverageError:
-            # Before the calendar covers a completed session, no quote can be shown to be from it.
-            oldest_current = None
-    current_quotes = {
-        item.ticker: min(item.quote_at, observed_at)
-        for item in quoted
-        if item.quote_at is not None
-        and oldest_current is not None
-        and oldest_current <= item.quote_at <= observed_at + QUOTE_CLOCK_SKEW
-    }
-    captured = observed_at
-    positions: list[LivePosition] = []
-    reporting_positions: list[ReportingPosition] = []
+    held_lines: list[tuple[ObservedPosition, Decimal, Decimal | None, Decimal]] = []
     for observation in observed.positions:
         quantity = Decimal(str(observation.quantity))
         price = Decimal(str(observation.price)) if observation.price is not None else None
@@ -285,8 +264,31 @@ def collect_snapshot(
             if price is not None
             else _money(observation.market_value)
         )
-        if value <= 0:
-            continue
+        # A closed line is dropped before freshness is judged, so its quote can never stand in
+        # for a held line of the same ticker.
+        if value > 0:
+            held_lines.append((observation, quantity, price, value))
+    oldest_current: datetime | None = None
+    # In the regular session a quote must be as fresh as one an order may use; outside it, the
+    # last completed session's prices are the current ones, but nothing older.
+    if close is not None and opened <= local < close:
+        oldest_current = observed_at - timedelta(seconds=profile.max_quote_age_seconds)
+    elif any(price is not None and line.quote_at for line, _, price, _ in held_lines):
+        try:
+            oldest_current = datetime.combine(completed_session(observed_at), time(9, 30), NEW_YORK)
+        except CalendarCoverageError:
+            # Before the calendar covers a completed session, no quote can be shown to be from it.
+            oldest_current = None
+    captured = observed_at
+    positions: list[LivePosition] = []
+    reporting_positions: list[ReportingPosition] = []
+    for observation, quantity, price, value in held_lines:
+        current = (
+            price is not None
+            and observation.quote_at is not None
+            and oldest_current is not None
+            and oldest_current <= observation.quote_at <= observed_at + QUOTE_CLOCK_SKEW
+        )
         theme = theme_for_ticker(conn, observation.ticker, profile.execution_profile_id)
         positions.append(
             LivePosition(
@@ -295,7 +297,6 @@ def collect_snapshot(
                 primary_theme_id=theme,
             )
         )
-        current = observation.ticker in current_quotes
         reporting_positions.append(
             ReportingPosition(
                 ticker=observation.ticker,
@@ -305,7 +306,9 @@ def collect_snapshot(
                 if observation.average_cost is not None
                 else None,
                 price=price,
-                quote_at=current_quotes[observation.ticker] if current else None,
+                quote_at=min(observation.quote_at, observed_at)
+                if current and observation.quote_at is not None
+                else None,
                 price_quality="current" if current else "missing",
                 theme=theme,
                 asset_class="equity",
