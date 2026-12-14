@@ -375,7 +375,14 @@ def test_a_transient_runner_failure_before_submitting_auto_retries_once_inside_g
 
 
 @pytest.mark.parametrize(
-    "blocker", ["submitting_stage", "persisted_decision", "grace_expired", "log_write_failed"]
+    "blocker",
+    [
+        "submitting_stage",
+        "persisted_decision",
+        "grace_expired",
+        "log_write_failed",
+        "second_failure",
+    ],
 )
 def test_a_failed_scheduled_attempt_never_auto_retries_once_any_fence_is_unmet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str
@@ -421,10 +428,77 @@ def test_a_failed_scheduled_attempt_never_auto_retries_once_any_fence_is_unmet(
         )
         conn.commit()
 
-    later = NOW + timedelta(minutes=45 if blocker == "grace_expired" else 5)
+    if blocker == "second_failure":
+        assert [item["status"] for item in tick(NOW + timedelta(minutes=5))] == ["failed"]
+    attempts = 2 if blocker == "second_failure" else 1
+
+    later = NOW + timedelta(minutes=45 if blocker == "grace_expired" else 10)
     assert tick(later) == []
-    assert len(prompts) == 1
-    assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == 1
+    assert len(prompts) == attempts
+    assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == attempts
+    conn.close()
+
+
+def test_a_live_retry_reuses_its_prepared_run_after_the_legacy_record_failed(
+    tmp_path: Path,
+) -> None:
+    from tests.reason.test_live_submit import _profile
+    from tests.reason.test_runtime import live_run
+
+    conn = connect(tmp_path / "live-retry.db")
+    live_run(conn, tmp_path)
+    save_schedule(
+        conn,
+        ScheduleRevision(
+            schedule_id="live-close",
+            revision=1,
+            mode="live",
+            account_id="0" * 16,
+            execution_profile_id="codex",
+            schedule_mode="scheduled",
+            enabled=True,
+            configured_at=NOW - timedelta(hours=2),
+        ),
+        _profile(),
+    )
+    observe(
+        conn,
+        SchedulerObservation(
+            schedule_id="live-close",
+            revision=1,
+            observed_at=NOW,
+            observer="worker",
+            configured=True,
+            enabled=True,
+        ),
+    )
+    prompts: list[str] = []
+
+    def flaky(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            raise RunnerFailure("runner_failed")
+        return AuthoredOutput(public_summary="No action after review.")
+
+    def tick(moment: datetime) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            conn,
+            "live-close",
+            "model",
+            moment,
+            output_dir=tmp_path / "live-intakes",
+            log_root=tmp_path / "live-logs",
+            digest_dir=tmp_path / "live-digests",
+            profile=_profile(),
+            runner=flaky,
+            clock=lambda: moment,
+        )
+
+    assert [item["status"] for item in tick(NOW)] == ["failed"]
+    assert conn.execute("SELECT result FROM reasoning_runs").fetchone()[0] == "FAILED"
+    assert [item["status"] for item in tick(NOW + timedelta(minutes=5))] == ["no_action"]
+    assert len(prompts) == 2
+    assert conn.execute("SELECT COUNT(*) FROM runtime_runs").fetchone()[0] == 1
     conn.close()
 
 
