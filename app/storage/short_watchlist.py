@@ -31,27 +31,38 @@ class ShortCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ticker: str
+    # The live profile that holds the call; None for paper calls.
+    execution_profile_id: str | None = None
     declarations: list[ShortDeclaration]
     removed_at: datetime | None = None
     removal_decision_id: str | None = None
     removal_price: float | None = None
 
 
-def short_removal_status(call: ShortCall, latest_close: float | None, on_date: date) -> list[str]:
+def short_removal_status(
+    call: ShortCall, latest_close: float | None, on_date: date, *, close_date: date | None
+) -> list[str]:
     """Name every removal condition an open call has already met.
 
     Prices are judged on completed closes, not intraday touches: the harness sees prices through
-    daily bars, so an intraday rule would fire or not depending on when it happened to look.
+    daily bars, so an intraday rule would fire or not depending on when it happened to look. A
+    close from before the latest declaration's New York day can't meet conditions set after it.
     """
     if call.removed_at is not None:
         return []
-    conditions = call.declarations[-1].removal_conditions
+    latest = call.declarations[-1]
+    conditions = latest.removal_conditions
     if conditions is None:
         return []
+    close = (
+        latest_close
+        if close_date is not None and close_date >= latest.declared_at.astimezone(NEW_YORK).date()
+        else None
+    )
     due = []
-    if latest_close is not None and latest_close <= conditions.cover_below:
+    if close is not None and close <= conditions.cover_below:
         due.append("cover_below_hit")
-    if latest_close is not None and latest_close >= conditions.stop_above:
+    if close is not None and close >= conditions.stop_above:
         due.append("stop_above_hit")
     if on_date >= conditions.review_by:
         due.append("review_by_reached")
@@ -108,7 +119,9 @@ def short_call_report(
                 "removal_conditions": latest.removal_conditions.model_dump(mode="json")
                 if latest.removal_conditions
                 else None,
-                "due": short_removal_status(call, close, on_date),
+                "due": short_removal_status(
+                    call, close, on_date, close_date=bars[-1].bar_date if bars else None
+                ),
                 "decision_ids": [item.decision_id for item in call.declarations]
                 + ([call.removal_decision_id] if call.removal_decision_id else []),
             }
@@ -159,7 +172,9 @@ def short_watchlist_history(
         call = open_calls.get(key)
         if record.decision == Decision.SHORT_WATCHLIST:
             if call is None:
-                call = ShortCall(ticker=record.ticker, declarations=[])
+                call = ShortCall(
+                    ticker=record.ticker, execution_profile_id=profile_id, declarations=[]
+                )
                 open_calls[key] = call
                 calls.append(call)
             call.declarations.append(

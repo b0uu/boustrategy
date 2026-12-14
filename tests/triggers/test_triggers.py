@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from app.prices.cache import PriceBar, upsert_daily_prices
+from app.schemas.order_intent import ExecutionMode
 from app.state.pipeline import process_decision
 from app.storage.database import connect
 from app.triggers.evaluate import evaluate_triggers
@@ -72,17 +73,29 @@ def test_consumed_trigger_is_not_resurrected(tmp_path: Path) -> None:
     conn.close()
 
 
+def june_short(decision_id: str) -> dict[str, object]:
+    """A short call declared before the synthetic bars, covering below 96."""
+    return short_call(
+        decision_id,
+        "SHORT_WATCHLIST",
+        1,
+        120.0,
+        created_at=datetime(2026, 6, 20, 15, tzinfo=UTC),
+        reference_price_at=datetime(2026, 6, 20, 14, 55, tzinfo=UTC),
+        short_removal_conditions={
+            "cover_below": 96.0,
+            "stop_above": 144.0,
+            "review_by": "2026-07-15",
+        },
+    )
+
+
 def test_a_short_call_whose_cover_price_is_reached_raises_one_trigger(tmp_path: Path) -> None:
     conn = connect(tmp_path / "synthetic.db")
     # The call covers below 96; the last close of 95 has met that condition.
     bars = _bars(2, final_close=95.0)
     upsert_daily_prices(conn, bars)
-    process_decision(
-        conn,
-        short_call("s1", "SHORT_WATCHLIST", 1, 120.0),
-        paper_context(conn),
-        received_at=RECEIVED,
-    )
+    process_decision(conn, june_short("s1"), paper_context(conn), received_at=RECEIVED)
 
     first = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
     second = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
@@ -207,4 +220,32 @@ def test_zero_volume_baseline_is_skipped(tmp_path: Path) -> None:
     result = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
     assert result["volume_spike"] == 0
     assert result["volume_spike_skipped"] == 1
+    conn.close()
+
+
+def test_paper_and_live_calls_on_one_ticker_each_raise_their_own_trigger(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    bars = _bars(2, final_close=95.0)
+    upsert_daily_prices(conn, bars)
+    process_decision(conn, june_short("paper"), paper_context(conn), received_at=RECEIVED)
+    for profile in ("codex", "other"):
+        process_decision(
+            conn,
+            june_short(f"live-{profile}"),
+            received_at=RECEIVED,
+            execution_mode=ExecutionMode.LIVE,
+            execution_profile_id=profile,
+        )
+
+    counts = evaluate_triggers(conn, ["NVDA"], bars[-1].bar_date)
+    subjects = [
+        row[0]
+        for row in conn.execute(
+            "SELECT subject FROM trigger_events WHERE trigger_type = 'short_removal_due' "
+            "ORDER BY subject"
+        )
+    ]
+
+    assert counts["short_removal_due"] == 3
+    assert subjects == ["LIVE:codex:NVDA", "LIVE:other:NVDA", "PAPER:NVDA"]
     conn.close()

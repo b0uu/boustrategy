@@ -272,7 +272,9 @@ def build_intake(
                 f"  - removal conditions: cover below {conditions.cover_below}, stop above "
                 f"{conditions.stop_above}, review by {conditions.review_by.isoformat()}"
             )
-        due = short_removal_status(call, last_close, on_date)
+        due = short_removal_status(
+            call, last_close, on_date, close_date=bars[-1].bar_date if bars else None
+        )
         if due:
             lines.append(
                 f"  - REMOVAL DUE ({', '.join(due)}): remove it or re-underwrite it with new "

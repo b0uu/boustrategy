@@ -79,16 +79,27 @@ def open_call(conditions: ShortRemovalConditions | None = CONDITIONS) -> ShortCa
     )
 
 
+CLOSED_ON = date(2026, 9, 19)
+
+
 def test_removal_status_names_each_condition_the_price_has_already_met() -> None:
     before = date(2026, 9, 20)
 
-    assert short_removal_status(open_call(), 110.0, before) == []
-    assert short_removal_status(open_call(), 96.0, before) == ["cover_below_hit"]
-    assert short_removal_status(open_call(), 95.0, before) == ["cover_below_hit"]
-    assert short_removal_status(open_call(), 144.0, before) == ["stop_above_hit"]
-    assert short_removal_status(open_call(), None, before) == []
-    assert short_removal_status(open_call(), 110.0, date(2026, 10, 1)) == ["review_by_reached"]
-    assert short_removal_status(open_call(), 95.0, date(2026, 10, 2)) == [
+    assert short_removal_status(open_call(), 110.0, before, close_date=CLOSED_ON) == []
+    assert short_removal_status(open_call(), 96.0, before, close_date=CLOSED_ON) == [
+        "cover_below_hit"
+    ]
+    assert short_removal_status(open_call(), 95.0, before, close_date=CLOSED_ON) == [
+        "cover_below_hit"
+    ]
+    assert short_removal_status(open_call(), 144.0, before, close_date=CLOSED_ON) == [
+        "stop_above_hit"
+    ]
+    assert short_removal_status(open_call(), None, before, close_date=CLOSED_ON) == []
+    assert short_removal_status(open_call(), 110.0, date(2026, 10, 1), close_date=CLOSED_ON) == [
+        "review_by_reached"
+    ]
+    assert short_removal_status(open_call(), 95.0, date(2026, 10, 2), close_date=CLOSED_ON) == [
         "cover_below_hit",
         "review_by_reached",
     ]
@@ -98,8 +109,32 @@ def test_a_removed_or_unconditioned_call_is_never_due() -> None:
     removed = open_call()
     removed.removed_at = datetime(2026, 9, 10, tzinfo=UTC)
 
-    assert short_removal_status(removed, 95.0, date(2026, 10, 2)) == []
-    assert short_removal_status(open_call(conditions=None), 95.0, date(2026, 10, 2)) == []
+    assert short_removal_status(removed, 95.0, date(2026, 10, 2), close_date=CLOSED_ON) == []
+    assert (
+        short_removal_status(
+            open_call(conditions=None), 95.0, date(2026, 10, 2), close_date=CLOSED_ON
+        )
+        == []
+    )
+
+
+def test_a_close_from_before_the_call_was_declared_never_meets_its_conditions() -> None:
+    # Declared 2026-09-01 at 11:00 in New York.
+    on_date = date(2026, 9, 20)
+
+    earlier = short_removal_status(open_call(), 95.0, on_date, close_date=date(2026, 8, 31))
+
+    assert earlier == []
+
+
+def test_a_close_on_the_declarations_new_york_day_meets_its_conditions() -> None:
+    call = open_call()
+    # 02:00 UTC on 2026-09-02 is still the evening of 2026-09-01 in New York.
+    call.declarations[-1].declared_at = datetime(2026, 9, 2, 2, tzinfo=UTC)
+
+    that_day = short_removal_status(call, 95.0, date(2026, 9, 20), close_date=date(2026, 9, 1))
+
+    assert that_day == ["cover_below_hit"]
 
 
 def test_history_dates_each_declaration_and_removal() -> None:

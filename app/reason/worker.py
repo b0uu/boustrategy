@@ -356,7 +356,8 @@ def unanswered_short_calls(
             continue
         bars = get_daily_prices(conn, call.ticker, end=on_date)
         close = bars[-1].close if bars else None
-        due = short_removal_status(call, close, on_date)
+        close_date = bars[-1].bar_date if bars else None
+        due = short_removal_status(call, close, on_date, close_date=close_date)
         if not due:
             continue
         answer = answered.get(call.ticker)
@@ -383,6 +384,7 @@ def unanswered_short_calls(
             ),
             close,
             on_date,
+            close_date=close_date,
         ):
             problems.append(
                 f"short call {call.ticker} was re-underwritten with conditions the current price "
