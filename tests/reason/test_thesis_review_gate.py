@@ -718,7 +718,9 @@ def test_a_review_restates_the_range_and_loosens_it_only_with_evidence(tmp_path:
         run,
         AuthoredOutput(
             thesis_reviews=[
-                complete_review(episode).model_copy(update={"realization_price_low": None})
+                complete_review(episode).model_copy(
+                    update={"realization_price_low": None, "realization_price_high": None}
+                )
             ],
             public_summary="x",
         ),

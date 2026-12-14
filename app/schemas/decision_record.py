@@ -211,6 +211,21 @@ class InvestmentDecisionRecord(BaseModel):
             raise ValueError("a BUY or ADD's invalidation_price must sit below its reference_price")
         return self
 
+    @field_validator("theme_ids", "strategy_belief_ids", "thesis_invalidation_criteria")
+    @classmethod
+    def no_blank_entries(cls, value: list[str]) -> list[str]:
+        if any(not item.strip() for item in value):
+            raise ValueError("list entries cannot be blank")
+        return value
+
+    @field_validator("theme_ids", "strategy_belief_ids", "primary_theme_id")
+    @classmethod
+    def exact_identifiers(cls, value: list[str] | str | None) -> list[str] | str | None:
+        identifiers = [value] if isinstance(value, str) else value or []
+        if any(item != item.strip() for item in identifiers):
+            raise ValueError("identifiers cannot carry surrounding whitespace")
+        return value
+
     @field_validator("ticker")
     @classmethod
     def normalize_ticker(cls, value: str) -> str:

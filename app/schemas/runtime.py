@@ -118,14 +118,31 @@ class AuthoredThesisReview(RuntimeModel):
     private_notes: str | None = Field(default=None, max_length=4000)
     sources_opened: list[str] = Field(default_factory=list, max_length=12)
     x_posts: list[CitedXPost] = Field(default_factory=list, max_length=10)
-    realization_price_low: float | None = Field(default=None, gt=0.0)
-    realization_price_high: float | None = Field(default=None, gt=0.0)
-    invalidation_price: float | None = Field(default=None, gt=0.0)
+    realization_price_low: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    realization_price_high: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    invalidation_price: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     range_basis: str | None = Field(default=None, max_length=1000)
     # The new fact behind raising the range or lowering the invalidation price.
     range_change_evidence: str | None = Field(default=None, max_length=2000)
     # Whether a price move behind this review was the whole market's, the thesis's, or both.
     move_attribution: Literal["market", "thesis", "both"] | None = None
+
+    @model_validator(mode="after")
+    def ordered_prices(self) -> "AuthoredThesisReview":
+        low, high = self.realization_price_low, self.realization_price_high
+        if (low is None) != (high is None):
+            raise ValueError(
+                "realization_price_low and realization_price_high are recorded together"
+            )
+        if low is not None and high is not None and low > high:
+            raise ValueError("realization_price_low cannot exceed realization_price_high")
+        if (
+            self.invalidation_price is not None
+            and low is not None
+            and self.invalidation_price >= low
+        ):
+            raise ValueError("invalidation_price must sit below realization_price_low")
+        return self
 
 
 class CandidateConsidered(RuntimeModel):
