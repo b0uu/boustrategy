@@ -49,8 +49,8 @@ def event_review_cause(
     cutoff = close - timedelta(minutes=15)
     if not datetime.combine(local.date(), time(9, 45), NEW_YORK) <= local <= cutoff:
         return None
-    configured = [
-        due
+    schedules = [
+        schedule
         for (record,) in conn.execute(
             "SELECT record_json FROM schedule_revisions s WHERE revision = "
             "(SELECT MAX(revision) FROM schedule_revisions WHERE schedule_id = s.schedule_id)"
@@ -58,18 +58,26 @@ def event_review_cause(
         for schedule in [ScheduleRevision.model_validate_json(record)]
         if schedule.mode == "live"
         and schedule.execution_profile_id == snapshot.execution_profile_id
-        and schedule.enabled
-        and not schedule.paused
-        for due in [due_at(schedule, local.date())]
-        if due is not None
     ]
-    # A database without live schedules (a test, a fresh install) falls back to the standard
-    # review times, dropping any that a half day's early close leaves no room for.
-    scheduled = configured or [
-        datetime.combine(local.date(), slot, NEW_YORK)
-        for slot in SCHEDULED_SLOTS
-        if datetime.combine(local.date(), slot, NEW_YORK) <= cutoff
-    ]
+    # Only reviews the scheduler will start on its own quiet an alert. A database with no live
+    # schedule for the profile at all (a test, a fresh install) falls back to the standard review
+    # times, dropping any that a half day's early close leaves no room for; schedules that exist
+    # but are manual, disabled or paused quiet nothing.
+    scheduled = (
+        [
+            due
+            for schedule in schedules
+            if schedule.schedule_mode == "scheduled" and schedule.enabled and not schedule.paused
+            for due in [due_at(schedule, local.date())]
+            if due is not None
+        ]
+        if schedules
+        else [
+            datetime.combine(local.date(), slot, NEW_YORK)
+            for slot in SCHEDULED_SLOTS
+            if datetime.combine(local.date(), slot, NEW_YORK) <= cutoff
+        ]
+    )
     if any(abs(local - due) < SLOT_QUIET for due in scheduled):
         return None
     if conn.execute("SELECT 1 FROM runtime_attempts WHERE status='running'").fetchone():

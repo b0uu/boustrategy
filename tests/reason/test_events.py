@@ -228,3 +228,35 @@ def test_an_event_review_whose_intake_assembly_fails_releases_its_slot_and_retri
         ("event-2", "FAILED"),
     ]
     conn.close()
+
+
+@pytest.mark.parametrize("inactive", ["manual", "disabled", "paused"])
+def test_only_active_automatic_review_times_quiet_alerts_once_schedules_are_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inactive: str
+) -> None:
+    conn = connect(tmp_path / f"{inactive}.db")
+    _in_crisis(monkeypatch)
+    snapshot = _snapshot(conn, _at(REGULAR_DAY, 11))
+    save_schedule(
+        conn,
+        ScheduleRevision(
+            schedule_id="live-midday",
+            revision=1,
+            mode="live",
+            account_id="0" * 16,
+            execution_profile_id="codex",
+            schedule_mode="manual" if inactive == "manual" else "scheduled",
+            enabled=inactive != "disabled",
+            paused=inactive == "paused",
+            slot="midday",
+            due_local=time(13),
+            early_close_due_local=None,
+            configured_at=_at(REGULAR_DAY, 8),
+        ),
+        _profile(),
+    )
+
+    near_inactive = events.event_review_cause(conn, snapshot, _at(REGULAR_DAY, 13, 10))
+
+    assert near_inactive == "crisis"
+    conn.close()
