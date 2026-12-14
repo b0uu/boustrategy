@@ -78,7 +78,7 @@ if ($Minutes -gt 45 -or $Minutes -lt -15) {
 
 # Step 1: deterministic market preparation (prices, regime, calendar, triggers).
 $PaperOut = "data/reason_runs/$SessionDate"
-$Output = @(& python -m app.reason.run prepare --date $SessionDate --out $PaperOut 2>&1)
+$Output = @(& python -m app.reason.run prepare --date $SessionDate --out $PaperOut --allow-missing-digest 2>&1)
 $ExitCode = $LASTEXITCODE
 $Output | Out-File -FilePath $LogFile -Append -Encoding utf8
 if ($ExitCode -ne 0) {
