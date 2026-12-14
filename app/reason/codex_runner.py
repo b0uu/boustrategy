@@ -31,8 +31,8 @@ def research_activity(log_dir: Path) -> dict[str, int]:
     """Count what an authoring session actually did, from its own event log.
 
     Codex records each web tool call as a ``web_search`` item: ``search`` actions are
-    queries and other actions open or read pages. Token usage comes from the turn
-    summary. A missing or unreadable log counts as no activity.
+    queries, and an open is counted only in the forms Codex is seen to log one. Token usage
+    comes from the turn summary. A missing or unreadable log counts as no activity.
     """
     activity = {"searches": 0, "opens": 0, "reasoning_tokens": 0, "output_tokens": 0}
     try:
@@ -51,7 +51,19 @@ def research_activity(log_dir: Path) -> dict[str, int]:
             if item.get("type") == "web_search":
                 action = item.get("action")
                 kind = action.get("type") if isinstance(action, dict) else None
-                activity["searches" if kind == "search" else "opens"] += 1
+                query = item.get("query")
+                # Codex logs a page open as "other" with the page's URL or an empty query, and a
+                # find within a page as "other" with its quoted pattern. Only an open counts;
+                # anything else, or an action it doesn't recognize, isn't a page read.
+                opened = kind == "open_page" or (
+                    kind == "other"
+                    and isinstance(query, str)
+                    and (query == "" or query.startswith(("https://", "http://")))
+                )
+                if kind == "search":
+                    activity["searches"] += 1
+                elif opened:
+                    activity["opens"] += 1
         if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
             usage = event["usage"]
             activity["reasoning_tokens"] += int(usage.get("reasoning_output_tokens") or 0)
