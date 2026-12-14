@@ -20,11 +20,12 @@ from app.reason.run import prepare_live_runs
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
 from app.schemas.live_execution import LivePortfolioSnapshot
+from app.schemas.reasoning_run import ReasoningRun, ReasoningRunResult
 from app.schemas.runtime import RuntimeRun, ScheduleRevision
 from app.storage.crisis import crisis_reasons
 from app.storage.database import connect
 from app.storage.holding_reviews import MANDATORY_REASONS, holdings_due
-from app.storage.records import get_live_portfolio_snapshot
+from app.storage.records import complete_reasoning_run, get_live_portfolio_snapshot
 from app.storage.schedules import due_at
 from app.triggers.store import insert_trigger, trigger_id
 from app.x.calendar import NEW_YORK, session_close
@@ -131,11 +132,15 @@ def main() -> None:
         if not insert_trigger(conn, "event_review", cause, today, today, {"cause": cause}):
             print(json.dumps({"cause": None}))
             return
+        # Numbered from the event reviews already prepared today, not from the triggers: a start
+        # that failed gives its trigger back but keeps its reasoning row, whose identity a new
+        # start must not reuse.
         count = conn.execute(
-            "SELECT COUNT(*) FROM trigger_events WHERE trigger_type='event_review' AND fired_at=?",
-            (today.isoformat(),),
+            "SELECT COUNT(*) FROM reasoning_runs WHERE session_date=? AND execution_profile_id=? "
+            "AND slot LIKE 'event-%'",
+            (today.isoformat(), profile.execution_profile_id),
         ).fetchone()[0]
-        slot = f"event-{count}"
+        slot = f"event-{count + 1}"
         collector = partial(
             collect_snapshot,
             conn,
@@ -144,6 +149,7 @@ def main() -> None:
             codex_home=default_codex_home(),
             log_dir=Path(args.logs) / "collector",
         )
+        legacy = None
         try:
             fresh = collector()
             legacy = prepare_live_runs(
@@ -154,32 +160,45 @@ def main() -> None:
                 [(profile.execution_profile_id, args.model, fresh.portfolio_snapshot_id)],
                 digest_dir=args.digest_dir,
             )[0]
+            intake = Path(legacy.shared_bundle_path)
+            run = RuntimeRun(
+                run_id=f"runtime_{legacy.reasoning_run_id}",
+                mode="live",
+                account_id=profile.broker_account_fingerprint,
+                execution_profile_id=profile.execution_profile_id,
+                session_date=today,
+                slot=slot,
+                prepared_at=datetime.now(UTC),
+                intake_path=str(intake.resolve()),
+                intake_sha256=hashlib.sha256(intake.read_bytes()).hexdigest(),
+                reasoning_run_id=legacy.reasoning_run_id,
+                origin="event",
+                trigger_ids=[trigger_id("event_review", cause, today)],
+            )
+            prepared = assemble_intake(conn, run, Path(args.out), profile)
         except Exception:
             # Nothing was reviewed, so a broker or preparation blip must not spend the day's
-            # slot or silence the cause: the next valuation tick can start it again.
+            # slot or silence the cause: the next valuation tick can start it again. A reasoning
+            # row already prepared is closed as failed rather than left waiting.
             conn.rollback()
             conn.execute(
                 "DELETE FROM trigger_events WHERE trigger_id=?",
                 (trigger_id("event_review", cause, today),),
             )
             conn.commit()
+            if legacy is not None:
+                complete_reasoning_run(
+                    conn,
+                    ReasoningRun.model_validate(
+                        {
+                            **legacy.model_dump(),
+                            "result": ReasoningRunResult.FAILED,
+                            "completed_at": datetime.now(UTC),
+                            "public_summary": "The event review could not be prepared.",
+                        }
+                    ),
+                )
             raise
-        intake = Path(legacy.shared_bundle_path)
-        run = RuntimeRun(
-            run_id=f"runtime_{legacy.reasoning_run_id}",
-            mode="live",
-            account_id=profile.broker_account_fingerprint,
-            execution_profile_id=profile.execution_profile_id,
-            session_date=today,
-            slot=slot,
-            prepared_at=datetime.now(UTC),
-            intake_path=str(intake.resolve()),
-            intake_sha256=hashlib.sha256(intake.read_bytes()).hexdigest(),
-            reasoning_run_id=legacy.reasoning_run_id,
-            origin="event",
-            trigger_ids=[trigger_id("event_review", cause, today)],
-        )
-        prepared = assemble_intake(conn, run, Path(args.out), profile)
         attempt = execute_attempt(
             conn,
             prepared.run_id,

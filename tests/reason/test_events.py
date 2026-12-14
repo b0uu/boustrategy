@@ -174,3 +174,57 @@ class _Frozen:
 
     def now(self, tz: object = None) -> datetime:
         return self._now
+
+
+def test_an_event_review_whose_intake_assembly_fails_releases_its_slot_and_retries_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "event.db"
+    now = _at(REGULAR_DAY, 11, 40)
+    setup = connect(database)
+    fresh = _snapshot(setup, datetime.now(UTC) - timedelta(minutes=1))
+    setup.close()
+
+    def broken(*args: object, **kwargs: object) -> object:
+        raise ValueError("assembly failed")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(events, "datetime", _Frozen(now))
+    monkeypatch.setattr(events, "load_live_profiles", lambda path: [])
+    monkeypatch.setattr(events, "get_live_profile", lambda profiles, name: _profile())
+    monkeypatch.setattr(events, "default_codex_home", lambda: tmp_path)
+    monkeypatch.setattr(events, "event_review_cause", lambda *args: "crisis")
+    monkeypatch.setattr(events, "collect_snapshot", lambda *args, **kwargs: fresh)
+    monkeypatch.setattr(events, "assemble_intake", broken)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "events",
+            "--db",
+            str(database),
+            "--profile",
+            "codex",
+            "--model",
+            "model",
+            "--digest-dir",
+            str(tmp_path / "digests"),
+        ],
+    )
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="assembly failed"):
+            events.main()
+
+    conn = connect(database)
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM trigger_events WHERE trigger_type='event_review'"
+        ).fetchone()[0]
+        == 0
+    )
+    assert conn.execute("SELECT slot, result FROM reasoning_runs ORDER BY slot").fetchall() == [
+        ("event-1", "FAILED"),
+        ("event-2", "FAILED"),
+    ]
+    conn.close()
