@@ -414,8 +414,7 @@ def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
         (datetime.now(UTC).isoformat(), datetime.now(UTC).isoformat()),
     )
     conn.execute(
-        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('2', ?)",
-        ((datetime.now(UTC) - timedelta(days=1)).isoformat(),),
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('2', '2026-07-19T15:00:00+00:00')"
     )
     conn.commit()
     store_note(conn, date(2026, 7, 20), "morning", "judge", "first")
@@ -746,10 +745,11 @@ def test_cycle_still_crashes_for_a_started_run_that_is_plausibly_alive(tmp_path:
 def test_digests_carry_only_recently_queued_articles(tmp_path: Path) -> None:
     conn = connect(tmp_path / "articles.db")
     insert_new_posts(conn, [_post("fresh", "fresh link"), _post("week", "week link")])
-    insert_new_posts(conn, [_post("old", "old link")])
+    insert_new_posts(conn, [_post("old", "old link"), _post("later", "later link")])
     conn.executemany(
         "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
         [
+            ("later", "2026-07-21T15:00:00+00:00"),
             ("fresh", "2026-07-19T15:00:00+00:00"),
             ("week", "2026-07-15T15:00:00+00:00"),
             ("old", "2026-07-01T15:00:00+00:00"),
@@ -766,6 +766,7 @@ def test_digests_carry_only_recently_queued_articles(tmp_path: Path) -> None:
     assert "status/week" not in daily_queue and "status/old" not in daily_queue
     assert "status/fresh" in weekly_queue and "status/week" in weekly_queue
     assert "status/old" not in weekly_queue
+    assert "status/later" not in daily_queue and "status/later" not in weekly_queue
     conn.close()
 
 

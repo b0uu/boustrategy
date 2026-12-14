@@ -407,9 +407,11 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
         """
         SELECT p.url, q.queued_at FROM x_article_queue AS q
         JOIN x_posts AS p ON p.post_id = q.post_id
-        WHERE q.status = 'pending' AND substr(q.queued_at, 1, 10) > ? ORDER BY q.queued_at
+        WHERE q.status = 'pending' AND substr(q.queued_at, 1, 10) > ?
+          AND substr(q.queued_at, 1, 10) <= ?
+        ORDER BY q.queued_at
         """,
-        ((digest_date - timedelta(days=3)).isoformat(),),
+        ((digest_date - timedelta(days=3)).isoformat(), day),
     ).fetchall()
     # Only the last three days' links: the whole backlog had grown to hundreds of rows per digest.
     lines += ["", "## Article queue", ""]
@@ -489,10 +491,10 @@ def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path
     articles = conn.execute(
         """
         SELECT p.url, q.status, q.resolution FROM x_article_queue q
-        JOIN x_posts p ON p.post_id = q.post_id WHERE substr(q.queued_at, 1, 10) > ?
-        ORDER BY q.queued_at
+        JOIN x_posts p ON p.post_id = q.post_id
+        WHERE substr(q.queued_at, 1, 10) BETWEEN ? AND ? ORDER BY q.queued_at
         """,
-        ((end_date - timedelta(days=7)).isoformat(),),
+        (start, end),
     ).fetchall()
     runs = conn.execute(
         """
