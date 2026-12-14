@@ -17,6 +17,8 @@ LINK_ONLY_MAX_CHARS = 40
 # Task Scheduler kills a digester run at 30 minutes, so a run still 'started' past this age is
 # a corpse: nothing is writing to it, and reviews must neither wait on it nor refuse to resume it.
 STALE_RUN_AGE = timedelta(minutes=45)
+# A same-day digester run started after the given run; parameters: run_id, run_id, started_at.
+_LATER_RUN = "substr(run_id, 1, 10) = substr(?, 1, 10) AND run_id != ? AND started_at > ?"
 # Nothing resolves queued articles on its own, so a link left unread for two weeks is old news.
 ARTICLE_EXPIRY = timedelta(days=14)
 _URL_PATTERN = re.compile(r"https?://\S+")
@@ -108,16 +110,30 @@ def cycle(
             raise RuntimeError(f"{run_id} is stuck with status {existing[0]}")
         started_at = existing[1]
         prior_reads = existing[2]
-        # Only the run as it was read is resumed: a second worker recovering the same run at the
-        # same moment finds it changed and stops instead of fetching it again.
+        # A later slot's export starts from the last completed run, so it already covers
+        # everything this run would fetch: once one has started, this run is closed as failed
+        # instead of resumed into an overlap. Otherwise only the run as it was read is resumed, so
+        # of two workers recovering it at the same moment only one fetches again.
+        if conn.execute(
+            "SELECT 1 FROM x_runs WHERE " + _LATER_RUN, (run_id, run_id, started_at)
+        ).fetchone():
+            conn.execute(
+                "UPDATE x_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?) "
+                "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ?",
+                (_now().isoformat(), run_id, existing[0], existing[3]),
+            )
+            conn.commit()
+            print(f"{run_id}: a later run has started and covers it, recorded as failed")
+            return
         resumed = conn.execute(
             "UPDATE x_runs SET status = 'started', finished_at = NULL, activity_at = ? "
-            "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ?",
-            (_now().isoformat(), run_id, existing[0], existing[3]),
+            "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ? "
+            "AND NOT EXISTS (SELECT 1 FROM x_runs WHERE " + _LATER_RUN + ")",
+            (_now().isoformat(), run_id, existing[0], existing[3], run_id, run_id, started_at),
         ).rowcount
         if not resumed:
             conn.commit()
-            raise RuntimeError(f"{run_id} was already resumed by another worker")
+            raise RuntimeError(f"{run_id} was already resumed by another worker or a later run")
     else:
         started_at = _now().isoformat()
         conn.execute(
@@ -214,19 +230,35 @@ def cycle(
     ).fetchone()
     cutoff = previous[0] if previous is not None else (_now() - timedelta(hours=24)).isoformat()
     _, exported = _export_posts(conn, Path(out_dir), cutoff)
-    conn.execute(
+    # A later slot that started while this run was fetching exports from the last completed run
+    # on, so it covers this run's posts; this run is failed rather than exported beside it.
+    recorded = conn.execute(
         """
         UPDATE x_runs SET posts_fetched = ?, posts_exported = ?, reads_used = ?,
             status = 'exported', finished_at = ? WHERE run_id = ?
-        """,
+            AND NOT EXISTS (SELECT 1 FROM x_runs WHERE """
+        + _LATER_RUN
+        + ")",
         (
             len(new_rows),
             exported,
             prior_reads + reads_before - reads_after,
             _now().isoformat(),
             run_id,
+            run_id,
+            run_id,
+            started_at,
         ),
-    )
+    ).rowcount
+    if not recorded:
+        conn.rollback()
+        conn.execute(
+            "UPDATE x_runs SET reads_used = ?, status = 'failed', finished_at = ? WHERE run_id = ?",
+            (prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
+        )
+        conn.commit()
+        print(f"{run_id}: a later run started while it fetched and covers it, recorded as failed")
+        return
     conn.commit()
     print(
         f"{run_id}: fetched={len(new_rows)} exported={exported} "

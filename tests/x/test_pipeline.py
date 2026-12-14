@@ -914,3 +914,70 @@ def test_only_one_of_two_workers_recovering_a_killed_run_fetches_again(tmp_path:
 
         assert fetches == ["b"]
         assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
+
+
+def _stale_morning(conn: sqlite3.Connection) -> str:
+    started = (datetime.now(UTC) - timedelta(minutes=50)).isoformat()
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, activity_at) "
+        "VALUES ('2026-07-20-morning', 'morning', ?, ?)",
+        (started, started),
+    )
+    conn.commit()
+    return started
+
+
+def test_a_stale_run_overtaken_by_a_later_slot_mid_recovery_fails_and_the_next_slot_covers_it(
+    tmp_path: Path,
+) -> None:
+    from app.reason.run import _completed_digest_runs
+
+    database = tmp_path / "overlap.db"
+    with closing(connect(database)) as setup:
+        _stale_morning(setup)
+
+    def midday_fetch(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("mid", "midday evidence")])
+
+    def morning_fetch(target: sqlite3.Connection) -> None:
+        with closing(connect(database)) as other:
+            cycle(other, "midday", date(2026, 7, 20), tmp_path / "midday", midday_fetch)
+            other.execute("UPDATE x_runs SET status='digested' WHERE run_id='2026-07-20-midday'")
+            other.commit()
+        insert_new_posts(target, [_post("late", "fetched after midday finished")])
+
+    with closing(connect(database)) as conn:
+        cycle(conn, "morning", date(2026, 7, 20), tmp_path / "morning", morning_fetch)
+
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "failed",
+            "2026-07-20-midday": "digested",
+        }
+        digest = tmp_path / "2026-07-20.md"
+        digest.write_text("# digest\n", encoding="utf-8")
+        assert _completed_digest_runs(conn, date(2026, 7, 20), digest) == ["2026-07-20-midday"]
+
+        cycle(conn, "afternoon", date(2026, 7, 20), tmp_path / "afternoon", lambda _: None)
+        exported = (tmp_path / "afternoon" / "batch_001.jsonl").read_text(encoding="utf-8")
+        assert '"post_id": "late"' in exported
+
+
+def test_a_stale_run_is_not_resumed_once_a_later_slot_has_routed_its_own_articles(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "intervening.db")
+    _stale_morning(conn)
+
+    def midday_fetch(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("link", "https://example.com/a")])
+
+    cycle(conn, "midday", date(2026, 7, 20), tmp_path / "midday", midday_fetch)
+    fetches: list[str] = []
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "morning", lambda _: fetches.append("x"))
+
+    assert fetches == []
+    assert conn.execute(
+        "SELECT status FROM x_runs WHERE run_id='2026-07-20-morning'"
+    ).fetchone() == ("failed",)
+    conn.close()
