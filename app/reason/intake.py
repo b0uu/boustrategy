@@ -11,7 +11,12 @@ from app.prices.cache import get_daily_prices
 from app.reason.codex_runner import MAX_PROMPT_BYTES
 from app.storage.short_watchlist import short_removal_status, short_watchlist_history
 from app.storage.watchlist import open_watchlist_entries
-from app.x.calendar import completed_through, previous_session
+from app.x.calendar import (
+    COVERAGE_START,
+    CalendarCoverageError,
+    completed_through,
+    previous_session,
+)
 
 _DAILY_DIGEST = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 _RULES_BANNER = "RULES NOT YET SIGNED OFF"
@@ -185,7 +190,12 @@ def build_intake(
     # A headline trigger repeats a post the digests below already print, and one from before
     # the last two sessions is no longer news; both stay pending, just out of the prompt.
     printed = "\n".join(digest_lines)
-    recent_from = previous_session(previous_session(on_date)).isoformat()
+    # The calendar starts on COVERAGE_START, so in its first sessions "two sessions back" is
+    # everything it covers.
+    try:
+        recent_from = previous_session(previous_session(on_date)).isoformat()
+    except CalendarCoverageError:
+        recent_from = COVERAGE_START.isoformat()
     shown = [
         item
         for item in triggers

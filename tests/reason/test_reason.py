@@ -948,3 +948,25 @@ def test_live_preparation_waits_on_a_newer_digest_in_flight_and_banners_a_lost_d
     with pytest.raises(FileNotFoundError):
         _completed_digest_runs(conn, date(2026, 8, 27), digests / "2026-08-27.md", now=start)
     conn.close()
+
+
+def test_an_intake_near_the_start_of_calendar_coverage_still_renders_its_triggers(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "coverage.db")
+    day = date(2026, 1, 5)
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "early",
+        day,
+        day,
+        {"handle": "a", "reason": "r", "url": "https://x.com/a/status/early"},
+    )
+
+    bundle = build_intake(conn, day, tmp_path / "out", tmp_path / "digests").read_text(
+        encoding="utf-8"
+    )
+
+    assert "status/early" in bundle
+    conn.close()
