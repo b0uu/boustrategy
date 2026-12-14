@@ -348,24 +348,26 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
     # reality instead of stalling the rest of the day.
     day_runs = conn.execute(
         """
-        SELECT run_id, slot, started_at, status
+        SELECT run_id, slot, COALESCE(activity_at, started_at), status
         FROM x_runs WHERE substr(run_id, 1, 10) = ?
         """,
         (day,),
     ).fetchall()
     latest_completed = max(
         (
-            (started_at, _SLOT_ORDER.get(slot, 99))
-            for _, slot, started_at, status in day_runs
+            (active_at, _SLOT_ORDER.get(slot, 99))
+            for _, slot, active_at, status in day_runs
             if status in ("routed", "digested")
         ),
         default=None,
     )
+    # Runs are ordered by when they last (re)started: a run resumed after a later slot completed
+    # fetched posts that slot's digest never saw, so it isn't superseded by it.
     if latest_completed is not None:
         superseded = [
             (run_id,)
-            for run_id, slot, started_at, status in day_runs
-            if status == "exported" and (started_at, _SLOT_ORDER.get(slot, 99)) < latest_completed
+            for run_id, slot, active_at, status in day_runs
+            if status == "exported" and (active_at, _SLOT_ORDER.get(slot, 99)) < latest_completed
         ]
         if superseded:
             conn.executemany("UPDATE x_runs SET status = 'failed' WHERE run_id = ?", superseded)

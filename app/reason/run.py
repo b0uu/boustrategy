@@ -96,11 +96,14 @@ def _completed_digest_runs(
     """
     if not digest_path.is_file() and not allow_missing_digest:
         raise FileNotFoundError(f"missing same-day digest: {digest_path}")
+    # A run is placed by when it last (re)started, not by its original start, which stays the
+    # watermark for the posts it fetched: a morning run resumed after midday's digest holds posts
+    # that digest never saw.
     rows = [
-        (run_id, slot, started_at, "failed" if status == "started" and expired else status)
-        for run_id, slot, started_at, status, expired in conn.execute(
+        (run_id, slot, active_at, "failed" if status == "started" and expired else status)
+        for run_id, slot, active_at, status, expired in conn.execute(
             """
-        SELECT run_id, slot, started_at, status,
+        SELECT run_id, slot, COALESCE(activity_at, started_at), status,
             julianday(COALESCE(activity_at, started_at)) <= julianday(?) AS expired
         FROM x_runs WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
         """,
@@ -111,8 +114,8 @@ def _completed_digest_runs(
         raise ValueError(f"no digester run recorded for {on_date}")
     latest_digested = max(
         (
-            (started_at, _DIGEST_SLOT_ORDER.get(slot, 99))
-            for _, slot, started_at, status in rows
+            (active_at, _DIGEST_SLOT_ORDER.get(slot, 99))
+            for _, slot, active_at, status in rows
             if status == "digested"
         ),
         default=None,
@@ -122,12 +125,12 @@ def _completed_digest_runs(
     # digested run doesn't either. One still running does, so a review never races its digest.
     incomplete = [
         f"{run_id}:{status}"
-        for run_id, slot, started_at, status in rows
+        for run_id, slot, active_at, status in rows
         if status not in ("digested", "failed")
         and not (
             status == "exported"
             and latest_digested is not None
-            and (started_at, _DIGEST_SLOT_ORDER.get(slot, 99)) < latest_digested
+            and (active_at, _DIGEST_SLOT_ORDER.get(slot, 99)) < latest_digested
         )
     ]
     if incomplete:

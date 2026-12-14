@@ -988,3 +988,50 @@ def test_a_digest_with_only_a_synthesis_still_reaches_the_review(tmp_path: Path)
     assert "Quiet tape; nothing new on holdings." in bundle
     assert "No ACTIONABLE headline items." in bundle
     conn.close()
+
+
+def test_a_resumed_digester_run_exported_after_a_later_slot_completed_is_not_superseded(
+    tmp_path: Path,
+) -> None:
+    from app.x.pipeline import render_digest
+
+    conn = connect(tmp_path / "resumed-export.db")
+    digest = tmp_path / "2026-06-10.md"
+    digest.write_text("# digest\n", encoding="utf-8")
+    conn.executemany(
+        "INSERT INTO x_runs (run_id, slot, started_at, activity_at, status) VALUES (?, ?, ?, ?, ?)",
+        [
+            (
+                "2026-06-10-morning",
+                "morning",
+                "2026-06-10T13:45:00+00:00",
+                "2026-06-10T21:45:00+00:00",
+                "exported",
+            ),
+            (
+                "2026-06-10-midday",
+                "midday",
+                "2026-06-10T17:45:00+00:00",
+                "2026-06-10T17:45:00+00:00",
+                "digested",
+            ),
+        ],
+    )
+    conn.commit()
+    now = datetime(2026, 6, 10, 22, tzinfo=UTC)
+
+    with pytest.raises(ValueError, match="aren't complete"):
+        _completed_digest_runs(conn, date(2026, 6, 10), digest, allow_missing_digest=True, now=now)
+    render_digest(conn, date(2026, 6, 10), digest)
+    assert conn.execute(
+        "SELECT status FROM x_runs WHERE run_id='2026-06-10-morning'"
+    ).fetchone() == ("exported",)
+
+    conn.execute("UPDATE x_runs SET status='routed' WHERE run_id='2026-06-10-morning'")
+    conn.commit()
+    render_digest(conn, date(2026, 6, 10), digest)
+    assert sorted(_completed_digest_runs(conn, date(2026, 6, 10), digest, now=now)) == [
+        "2026-06-10-midday",
+        "2026-06-10-morning",
+    ]
+    conn.close()
