@@ -740,3 +740,49 @@ def test_cycle_still_crashes_for_a_started_run_that_is_plausibly_alive(tmp_path:
     with pytest.raises(RuntimeError, match="stuck"):
         cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
     conn.close()
+
+
+def test_digests_carry_only_recently_queued_articles(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "articles.db")
+    insert_new_posts(conn, [_post("fresh", "fresh link"), _post("week", "week link")])
+    insert_new_posts(conn, [_post("old", "old link")])
+    conn.executemany(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
+        [
+            ("fresh", "2026-07-19T15:00:00+00:00"),
+            ("week", "2026-07-15T15:00:00+00:00"),
+            ("old", "2026-07-01T15:00:00+00:00"),
+        ],
+    )
+    conn.commit()
+
+    daily = render_digest(conn, date(2026, 7, 20), tmp_path / "daily.md")
+    weekly = render_weekly(conn, date(2026, 7, 20), tmp_path / "weekly.md")
+
+    daily_queue = daily.split("## Article queue")[1].split("## Synthesis")[0]
+    weekly_queue = weekly.split("## Article queue")[1].split("## Synthesis")[0]
+    assert "status/fresh" in daily_queue
+    assert "status/week" not in daily_queue and "status/old" not in daily_queue
+    assert "status/fresh" in weekly_queue and "status/week" in weekly_queue
+    assert "status/old" not in weekly_queue
+    conn.close()
+
+
+def test_cycle_expires_articles_left_pending_for_two_weeks(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "expiry.db")
+    now = datetime.now(UTC)
+    conn.executemany(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
+        [
+            ("stale", (now - timedelta(days=15)).isoformat()),
+            ("recent", (now - timedelta(days=2)).isoformat()),
+        ],
+    )
+    conn.commit()
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
+
+    assert conn.execute(
+        "SELECT post_id, status FROM x_article_queue ORDER BY post_id"
+    ).fetchall() == [("recent", "pending"), ("stale", "expired")]
+    conn.close()

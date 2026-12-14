@@ -829,3 +829,53 @@ def test_paper_preparation_only_waives_a_missing_x_digest_when_explicitly_allowe
     assert len(banners) == 1
     assert "X digest unavailable for 2026-06-10" in str(banners[0])
     conn.close()
+
+
+def test_pending_headline_triggers_skip_what_the_digests_print_and_anything_two_sessions_old(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    today, stale = date(2026, 6, 10), date(2026, 6, 5)
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "printed",
+        today,
+        today,
+        {"handle": "a", "reason": "r", "url": "https://x.com/a/status/printed"},
+    )
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "unprinted",
+        today,
+        today,
+        {"handle": "b", "reason": "r", "url": "https://x.com/b/status/unprinted"},
+    )
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "old",
+        stale,
+        stale,
+        {"handle": "c", "reason": "r", "url": "https://x.com/c/status/old"},
+    )
+    insert_trigger(conn, "price_move", "NVDA", stale, stale, {"move": "large"})
+    digest_dir = tmp_path / "digests"
+    digest_dir.mkdir()
+    (digest_dir / "2026-06-10.md").write_text(
+        "# 2026-06-10\n\n## Actionable\n\n- @a | 2026-06-10 | Chips | r | "
+        "https://x.com/a/status/printed\n",
+        encoding="utf-8",
+    )
+
+    bundle = build_intake(conn, today, tmp_path / "out", digest_dir).read_text(encoding="utf-8")
+    pending = bundle.split("## Pending triggers")[1].split("## Recent daily digests")[0]
+
+    assert "unprinted" in pending
+    assert "price_move / NVDA" in pending
+    assert "status/printed" not in pending
+    assert "status/old" not in pending
+    assert "2 digest headline triggers" in pending
+    assert len(json.loads((tmp_path / "out" / "triggers.json").read_text())) == 4
+    conn.close()

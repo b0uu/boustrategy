@@ -10,7 +10,7 @@ from app.paper.context import _latest_close, portfolio_context
 from app.prices.cache import get_daily_prices
 from app.storage.short_watchlist import short_removal_status, short_watchlist_history
 from app.storage.watchlist import open_watchlist_entries
-from app.x.calendar import completed_through
+from app.x.calendar import completed_through, previous_session
 
 _DAILY_DIGEST = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 _RULES_BANNER = "RULES NOT YET SIGNED OFF"
@@ -159,32 +159,52 @@ def build_intake(
                 f"- Components: `{json.dumps(json.loads(regime[4]), sort_keys=True)}`",
             ]
         )
-    lines.extend(["", "## Pending triggers", ""])
-    lines.extend(
-        f"- `{item['trigger_id']}`: {item['trigger_type']} / {item['subject']} / "
-        f"{json.dumps(item['details'], sort_keys=True)}"
-        for item in triggers
-    )
-    if not triggers:
-        lines.append("None.")
-    lines.extend(["", "## Recent daily digests", ""])
     # The latest day comes whole, notable and context posts and the digester's synthesis
     # included, since a review can build or reject a thesis on any of them. Earlier days keep
     # only their headlines.
+    digest_lines: list[str] = []
     for index, path in enumerate(digest_paths):
-        lines.append(f"### `{path.as_posix()}`")
+        digest_lines.append(f"### `{path.as_posix()}`")
         sections = _digest_sections(
             path,
             ("Actionable", "Notable", "Context", "Synthesis") if index == 0 else ("Actionable",),
         )
-        lines.extend(
+        digest_lines.extend(
             sections
             if any(line.startswith(("- ", "* ")) for line in sections)
             else ["- No ACTIONABLE headline items."]
         )
-        lines.append("")
+        digest_lines.append("")
     if not digest_paths:
+        digest_lines.append("None.")
+    # A headline trigger repeats a post the digests below already print, and one from before
+    # the last two sessions is no longer news; both stay pending, just out of the prompt.
+    printed = "\n".join(digest_lines)
+    recent_from = previous_session(previous_session(on_date)).isoformat()
+    shown = [
+        item
+        for item in triggers
+        if item["trigger_type"] != "digest_headline"
+        or (
+            item["fired_at"][:10] >= recent_from
+            and not (item["details"].get("url") and item["details"]["url"] in printed)
+        )
+    ]
+    lines.extend(["", "## Pending triggers", ""])
+    lines.extend(
+        f"- `{item['trigger_id']}`: {item['trigger_type']} / {item['subject']} / "
+        f"{json.dumps(item['details'], sort_keys=True)}"
+        for item in shown
+    )
+    if not triggers:
         lines.append("None.")
+    if len(shown) < len(triggers):
+        lines.append(
+            f"Left out: {len(triggers) - len(shown)} digest headline triggers already printed in "
+            "the digests below or older than two sessions."
+        )
+    lines.extend(["", "## Recent daily digests", ""])
+    lines.extend(digest_lines)
     # Nothing resolves queued articles, so the queue only grows; a review sees those queued over
     # the days its digests cover, as older links are no longer news.
     since = digest_paths[-1].stem if digest_paths else on_date.isoformat()

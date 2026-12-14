@@ -17,6 +17,8 @@ LINK_ONLY_MAX_CHARS = 40
 # Task Scheduler kills a digester run at 30 minutes, so a run still 'started' past this age is
 # a corpse: nothing is writing to it, and reviews must neither wait on it nor refuse to resume it.
 STALE_RUN_AGE = timedelta(minutes=45)
+# Nothing resolves queued articles on its own, so a link left unread for two weeks is old news.
+ARTICLE_EXPIRY = timedelta(days=14)
 _URL_PATTERN = re.compile(r"https?://\S+")
 _RANKS = ("headline", "notable", "context")
 _TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,11}$")
@@ -81,6 +83,12 @@ def cycle(
         print(f"{run_date.isoformat()} {slot}: calendar no-op")
         return
 
+    conn.execute(
+        "UPDATE x_article_queue SET status = 'expired' WHERE status = 'pending' "
+        "AND julianday(queued_at) < julianday(?)",
+        ((_now() - ARTICLE_EXPIRY).isoformat(),),
+    )
+    conn.commit()
     run_id = f"{run_date.isoformat()}-{slot}"
     existing = conn.execute(
         "SELECT status, started_at, reads_used FROM x_runs WHERE run_id = ?", (run_id,)
@@ -396,9 +404,11 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
         """
         SELECT p.url, q.queued_at FROM x_article_queue AS q
         JOIN x_posts AS p ON p.post_id = q.post_id
-        WHERE q.status = 'pending' ORDER BY q.queued_at
-        """
+        WHERE q.status = 'pending' AND substr(q.queued_at, 1, 10) > ? ORDER BY q.queued_at
+        """,
+        ((digest_date - timedelta(days=3)).isoformat(),),
     ).fetchall()
+    # Only the last three days' links: the whole backlog had grown to hundreds of rows per digest.
     lines += ["", "## Article queue", ""]
     lines += [f"- {url} | queued {queued_at}" for url, queued_at in articles]
     events = upcoming_events(conn, digest_date, 7)
@@ -476,8 +486,10 @@ def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path
     articles = conn.execute(
         """
         SELECT p.url, q.status, q.resolution FROM x_article_queue q
-        JOIN x_posts p ON p.post_id = q.post_id ORDER BY q.queued_at
-        """
+        JOIN x_posts p ON p.post_id = q.post_id WHERE substr(q.queued_at, 1, 10) > ?
+        ORDER BY q.queued_at
+        """,
+        ((end_date - timedelta(days=7)).isoformat(),),
     ).fetchall()
     runs = conn.execute(
         """

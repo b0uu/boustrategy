@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -810,4 +811,147 @@ def test_a_failed_attempt_keeps_the_stage_it_failed_in_and_a_log_write_failure_i
 
     assert quiet_attempt.status == "no_action"
     assert quiet_attempt.failed_stage is None
+    conn.close()
+
+
+def _sectioned_intake(context_lines: int = 200) -> str:
+    prior = [
+        {"ticker": ticker, "created_at": f"2026-06-0{day}T15:00:00+00:00", "thesis": "t" * 1000}
+        for ticker, day in (("AMD", 3), ("MU", 1), ("NVDA", 2))
+    ]
+    return "\n".join(
+        [
+            "# Reasoning intake bundle",
+            "",
+            "## Pending triggers",
+            "",
+            "- `price_move:NVDA:2026-06-01`: price_move / NVDA / {}",
+            *(
+                f"- `digest_headline:p{index}:2026-06-0{index}`: digest_headline / p{index} / "
+                + "h" * 300
+                for index in range(1, 4)
+            ),
+            "",
+            "## Recent daily digests",
+            "",
+            "### `data/digests/2026-06-10.md`",
+            "",
+            "#### Actionable",
+            "- keep the actionable headline",
+            "",
+            "#### Notable",
+            *(f"- notable {index} " + "n" * 200 for index in range(20)),
+            "",
+            "#### Context",
+            *(f"- context {index} " + "c" * 200 for index in range(context_lines)),
+            "",
+            "#### Synthesis",
+            "keep the synthesis",
+            "",
+            "# Prior authored context for current holdings",
+            "",
+            json.dumps(prior, sort_keys=True),
+            "",
+            "These are prior decision records.",
+        ]
+    )
+
+
+def test_an_oversized_prompt_gives_up_low_priority_intake_in_order_and_says_so() -> None:
+    from app.reason.codex_runner import MAX_PROMPT_BYTES
+    from app.reason.runtime_prepare import fit_prompt
+
+    intake = _sectioned_intake()
+    tail = "\nfacts"
+
+    def head(over: int) -> str:
+        return "H" * (MAX_PROMPT_BYTES - len(intake.encode()) - len(tail) + over)
+
+    trimmable = sum(
+        len(line.encode()) + 1
+        for line in intake.split("\n")
+        if line.startswith(("- context", "- notable", "- `digest_headline"))
+    )
+
+    untouched = fit_prompt(head(0), intake, tail)
+    light = fit_prompt(head(5_000), intake, tail)
+    heavy = fit_prompt(head(trimmable + 1_500), intake, tail)
+
+    assert untouched == head(0) + intake + tail
+    assert len(light.encode()) <= MAX_PROMPT_BYTES
+    assert "from digest Context to stay within prompt budget]" in light
+    assert "- context 0 " not in light and "- context 199 " in light
+    assert "- notable 19 " in light and "from digest Notable" not in light
+    assert len(heavy.encode()) <= MAX_PROMPT_BYTES
+    for section in (
+        "digest Context",
+        "digest Notable",
+        "older digest_headline pending triggers",
+        "older prior context",
+    ):
+        assert f"from {section} to stay within prompt budget]" in heavy
+    for kept in ("keep the actionable headline", "keep the synthesis", "price_move / NVDA"):
+        assert kept in heavy
+    assert "digest_headline / p" not in heavy
+    prior = heavy.split("# Prior authored context for current holdings\n\n")[1]
+    assert [item["ticker"] for item in json.loads(prior.split("\n")[0])] == ["AMD"]
+    with pytest.raises(RunnerFailure, match="intake_too_large"):
+        fit_prompt(head(200_000), intake, tail)
+
+
+@pytest.mark.parametrize("overflow", ["first_pass", "second_pass"])
+def test_an_oversized_intake_is_trimmed_on_both_authoring_passes_instead_of_blocking(
+    tmp_path: Path, overflow: str
+) -> None:
+    from app.reason.codex_runner import MAX_PROMPT_BYTES
+
+    conn = connect(tmp_path / "budget.db")
+    prompts: list[str] = []
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        if len(prompt.encode()) > MAX_PROMPT_BYTES:
+            raise RunnerFailure("intake_too_large")
+        prompts.append(prompt)
+        return AuthoredOutput(public_summary="No action.")
+
+    probe = paper_run(conn, tmp_path, run_id="probe-a")
+    execute_attempt(
+        conn, probe.run_id, "m", log_root=tmp_path / "logs", runner=author, clock=lambda: NOW
+    )
+    head = len(prompts.pop().encode()) - len(b"Deliberate intake")
+    target = MAX_PROMPT_BYTES - head + (1_000 if overflow == "first_pass" else -100)
+    base = _sectioned_intake(context_lines=0)
+    filler = [
+        f"- context {index:05d} " + "c" * 194
+        for index in range((target - len(base.encode())) // 211)
+    ]
+    text = base.replace("#### Context", "\n".join(["#### Context", *filler]))
+    text += "x" * (target - len(text.encode()))
+    path = tmp_path / "oversized.md"
+    path.write_text(text, encoding="utf-8", newline="")
+    assert path.stat().st_size == target
+    run = paper_run(
+        conn,
+        tmp_path,
+        run_id="probe-b",
+        intake_path=str(path),
+        intake_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "m",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: NOW,
+        hunt_minimum=3,
+    )
+
+    assert attempt.reason != "intake_too_large"
+    assert len(prompts) == 2
+    assert all(len(prompt.encode()) <= MAX_PROMPT_BYTES for prompt in prompts)
+    assert "REJECTED BY THE TRUSTED WORKER" in prompts[1]
+    assert "from digest Context to stay within prompt budget]" in prompts[1]
+    assert ("from digest Context" in prompts[0]) == (overflow == "first_pass")
     conn.close()
