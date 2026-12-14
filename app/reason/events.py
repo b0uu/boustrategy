@@ -20,13 +20,14 @@ from app.reason.run import prepare_live_runs
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
 from app.schemas.live_execution import LivePortfolioSnapshot
-from app.schemas.runtime import RuntimeRun
+from app.schemas.runtime import RuntimeRun, ScheduleRevision
 from app.storage.crisis import crisis_reasons
 from app.storage.database import connect
 from app.storage.holding_reviews import MANDATORY_REASONS, holdings_due
 from app.storage.records import get_live_portfolio_snapshot
+from app.storage.schedules import due_at
 from app.triggers.store import insert_trigger, trigger_id
-from app.x.calendar import NEW_YORK
+from app.x.calendar import NEW_YORK, session_close
 
 EVENT_REVIEWS_PER_DAY = 3
 SCHEDULED_SLOTS = (time(10), time(13), time(15))
@@ -40,12 +41,35 @@ def event_review_cause(
 ) -> str | None:
     """The cause an event review should start for now, or None when nothing warrants one."""
     local = now.astimezone(NEW_YORK)
-    if not session_window(now).open or not time(9, 45) <= local.time() <= time(15, 45):
+    if not session_window(now).open:
         return None
-    if any(
-        abs(local - datetime.combine(local.date(), slot, NEW_YORK)) < SLOT_QUIET
+    close = session_close(local.date())
+    assert close is not None
+    cutoff = close - timedelta(minutes=15)
+    if not datetime.combine(local.date(), time(9, 45), NEW_YORK) <= local <= cutoff:
+        return None
+    configured = [
+        due
+        for (record,) in conn.execute(
+            "SELECT record_json FROM schedule_revisions s WHERE revision = "
+            "(SELECT MAX(revision) FROM schedule_revisions WHERE schedule_id = s.schedule_id)"
+        )
+        for schedule in [ScheduleRevision.model_validate_json(record)]
+        if schedule.mode == "live"
+        and schedule.execution_profile_id == snapshot.execution_profile_id
+        and schedule.enabled
+        and not schedule.paused
+        for due in [due_at(schedule, local.date())]
+        if due is not None
+    ]
+    # A database without live schedules (a test, a fresh install) falls back to the standard
+    # review times, dropping any that a half day's early close leaves no room for.
+    scheduled = configured or [
+        datetime.combine(local.date(), slot, NEW_YORK)
         for slot in SCHEDULED_SLOTS
-    ):
+        if datetime.combine(local.date(), slot, NEW_YORK) <= cutoff
+    ]
+    if any(abs(local - due) < SLOT_QUIET for due in scheduled):
         return None
     if conn.execute("SELECT 1 FROM runtime_attempts WHERE status='running'").fetchone():
         return None
@@ -102,7 +126,11 @@ def main() -> None:
             print(json.dumps({"cause": None}))
             return
         today = now.astimezone(NEW_YORK).date()
-        insert_trigger(conn, "event_review", cause, today, today, {"cause": cause})
+        # The trigger row reserves the cause and a daily slot; a check that loses the race to
+        # another one starts nothing.
+        if not insert_trigger(conn, "event_review", cause, today, today, {"cause": cause}):
+            print(json.dumps({"cause": None}))
+            return
         count = conn.execute(
             "SELECT COUNT(*) FROM trigger_events WHERE trigger_type='event_review' AND fired_at=?",
             (today.isoformat(),),
@@ -116,15 +144,26 @@ def main() -> None:
             codex_home=default_codex_home(),
             log_dir=Path(args.logs) / "collector",
         )
-        fresh = collector()
-        legacy = prepare_live_runs(
-            conn,
-            today,
-            slot,
-            Path("data/reason_runs") / f"{today}-live-{slot}",
-            [(profile.execution_profile_id, args.model, fresh.portfolio_snapshot_id)],
-            digest_dir=args.digest_dir,
-        )[0]
+        try:
+            fresh = collector()
+            legacy = prepare_live_runs(
+                conn,
+                today,
+                slot,
+                Path("data/reason_runs") / f"{today}-live-{slot}",
+                [(profile.execution_profile_id, args.model, fresh.portfolio_snapshot_id)],
+                digest_dir=args.digest_dir,
+            )[0]
+        except Exception:
+            # Nothing was reviewed, so a broker or preparation blip must not spend the day's
+            # slot or silence the cause: the next valuation tick can start it again.
+            conn.rollback()
+            conn.execute(
+                "DELETE FROM trigger_events WHERE trigger_id=?",
+                (trigger_id("event_review", cause, today),),
+            )
+            conn.commit()
+            raise
         intake = Path(legacy.shared_bundle_path)
         run = RuntimeRun(
             run_id=f"runtime_{legacy.reasoning_run_id}",
