@@ -796,3 +796,87 @@ def test_a_dead_x_day_reaches_live_authoring_through_the_production_preparation_
     assert [item["status"] for item in outcome] == ["no_action"]
     assert "X digest unavailable for 2026-06-10" in prompts[0]
     conn.close()
+
+
+def test_an_oversized_but_trimmable_source_intake_reaches_authoring_within_the_prompt_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.reason.codex_runner import MAX_PROMPT_BYTES
+    from app.reason.intake import build_intake
+
+    conn = connect(tmp_path / "trimmable.db")
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    (digests / f"{NOW.date()}.md").write_text(
+        "# digest\n\n## Actionable\n\n- keep this headline\n\n## Context\n\n"
+        + "\n".join(f"- context {index:05d} " + "c" * 190 for index in range(3_000))
+        + "\n\n## Synthesis\n\nkeep this synthesis\n",
+        encoding="utf-8",
+    )
+    bundle = build_intake(conn, NOW.date(), tmp_path / "bundle", digests)
+    assert bundle.stat().st_size > MAX_PROMPT_BYTES
+    save_schedule(
+        conn,
+        ScheduleRevision(
+            schedule_id="trimmable-close",
+            revision=1,
+            mode="paper",
+            account_id="paper",
+            schedule_mode="scheduled",
+            enabled=True,
+            configured_at=NOW - timedelta(hours=2),
+        ),
+    )
+    observe(
+        conn,
+        SchedulerObservation(
+            schedule_id="trimmable-close",
+            revision=1,
+            observed_at=NOW,
+            observer="worker",
+            configured=True,
+            enabled=True,
+        ),
+    )
+    receipt = PreparationResult(
+        session_date=NOW.date(),
+        prepared_at=NOW,
+        digest_path="digest.md",
+        completed_digest_runs=["digest"],
+        refreshed_price_bars={},
+        refreshed_calendar_events={},
+        fills_created=0,
+        intents_awaiting_price=0,
+        trigger_counts={},
+        regime="GREEN",
+        raw_regime="GREEN",
+        regime_score=5,
+        bundle_path=str(bundle),
+    )
+    receipt_path = tmp_path / "receipt.json"
+    receipt_path.write_text(receipt.model_dump_json(), encoding="utf-8")
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
+    prompts: list[str] = []
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        return AuthoredOutput(public_summary="No action after review.")
+
+    outcome = scheduler.execute_due(
+        conn,
+        "trimmable-close",
+        "model",
+        NOW,
+        output_dir=tmp_path / "intakes",
+        log_root=tmp_path / "logs",
+        digest_dir=digests,
+        paper_intake=receipt_path,
+        runner=author,
+        clock=lambda: NOW,
+    )
+
+    assert [item["status"] for item in outcome] == ["no_action"]
+    assert len(prompts[0].encode()) <= MAX_PROMPT_BYTES
+    assert "from digest Context to stay within prompt budget]" in prompts[0]
+    assert "keep this headline" in prompts[0] and "keep this synthesis" in prompts[0]
+    conn.close()

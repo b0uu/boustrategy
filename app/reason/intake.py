@@ -8,12 +8,17 @@ from app.events.store import upcoming_events
 from app.paper.broker import cash_balance
 from app.paper.context import _latest_close, portfolio_context
 from app.prices.cache import get_daily_prices
+from app.reason.codex_runner import MAX_PROMPT_BYTES
 from app.storage.short_watchlist import short_removal_status, short_watchlist_history
 from app.storage.watchlist import open_watchlist_entries
 from app.x.calendar import completed_through, previous_session
 
 _DAILY_DIGEST = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 _RULES_BANNER = "RULES NOT YET SIGNED OFF"
+# A source intake may run past the prompt limit: its digest posts, headline triggers and prior
+# records are cut to fit when the authoring prompt is assembled. Past this bound it is read as
+# broken input rather than trimmed.
+MAX_SOURCE_INTAKE_BYTES = 2 * MAX_PROMPT_BYTES
 
 
 def _digest_sections(path: Path, sections: tuple[str, ...]) -> list[str]:
@@ -324,7 +329,7 @@ def build_intake(
     )
     bundle_path = output / ("shared_bundle.md" if live else "bundle.md")
     bundle_text = "\n".join(lines).rstrip() + "\n"
-    if len(bundle_text.encode("utf-8")) > 512_000:
+    if len(bundle_text.encode("utf-8")) > MAX_SOURCE_INTAKE_BYTES:
         raise ValueError("intake_too_large")
     bundle_path.write_text(bundle_text, encoding="utf-8")
     return bundle_path

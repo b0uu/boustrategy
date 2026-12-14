@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.reason.run import _completed_digest_runs
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
@@ -141,7 +142,7 @@ def execute_due(
                 else:
                     intake, legacy_id = Path(receipt.bundle_path), None
                     expected_hash = None
-                if intake.stat().st_size > 512_000:
+                if intake.stat().st_size > MAX_SOURCE_INTAKE_BYTES:
                     raise ValueError("intake_too_large")
                 checksum = hashlib.sha256(intake.read_bytes()).hexdigest()
                 if expected_hash and checksum != expected_hash:

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from app.paper.broker import cash_balance
 from app.reason.codex_runner import MAX_PROMPT_BYTES, RunnerFailure
+from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.schemas.live_execution import ExecutionProfile
 from app.schemas.runtime import RuntimeRun
 from app.storage.crisis import crisis_reasons, exposure_check, market_relative_move
@@ -52,7 +53,8 @@ def fit_prompt(head: str, intake: str, tail: str) -> str:
     over = len((head + intake + tail).encode()) - MAX_PROMPT_BYTES
     if over <= 0:
         return head + intake + tail
-    lines = intake.split("\n")
+    # Bundles written on Windows carry CRLF line ends; a trimmed intake comes back with LF.
+    lines = intake.splitlines()
     plans: list[tuple[str, list[int]]] = []
     for name in ("Context", "Notable"):
         picks: list[int] = []
@@ -123,7 +125,7 @@ def assemble_intake(
     output_dir: Path,
     profile: ExecutionProfile | None = None,
 ) -> RuntimeRun:
-    if Path(run.intake_path).stat().st_size > MAX_PROMPT_BYTES:
+    if Path(run.intake_path).stat().st_size > MAX_SOURCE_INTAKE_BYTES:
         raise ValueError("intake_too_large")
     original = Path(run.intake_path).read_bytes()
     if hashlib.sha256(original).hexdigest() != run.intake_sha256:

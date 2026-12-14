@@ -878,6 +878,7 @@ def test_an_oversized_prompt_gives_up_low_priority_intake_in_order_and_says_so()
     heavy = fit_prompt(head(trimmable + 1_500), intake, tail)
 
     assert untouched == head(0) + intake + tail
+    assert "from digest Context" in fit_prompt(head(5_000), intake.replace("\n", "\r\n"), tail)
     assert len(light.encode()) <= MAX_PROMPT_BYTES
     assert "from digest Context to stay within prompt budget]" in light
     assert "- context 0 " not in light and "- context 199 " in light
