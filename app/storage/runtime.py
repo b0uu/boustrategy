@@ -3,7 +3,7 @@
 import hashlib
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -272,7 +272,10 @@ def finish(
     status: str,
     reason: str | None = None,
     public_summary: str | None = None,
+    commit: bool = True,
 ) -> RuntimeAttempt:
+    if not commit and not conn.in_transaction:
+        raise ValueError("an uncommitted finish needs the caller's transaction")
     if status not in {"completed", "no_action", "failed", "blocked", "timed_out", "canceled"}:
         raise ValueError("invalid terminal status")
     allowed_reasons = {
@@ -295,7 +298,7 @@ def finish(
     }
     if reason not in allowed_reasons or (public_summary and len(public_summary) > 4000):
         raise ValueError("invalid public completion metadata")
-    with immediate(conn):
+    with immediate(conn) if commit else nullcontext():
         attempt = validate_fence(conn, attempt_id, fence, now)
         if now < attempt.heartbeat_at:
             raise ValueError("completion clock moved backwards")

@@ -1240,33 +1240,66 @@ def execute_attempt(
         }
         paired_sales = [sale for sale in sales.values() if sale in funding.values()]
         funded_buys: set[str] = set()
-        for draft in sorted(
-            result.decisions,
-            key=lambda decision: (
-                0
-                if decision.ticker in sales and decision not in paired_sales
-                else 1
-                if decision.ticker in funding
-                else 2
-                if decision in paired_sales
-                else 3
-            ),
-        ):
-            if draft in paired_sales and not (
-                draft.ticker in must_exit
-                or any(funding[buy].ticker == draft.ticker for buy in funded_buys)
-            ):
-                continue
-            record = InvestmentDecisionRecord.model_validate(
-                {**draft.model_dump(), "created_at": authored_at}
+        # Every record, review and the summary are validated before anything is written, so a
+        # malformed one fails the attempt with nothing submitted.
+        submissions = [
+            (
+                draft,
+                InvestmentDecisionRecord.model_validate(
+                    {**draft.model_dump(), "created_at": authored_at}
+                ),
             )
-            funding_sale = funding.get(record.ticker) if record.decision == Decision.BUY else None
-            now = clock()
-            if funding_sale is not None:
-                # Paired before the buy exists, so the executor never sees it unpaired: it holds
-                # the buy until this sale fills, and for good if the sale never gets an order.
-                with immediate(conn):
-                    validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
+            for draft in sorted(
+                result.decisions,
+                key=lambda decision: (
+                    0
+                    if decision.ticker in sales and decision not in paired_sales
+                    else 1
+                    if decision.ticker in funding
+                    else 2
+                    if decision in paired_sales
+                    else 3
+                ),
+            )
+        ]
+        reviews = [
+            ThesisReview(
+                **draft_review.model_dump(exclude={"sources_opened", "x_posts"}),
+                review_reasons=due_reasons.get(draft_review.episode_id, []),
+                review_id="review_" + uuid4().hex,
+                mode=run.mode,
+                account_id=run.account_id,
+                reviewed_at=authored_at,
+                recorded_at=clock(),
+                author="agent",
+                reasoning_run_id=run.reasoning_run_id,
+                runtime_attempt_id=attempt.attempt_id,
+            )
+            for draft_review in result.thesis_reviews
+            if run.mode != "live"
+            or (draft_review.episode_id in open_episodes and not _review_gap(draft_review))
+        ]
+        if len(result.public_summary) > 4000:
+            raise ValueError("invalid public completion metadata")
+        # The whole review, its completion included, commits as one transaction: a failure
+        # partway would otherwise leave some of its live orders for the executor, and a retry
+        # decides in a new namespace, so it could place the same trade again.
+        with immediate(conn):
+            validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
+            for draft, record in submissions:
+                if draft in paired_sales and not (
+                    draft.ticker in must_exit
+                    or any(funding[buy].ticker == draft.ticker for buy in funded_buys)
+                ):
+                    continue
+                funding_sale = (
+                    funding.get(record.ticker) if record.decision == Decision.BUY else None
+                )
+                now = clock()
+                if funding_sale is not None:
+                    # Paired before the buy exists, so the executor never sees it unpaired: it
+                    # holds the buy until this sale fills, and for good if the sale never gets an
+                    # order.
                     conn.execute(
                         "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, "
                         "required_exit) VALUES (?, ?, ?, ?)",
@@ -1277,48 +1310,50 @@ def execute_attempt(
                             int(funding_sale.ticker in must_exit),
                         ),
                     )
-            snapshot_id = ""
-            if run.mode == "live":
-                row = conn.execute(
-                    "SELECT portfolio_snapshot_id FROM live_portfolio_snapshots WHERE "
-                    "execution_profile_id=? AND julianday(captured_at)<=julianday(?) "
-                    "ORDER BY julianday(captured_at) DESC LIMIT 1",
-                    (run.execution_profile_id, now.isoformat()),
+                snapshot_id = ""
+                if run.mode == "live":
+                    row = conn.execute(
+                        "SELECT portfolio_snapshot_id FROM live_portfolio_snapshots WHERE "
+                        "execution_profile_id=? AND julianday(captured_at)<=julianday(?) "
+                        "ORDER BY julianday(captured_at) DESC LIMIT 1",
+                        (run.execution_profile_id, now.isoformat()),
+                    ).fetchone()
+                    if row is None:
+                        raise RunnerFailure("snapshot_stale")
+                    snapshot_id = row[0]
+                submit_decision(
+                    conn,
+                    record.model_dump(),
+                    run.session_date,
+                    execution_mode=ExecutionMode.LIVE
+                    if run.mode == "live"
+                    else ExecutionMode.PAPER,
+                    execution_profile_id=run.execution_profile_id,
+                    reasoning_run_id=run.reasoning_run_id or "",
+                    submission_snapshot_id=snapshot_id,
+                    execution_profile=profile,
+                    submitted_at=now,
+                    runtime_attempt_id=attempt.attempt_id,
+                    fence=attempt.fence,
+                    funded_by_sale=funding_sale is not None,
+                    frees_holding=funding_sale is not None
+                    and funding_sale.decision == Decision.SELL,
+                    max_snapshot_age=STALE_SELL_MAX_AGE
+                    if stale_fallback
+                    else LIVE_SNAPSHOT_MAX_AGE,
+                    commit=False,
+                )
+                intent = conn.execute(
+                    "SELECT 1 FROM order_intents WHERE decision_id=?", (record.decision_id,)
                 ).fetchone()
-                if row is None:
-                    raise RunnerFailure("snapshot_stale")
-                snapshot_id = row[0]
-            submit_decision(
-                conn,
-                record.model_dump(),
-                run.session_date,
-                execution_mode=ExecutionMode.LIVE if run.mode == "live" else ExecutionMode.PAPER,
-                execution_profile_id=run.execution_profile_id,
-                reasoning_run_id=run.reasoning_run_id or "",
-                submission_snapshot_id=snapshot_id,
-                execution_profile=profile,
-                submitted_at=now,
-                runtime_attempt_id=attempt.attempt_id,
-                fence=attempt.fence,
-                funded_by_sale=funding_sale is not None,
-                frees_holding=funding_sale is not None and funding_sale.decision == Decision.SELL,
-                max_snapshot_age=STALE_SELL_MAX_AGE if stale_fallback else LIVE_SNAPSHOT_MAX_AGE,
-            )
-            intent = conn.execute(
-                "SELECT 1 FROM order_intents WHERE decision_id=?", (record.decision_id,)
-            ).fetchone()
-            if funding_sale is not None:
-                if intent:
-                    funded_buys.add(record.ticker)
-                else:
-                    with immediate(conn):
-                        validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
+                if funding_sale is not None:
+                    if intent:
+                        funded_buys.add(record.ticker)
+                    else:
                         conn.execute(
                             "DELETE FROM swap_pairs WHERE buy_decision_id=?", (record.decision_id,)
                         )
-            if record.ticker in held_back and record.decision == Decision.WATCHLIST:
-                with immediate(conn):
-                    validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
+                if record.ticker in held_back and record.decision == Decision.WATCHLIST:
                     conn.execute(
                         "INSERT INTO held_back_buys VALUES (?, ?, ?, ?, ?, NULL)",
                         (
@@ -1329,8 +1364,6 @@ def execute_attempt(
                             now.isoformat(),
                         ),
                     )
-        with immediate(conn):
-            validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
             conn.executemany(
                 "UPDATE held_back_buys SET decided_at=? WHERE account_id=? AND ticker=? "
                 "AND decided_at IS NULL AND julianday(held_at) < julianday(?)",
@@ -1422,38 +1455,21 @@ def execute_attempt(
                         clock().isoformat(),
                     ),
                 )
-        for draft_review in result.thesis_reviews:
-            if run.mode == "live" and (
-                draft_review.episode_id not in open_episodes or _review_gap(draft_review)
-            ):
-                continue
-            review = ThesisReview(
-                **draft_review.model_dump(exclude={"sources_opened", "x_posts"}),
-                review_reasons=due_reasons.get(draft_review.episode_id, []),
-                review_id="review_" + uuid4().hex,
-                mode=run.mode,
-                account_id=run.account_id,
-                reviewed_at=authored_at,
-                recorded_at=clock(),
-                author="agent",
-                reasoning_run_id=run.reasoning_run_id,
-                runtime_attempt_id=attempt.attempt_id,
-            )
-            with immediate(conn):
-                validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
+            for review in reviews:
                 save_thesis_review(conn, review)
-        count = conn.execute(
-            "SELECT COUNT(*) FROM decision_records WHERE runtime_attempt_id=?",
-            (attempt.attempt_id,),
-        ).fetchone()[0]
-        return finish(
-            conn,
-            attempt.attempt_id,
-            attempt.fence,
-            clock(),
-            status="completed" if count else "no_action",
-            public_summary=result.public_summary,
-        )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM decision_records WHERE runtime_attempt_id=?",
+                (attempt.attempt_id,),
+            ).fetchone()[0]
+            return finish(
+                conn,
+                attempt.attempt_id,
+                attempt.fence,
+                clock(),
+                status="completed" if count else "no_action",
+                public_summary=result.public_summary,
+                commit=False,
+            )
     except LeaseLost:
         with immediate(conn):
             expire(conn, clock())
@@ -1464,6 +1480,7 @@ def execute_attempt(
         ValueError,
         OSError,
         subprocess.SubprocessError,
+        sqlite3.Error,
     ) as error:
         diagnostic = log_root / attempt.attempt_id
         diagnostic.mkdir(parents=True, exist_ok=True)

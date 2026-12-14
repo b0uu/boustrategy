@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.reason.codex_runner import RunnerFailure
+from app.reason.run import submit_decision
 from app.reason.worker import execute_attempt
 from app.schemas.decision_record import InvestmentDecisionRecord
 from app.schemas.runtime import AuthoredOutput, RuntimeRun, ScheduleRevision, SchedulerObservation
@@ -69,7 +70,7 @@ def test_duplicate_claim_fencing_expiry_and_late_completion_across_connections(
     other.close()
 
 
-def test_worker_partial_failure_explicit_retry_preserves_decisions_and_models(
+def test_a_failure_mid_submission_rolls_back_the_whole_review_and_a_retry_starts_clean(
     tmp_path: Path,
 ) -> None:
     conn = connect(tmp_path / "source.db")
@@ -92,7 +93,9 @@ def test_worker_partial_failure_explicit_retry_preserves_decisions_and_models(
         clock=lambda: NOW,
     )
     assert failed.status == "blocked"
-    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM review_ledgers").fetchone()[0] == 0
     with pytest.raises(ValueError, match="retry"):
         execute_attempt(
             conn, run.run_id, "second-model", log_root=tmp_path / "logs", clock=lambda: NOW
@@ -115,15 +118,11 @@ def test_worker_partial_failure_explicit_retry_preserves_decisions_and_models(
         retry=True,
     )
     assert completed.status == "completed" and completed.attempt_number == 2
-    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 2
     assert get_attempt(conn, failed.attempt_id).status == "blocked"
     assert conn.execute(
-        "SELECT DISTINCT created_at FROM decision_records ORDER BY created_at"
-    ).fetchall() == [(NOW.isoformat(),), ((NOW + timedelta(seconds=1)).isoformat(),)]
-    assert conn.execute(
-        "SELECT a.model FROM decision_records d JOIN runtime_attempts a ON "
-        "a.attempt_id=d.runtime_attempt_id ORDER BY d.created_at"
-    ).fetchall() == [("first-model",), ("second-model",)]
+        "SELECT d.created_at, a.model FROM decision_records d JOIN runtime_attempts a ON "
+        "a.attempt_id=d.runtime_attempt_id"
+    ).fetchall() == [((NOW + timedelta(seconds=1)).isoformat(), "second-model")]
     conn.close()
 
 
@@ -530,9 +529,7 @@ def test_live_attempt_rechecks_snapshot_after_authoring_and_preserves_failed_ret
     )
     assert first.status == "blocked"
     assert first.reason == ("snapshot_stale" if failure == "stale" else "submission_blocked")
-    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0] == (
-        0 if failure == "stale" else 1
-    )
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0] == 0
     failed_legacy = get_reasoning_run(conn, run.reasoning_run_id or "")
     assert failed_legacy and failed_legacy.result == "FAILED"
     current += timedelta(seconds=1)
@@ -566,9 +563,7 @@ def test_live_attempt_rechecks_snapshot_after_authoring_and_preserves_failed_ret
     assert retried.status == "completed" and retried.attempt_number == 2
     assert get_reasoning_run(conn, run.reasoning_run_id or "") == failed_legacy
     assert get_attempt(conn, first.attempt_id).status == "blocked"
-    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == (
-        1 if failure == "stale" else 2
-    )
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 1
     assert conn.execute(
         "SELECT a.model,l.submission_snapshot_id FROM decision_records d "
         "JOIN runtime_attempts a ON a.attempt_id=d.runtime_attempt_id "
@@ -723,4 +718,39 @@ def test_a_refresh_that_spends_two_collector_sessions_keeps_the_lease(tmp_path: 
     )
 
     assert attempt.status == "no_action"
+    conn.close()
+
+
+def test_an_uncommitted_submission_joins_the_callers_transaction_and_leaves_it_open() -> None:
+    conn = connect(":memory:")
+    conn.execute("BEGIN IMMEDIATE")
+
+    submit_decision(conn, valid_decision_record_data(), NOW.date(), commit=False)
+    still_open = conn.in_transaction
+    conn.rollback()
+
+    assert still_open
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 0
+    conn.close()
+
+
+def test_an_uncommitted_submission_needs_an_open_transaction() -> None:
+    conn = connect(":memory:")
+
+    with pytest.raises(ValueError, match="caller's transaction"):
+        submit_decision(conn, valid_decision_record_data(), NOW.date(), commit=False)
+
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 0
+    conn.close()
+
+
+def test_an_uncommitted_submission_cannot_consume_triggers() -> None:
+    conn = connect(":memory:")
+    conn.execute("BEGIN IMMEDIATE")
+
+    with pytest.raises(ValueError, match="caller's transaction"):
+        submit_decision(conn, valid_decision_record_data(), NOW.date(), ["trigger_1"], commit=False)
+    conn.rollback()
+
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 0
     conn.close()

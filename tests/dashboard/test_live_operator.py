@@ -438,7 +438,8 @@ def test_operator_view_counts_linked_decisions_after_successful_retry(tmp_path: 
         "SELECT COUNT(*) FROM reasoning_run_decisions WHERE reasoning_run_id = ?",
         (run.reasoning_run_id,),
     ).fetchone()[0]
-    assert linked == 2
+    # The blocked attempt rolled back whole, so only the retry's decision is linked.
+    assert linked == 1
 
     payload = live_operator_status(
         conn, public_profile_status(load_live_profiles(config_path)), now=current
@@ -450,4 +451,4 @@ def test_operator_view_counts_linked_decisions_after_successful_retry(tmp_path: 
     conn.close()
     client = TestClient(create_app(db, live_config_path=config_path))
     body = client.get("/operate/live").text
-    assert "<div class='metric-label'>Decisions</div><div class='metric-value'>2</div>" in body
+    assert "<div class='metric-label'>Decisions</div><div class='metric-value'>1</div>" in body
