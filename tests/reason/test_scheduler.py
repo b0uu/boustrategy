@@ -880,3 +880,94 @@ def test_an_oversized_but_trimmable_source_intake_reaches_authoring_within_the_p
     assert "from digest Context to stay within prompt budget]" in prompts[0]
     assert "keep this headline" in prompts[0] and "keep this synthesis" in prompts[0]
     conn.close()
+
+
+@pytest.mark.parametrize("scenario", ["restart", "retry"])
+@pytest.mark.parametrize("x_status", ["started", "exported"])
+def test_a_prepared_live_review_waits_on_a_newer_digest_in_flight_before_authoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, x_status: str
+) -> None:
+    from tests.reason.test_live_submit import _profile
+    from tests.reason.test_runtime import live_run
+
+    conn = connect(tmp_path / "live-race.db")
+    live_run(conn, tmp_path)
+    save_schedule(
+        conn,
+        ScheduleRevision(
+            schedule_id="live-close",
+            revision=1,
+            mode="live",
+            account_id="0" * 16,
+            execution_profile_id="codex",
+            schedule_mode="scheduled",
+            enabled=True,
+            configured_at=NOW - timedelta(hours=2),
+        ),
+        _profile(),
+    )
+    observe(
+        conn,
+        SchedulerObservation(
+            schedule_id="live-close",
+            revision=1,
+            observed_at=NOW,
+            observer="worker",
+            configured=True,
+            enabled=True,
+        ),
+    )
+    prompts: list[str] = []
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        if scenario == "retry" and len(prompts) == 1:
+            raise RunnerFailure("runner_failed")
+        return AuthoredOutput(public_summary="No action after review.")
+
+    def tick(moment: datetime) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            conn,
+            "live-close",
+            "model",
+            moment,
+            output_dir=tmp_path / "live-intakes",
+            log_root=tmp_path / "live-logs",
+            digest_dir=tmp_path / "live-digests",
+            profile=_profile(),
+            runner=author,
+            clock=lambda: moment,
+        )
+
+    if scenario == "restart":
+        with monkeypatch.context() as interrupted:
+
+            def crash(*args: object, **kwargs: object) -> object:
+                raise ValueError("overlap")
+
+            interrupted.setattr(scheduler, "execute_attempt", crash)
+            assert [item["status"] for item in tick(NOW)] == ["not_claimed"]
+    else:
+        assert [item["status"] for item in tick(NOW)] == ["failed"]
+    assert conn.execute("SELECT COUNT(*) FROM runtime_runs").fetchone()[0] == 1
+    authored = len(prompts)
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, activity_at, status) "
+        "VALUES ('2026-06-10-close', 'close', ?, ?, ?)",
+        (
+            (NOW - timedelta(minutes=5)).isoformat(),
+            (NOW - timedelta(minutes=5)).isoformat(),
+            x_status,
+        ),
+    )
+    conn.commit()
+
+    assert tick(NOW + timedelta(minutes=2)) == [
+        {"status": "waiting", "reason": "dependency_missing"}
+    ]
+    assert len(prompts) == authored
+
+    conn.execute("UPDATE x_runs SET status='failed'")
+    conn.commit()
+    assert [item["status"] for item in tick(NOW + timedelta(minutes=3))] == ["no_action"]
+    conn.close()

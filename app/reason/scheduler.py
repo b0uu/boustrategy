@@ -106,16 +106,16 @@ def execute_due(
         try:
             # A live risk review is the last line of defence on real money, so a dead X day
             # degrades it rather than skipping it; its prepared bundle carries the banner. Paper
-            # stays strict, even for an occurrence whose run was prepared before a restart, and
-            # both wait on a digest in flight.
-            if prepared is None or schedule.mode == "paper":
-                _completed_digest_runs(
-                    conn,
-                    day,
-                    digest_dir / f"{day}.md",
-                    allow_missing_digest=schedule.mode == "live",
-                    now=now,
-                )
+            # stays strict. Every review, even one whose immutable run was prepared before a
+            # restart or is being retried, waits while a newer digest is in flight rather than
+            # authoring on an older one; a retry's grace deadline still binds at its claim.
+            _completed_digest_runs(
+                conn,
+                day,
+                digest_dir / f"{day}.md",
+                allow_missing_digest=schedule.mode == "live",
+                now=now,
+            )
             waited_on = "intake"
             if schedule.mode == "paper":
                 if paper_intake is None:
