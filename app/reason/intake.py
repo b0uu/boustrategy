@@ -41,6 +41,7 @@ def build_intake(
     *,
     rules_signed_off: bool = True,
     live: bool = False,
+    digest_banner: str | None = None,
 ) -> Path:
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -142,6 +143,8 @@ def build_intake(
     )
 
     lines = ["# Reasoning intake bundle", "", f"As of: {on_date.isoformat()}", ""]
+    if digest_banner:
+        lines.extend([f"> **{digest_banner}**", ""])
     lines.extend(["## Regime", ""])
     if not rules_signed_off:
         lines.extend([f"> **{_RULES_BANNER}**", ""])

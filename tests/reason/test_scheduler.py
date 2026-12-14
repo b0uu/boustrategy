@@ -64,7 +64,7 @@ def test_scheduled_restart_reuses_prepared_occurrence_and_duplicate_workers_do_n
     receipt_path = tmp_path / "preparation.json"
     receipt_path.write_text(receipt.model_dump_json(), encoding="utf-8")
     conn.close()
-    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args: ["digest"])
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
     barrier = Barrier(2)
 
     def synchronized_due(*args: object) -> list[str]:
@@ -188,7 +188,7 @@ def test_an_oversized_intake_waits_on_record_instead_of_crashing_the_tick(
     )
     receipt_path = tmp_path / "oversized-preparation.json"
     receipt_path.write_text(receipt.model_dump_json(), encoding="utf-8")
-    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args: ["digest"])
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
 
     def oversized(*args: object) -> None:
         raise ValueError("intake_too_large")
@@ -247,7 +247,7 @@ def test_grace_window_crossing_et_midnight_skips_instead_of_crashing(
     )
     receipt_path = tmp_path / "midnight-preparation.json"
     receipt_path.write_text(receipt.model_dump_json(), encoding="utf-8")
-    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args: ["digest"])
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
 
     late = NOW + timedelta(hours=7)
     result = scheduler.execute_due(
@@ -425,4 +425,68 @@ def test_a_failed_scheduled_attempt_never_auto_retries_once_any_fence_is_unmet(
     assert tick(later) == []
     assert len(prompts) == 1
     assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == 1
+    conn.close()
+
+
+def test_a_live_review_proceeds_on_a_dead_x_day_but_still_waits_on_a_digest_in_flight(
+    tmp_path: Path,
+) -> None:
+    from tests.reason.test_live_submit import _profile
+    from tests.reason.test_runtime import live_run
+
+    conn = connect(tmp_path / "degraded-live.db")
+    live_run(conn, tmp_path)
+    schedule = ScheduleRevision(
+        schedule_id="live-close",
+        revision=1,
+        mode="live",
+        account_id="0" * 16,
+        execution_profile_id="codex",
+        schedule_mode="scheduled",
+        enabled=True,
+        configured_at=NOW - timedelta(hours=2),
+    )
+    save_schedule(conn, schedule, _profile())
+    observe(
+        conn,
+        SchedulerObservation(
+            schedule_id="live-close",
+            revision=1,
+            observed_at=NOW,
+            observer="worker",
+            configured=True,
+            enabled=True,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES "
+        "('2026-06-10-midday', 'midday', ?, 'started')",
+        ((NOW - timedelta(minutes=20)).isoformat(),),
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        return AuthoredOutput(public_summary="No action after review.")
+
+    def tick(moment: datetime) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            conn,
+            "live-close",
+            "model",
+            moment,
+            output_dir=tmp_path / "live-intakes",
+            log_root=tmp_path / "live-logs",
+            digest_dir=tmp_path / "live-digests",
+            profile=_profile(),
+            runner=author,
+            clock=lambda: moment,
+        )
+
+    assert tick(NOW) == [{"status": "waiting", "reason": "dependency_missing"}]
+    assert conn.execute("SELECT COUNT(*) FROM runtime_runs").fetchone()[0] == 0
+
+    conn.execute("UPDATE x_runs SET status='failed'")
+    conn.commit()
+
+    assert [item["status"] for item in tick(NOW + timedelta(minutes=1))] == ["no_action"]
     conn.close()

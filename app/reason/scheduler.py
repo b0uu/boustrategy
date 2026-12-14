@@ -119,7 +119,16 @@ def execute_due(
         if prepared is None:
             waited_on = "digest"
             try:
-                _completed_digest_runs(conn, day, digest_dir / f"{day}.md")
+                # A live risk review is the last line of defence on real money, so a dead X
+                # day degrades it rather than skipping it; its prepared bundle carries the
+                # banner. Paper stays strict, and both still wait on a digest in flight.
+                _completed_digest_runs(
+                    conn,
+                    day,
+                    digest_dir / f"{day}.md",
+                    allow_missing_digest=schedule.mode == "live",
+                    now=now,
+                )
                 waited_on = "intake"
                 if schedule.mode == "live":
                     raw = conn.execute(

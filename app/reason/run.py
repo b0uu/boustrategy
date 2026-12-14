@@ -37,6 +37,7 @@ from app.storage.short_watchlist import short_call_report, short_watchlist_histo
 from app.triggers.evaluate import evaluate_triggers
 from app.triggers.store import mark_triggers
 from app.x.calendar import NEW_YORK, completed_session, completed_through, is_session, session_close
+from app.x.pipeline import STALE_RUN_AGE
 
 from .intake import build_intake
 
@@ -71,19 +72,41 @@ class PreparationResult(BaseModel):
 
 
 _DIGEST_SLOT_ORDER = {"morning": 0, "midday": 1, "afternoon": 2, "close": 3, "weekly": 4}
+# Stamped into a bundle prepared while X was down or out of credit, so the reviewing agent and
+# the audit trail both see that the day's social evidence is missing rather than empty.
+DIGEST_UNAVAILABLE = (
+    "X digest unavailable for {on_date} (status: {reason}); proceeding with holdings, exposure, "
+    "and risk review on independently fresh broker and market data."
+)
 
 
-def _completed_digest_runs(conn: sqlite3.Connection, on_date: date, digest_path: Path) -> list[str]:
-    if not digest_path.is_file():
+def _completed_digest_runs(
+    conn: sqlite3.Connection,
+    on_date: date,
+    digest_path: Path,
+    *,
+    allow_missing_digest: bool = False,
+    now: datetime | None = None,
+) -> list[str]:
+    """The same-day digester runs a review may rely on.
+
+    `allow_missing_digest` lets a live risk review go ahead on independently fresh broker and
+    market data when X produced nothing today, returning an empty list instead of raising. It
+    never waives the race guard: a digest still genuinely in flight holds the review back.
+    """
+    if not digest_path.is_file() and not allow_missing_digest:
         raise FileNotFoundError(f"missing same-day digest: {digest_path}")
-    rows = conn.execute(
-        """
-        SELECT run_id, slot, started_at, status FROM x_runs
-        WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
+    rows = [
+        (run_id, slot, started_at, "failed" if status == "started" and expired else status)
+        for run_id, slot, started_at, status, expired in conn.execute(
+            """
+        SELECT run_id, slot, started_at, status, julianday(started_at) <= julianday(?) AS expired
+        FROM x_runs WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
         """,
-        (on_date.isoformat(),),
-    ).fetchall()
-    if not rows:
+            (((now or datetime.now(UTC)) - STALE_RUN_AGE).isoformat(), on_date.isoformat()),
+        )
+    ]
+    if not rows and not allow_missing_digest:
         raise ValueError(f"no digester run recorded for {on_date}")
     latest_digested = max(
         (
@@ -109,7 +132,7 @@ def _completed_digest_runs(conn: sqlite3.Connection, on_date: date, digest_path:
     if incomplete:
         raise ValueError(f"digester runs aren't complete: {', '.join(incomplete)}")
     completed = [run_id for run_id, _, _, status in rows if status == "digested"]
-    if not completed:
+    if not completed and not allow_missing_digest:
         raise ValueError(f"no digester run completed for {on_date}")
     return completed
 
@@ -138,9 +161,12 @@ def prepare_session(
     *,
     digest_dir: str | Path = "data/digests",
     watchlist_path: str | Path = "docs/watchlist.md",
+    allow_missing_digest: bool = False,
 ) -> PreparationResult:
     digest_path = Path(digest_dir) / f"{on_date.isoformat()}.md"
-    completed_runs = _completed_digest_runs(conn, on_date, digest_path)
+    completed_runs = _completed_digest_runs(
+        conn, on_date, digest_path, allow_missing_digest=allow_missing_digest
+    )
 
     pending = _pending_intent_dates(conn)
     # Open short calls are tracked like holdings: their removal conditions are judged on closes,
@@ -199,7 +225,17 @@ def prepare_session(
     calendar_counts["FOMC"] = sync_fomc(conn, FOMC_COVERAGE_END)
     trigger_counts = evaluate_triggers(conn, tracked_tickers, completed_date)
     published, score = score_date(conn, completed_date)
-    bundle_path = build_intake(conn, on_date, out_dir, digest_dir)
+    bundle_path = build_intake(
+        conn,
+        on_date,
+        out_dir,
+        digest_dir,
+        digest_banner=None
+        if completed_runs
+        else DIGEST_UNAVAILABLE.format(
+            on_date=on_date.isoformat(), reason="no digester run completed"
+        ),
+    )
     result = PreparationResult(
         session_date=on_date,
         prepared_at=datetime.now(UTC),
@@ -231,7 +267,26 @@ def prepare_live_runs(
     digest_dir: str | Path = "data/digests",
     started_at: datetime | None = None,
 ) -> list[ReasoningRun]:
-    bundle_path = build_intake(conn, on_date, out_dir, digest_dir, live=True)
+    # Broker snapshots, prices and regime are fresh on their own, so a dead X day degrades the
+    # intake instead of cancelling the review; the banner keeps that explicit in the bundle.
+    digested = conn.execute(
+        "SELECT COUNT(*) FROM x_runs WHERE substr(run_id, 1, 10) = ? AND status = 'digested'",
+        (on_date.isoformat(),),
+    ).fetchone()[0]
+    digest_available = bool(digested) and (Path(digest_dir) / f"{on_date.isoformat()}.md").is_file()
+    bundle_path = build_intake(
+        conn,
+        on_date,
+        out_dir,
+        digest_dir,
+        live=True,
+        digest_banner=None
+        if digest_available
+        else DIGEST_UNAVAILABLE.format(
+            on_date=on_date.isoformat(),
+            reason="digest file missing" if digested else "no digester run completed",
+        ),
+    )
     bundle_hash = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
     start = started_at or datetime.now(UTC)
     runs = []

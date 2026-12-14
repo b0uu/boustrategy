@@ -10,9 +10,13 @@ import httpx
 
 from app.events.store import upcoming_events
 from app.x.calendar import slot_should_run
+from app.x.client import XApiQuotaError
 from app.x.posts import BUDGET_FLOOR, MAX_MONTHLY_POST_READS, reads_remaining
 
 LINK_ONLY_MAX_CHARS = 40
+# Task Scheduler kills a digester run at 30 minutes, so a run still 'started' past this age is
+# a corpse: nothing is writing to it, and reviews must neither wait on it nor refuse to resume it.
+STALE_RUN_AGE = timedelta(minutes=45)
 _URL_PATTERN = re.compile(r"https?://\S+")
 _RANKS = ("headline", "notable", "context")
 _TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,11}$")
@@ -86,7 +90,11 @@ def cycle(
         if existing[0] in ("routed", "digested"):
             print(f"{run_id}: already ran")
             return
-        if existing[0] != "failed":
+        killed = (
+            existing[0] == "started"
+            and _now() - datetime.fromisoformat(existing[1]) > STALE_RUN_AGE
+        )
+        if existing[0] != "failed" and not killed:
             raise RuntimeError(f"{run_id} is stuck with status {existing[0]}")
         started_at = existing[1]
         prior_reads = existing[2]
@@ -121,8 +129,14 @@ def cycle(
         conn.commit()
         print(f"{run_id}: budget guard: only {reads_before} reads remaining, recorded as failed")
         return
+    quota_refusal: XApiQuotaError | None = None
     try:
         fetch(conn)
+    except XApiQuotaError as error:
+        # Posts fetched before the cap are real and already committed; only the handles after it
+        # are lost, so the run is finished on what it got rather than discarded.
+        quota_refusal = error
+        print(f"budget warning: X API returned HTTP {error.status_code}; stopped fetching")
     except Exception:
         reads_after = reads_remaining(conn)
         fetched = conn.execute(
@@ -145,6 +159,17 @@ def cycle(
         """,
         (started_at,),
     ).fetchall()
+    if quota_refusal is not None and not new_rows:
+        conn.execute(
+            """
+            UPDATE x_runs SET posts_fetched = 0, reads_used = ?, status = 'failed', finished_at = ?
+            WHERE run_id = ?
+            """,
+            (prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
+        )
+        conn.commit()
+        print(f"{run_id}: no posts fetched before the quota refusal, recorded as failed")
+        return
     decided_at = _now().isoformat()
     for post_id, text, media_json in new_rows:
         if _URL_PATTERN.search(text) and not json.loads(media_json):

@@ -8,7 +8,7 @@ import pytest
 
 from app.storage.database import connect
 from app.x.accounts import Account, upsert_account
-from app.x.client import FetchResult
+from app.x.client import FetchResult, XApiQuotaError
 from app.x.pipeline import (
     cycle,
     download_media,
@@ -672,4 +672,71 @@ def test_cycle_sweeps_unrouted_posts_across_consecutive_exported_runs(tmp_path: 
         for line in (out / "batch_001.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert exported_ids == ["afternoon_post", "midday_post"]
+    conn.close()
+
+
+def test_a_quota_refusal_mid_fetch_exports_what_was_fetched_and_warns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "quota.db")
+
+    def partial(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("1", "fetched before the cap")])
+        record_post_reads(target, 2)
+        raise XApiQuotaError(402, "UsageCapExceeded")
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", partial)
+
+    assert conn.execute("SELECT posts_fetched, posts_exported, status FROM x_runs").fetchone() == (
+        1,
+        1,
+        "exported",
+    )
+    assert "budget warning: X API returned HTTP 402" in capsys.readouterr().out
+    conn.close()
+
+
+def test_a_quota_refusal_before_any_post_records_the_run_failed_without_a_digest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "empty-quota.db")
+
+    def immediate_refusal(target: sqlite3.Connection) -> None:
+        raise XApiQuotaError(429, "TooManyRequests")
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", immediate_refusal)
+
+    assert conn.execute("SELECT posts_fetched, posts_exported, status FROM x_runs").fetchone() == (
+        0,
+        0,
+        "failed",
+    )
+    assert "budget warning: X API returned HTTP 429" in capsys.readouterr().out
+    conn.close()
+
+
+def test_cycle_resumes_a_started_run_the_task_scheduler_killed(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "stale.db")
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at) VALUES ('2026-07-20-morning', 'morning', ?)",
+        ((datetime.now(UTC) - timedelta(minutes=46)).isoformat(),),
+    )
+    conn.commit()
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
+
+    assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "exported"
+    conn.close()
+
+
+def test_cycle_still_crashes_for_a_started_run_that_is_plausibly_alive(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "fresh.db")
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at) VALUES ('2026-07-20-morning', 'morning', ?)",
+        ((datetime.now(UTC) - timedelta(minutes=20)).isoformat(),),
+    )
+    conn.commit()
+
+    with pytest.raises(RuntimeError, match="stuck"):
+        cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
     conn.close()

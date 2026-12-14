@@ -24,6 +24,24 @@ _TWEET_PARAMS: dict[str, str] = {
 _REHYDRATE_HANDLE = "__rehydrate__"
 
 
+class XApiQuotaError(RuntimeError):
+    """X refused the read for billing (402) or rate limiting (429), not for bad input.
+
+    Callers keep whatever they already fetched: the refusal says nothing about those posts.
+    """
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(f"X API returned HTTP {status_code}: {detail}")
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _raise_for_status(response: httpx.Response) -> None:
+    if response.status_code in (402, 429):
+        raise XApiQuotaError(response.status_code, response.text[:500])
+    response.raise_for_status()
+
+
 class FetchResult(NamedTuple):
     posts: list[XPost]
     billed_reads: int
@@ -53,7 +71,7 @@ def resolve_user_ids(handles: list[str]) -> dict[str, str]:
             headers=_auth_headers(),
             timeout=_REQUEST_TIMEOUT,
         )
-        response.raise_for_status()
+        _raise_for_status(response)
         for user in response.json().get("data", []):
             resolved[user["username"].lower()] = user["id"]
     return resolved
@@ -69,7 +87,7 @@ def fetch_post_usage() -> UsageResult:
         headers=_auth_headers(),
         timeout=_REQUEST_TIMEOUT,
     )
-    response.raise_for_status()
+    _raise_for_status(response)
     data = response.json()["data"]
     return UsageResult(
         post_reads=int(data["project_usage"]),
@@ -199,7 +217,7 @@ def fetch_user_posts(
         headers=_auth_headers(),
         timeout=_REQUEST_TIMEOUT,
     )
-    response.raise_for_status()
+    _raise_for_status(response)
     fetched_at = datetime.now(UTC)
     return _parse_tweets_response(response.json(), handle, fetched_at)
 
@@ -219,6 +237,6 @@ def fetch_posts_by_ids(post_ids: list[str]) -> FetchResult:
         headers=_auth_headers(),
         timeout=_REQUEST_TIMEOUT,
     )
-    response.raise_for_status()
+    _raise_for_status(response)
     fetched_at = datetime.now(UTC)
     return _parse_tweets_response(response.json(), _REHYDRATE_HANDLE, fetched_at)
