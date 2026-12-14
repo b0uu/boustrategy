@@ -1064,3 +1064,42 @@ def test_an_urgent_sale_rolls_back_with_a_later_failing_leg(tmp_path: Path) -> N
     assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
     assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
     conn.close()
+
+
+def test_a_line_worth_nothing_is_left_out_of_the_intake_and_the_challenger_ranking(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    # The collector drops such a line now, but a snapshot stored before it did may still list one.
+    snapshot_id, snapshot_json = conn.execute(
+        "SELECT portfolio_snapshot_id, snapshot_json FROM live_portfolio_snapshots"
+    ).fetchone()
+    stored = json.loads(snapshot_json)
+    stored["positions"].append({"ticker": "TSM", "market_value": 0.0, "primary_theme_id": ""})
+    stored["reporting"]["positions"].append(
+        {
+            **stored["reporting"]["positions"][0],
+            "ticker": "TSM",
+            "quantity": "0",
+            "market_value": "0.00",
+        }
+    )
+    conn.execute(
+        "UPDATE live_portfolio_snapshots SET snapshot_json=? WHERE portfolio_snapshot_id=?",
+        (json.dumps(stored), snapshot_id),
+    )
+    conn.commit()
+
+    prepared = assemble_intake(conn, run, tmp_path / "out", _profile())
+    gap = unanswered_challengers(
+        conn,
+        run,
+        AuthoredOutput(candidates_considered=[amd_clears_the_bar()], public_summary="x"),
+    )
+
+    text = Path(prepared.intake_path).read_text(encoding="utf-8")
+    facts = json.loads(text.split("# Starting portfolio facts\n\n")[1].split("\n\n", 1)[0])
+    assert sorted(position["ticker"] for position in facts["positions"]) == ["MU", "NVDA"]
+    assert gap and "cash can't fund it" in gap
+    conn.close()

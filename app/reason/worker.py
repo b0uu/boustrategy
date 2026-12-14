@@ -687,6 +687,8 @@ def unanswered_challengers(
             prices.get(ticker),
         )[2]
         for ticker in held
+        # A line the broker still lists at no value isn't a holding to rank.
+        if held[ticker].market_value > 0
     }
     # The numbers anchor the choice of weakest; the review may depart from them only openly.
     lowest = (
