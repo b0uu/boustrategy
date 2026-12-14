@@ -19,6 +19,7 @@ from app.x.calendar import slot_should_run
 from app.x.client import (
     FetchResult,
     UsageResult,
+    XApiQuotaError,
     fetch_post_usage,
     fetch_posts_by_ids,
     fetch_user_posts,
@@ -374,7 +375,12 @@ def main() -> None:
             "rehydrate": _cmd_rehydrate,
         }
         if args.command in handlers:
-            handlers[args.command](conn)
+            # Everything read before X refused for billing or rate limiting is already
+            # committed, so the command stops there as cycle() does rather than crashing.
+            try:
+                handlers[args.command](conn)
+            except XApiQuotaError as error:
+                print(f"budget warning: X API returned HTTP {error.status_code}; stopped fetching")
         elif args.command == "cycle":
             run_date = (
                 date.fromisoformat(args.run_date)

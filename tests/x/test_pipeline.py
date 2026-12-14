@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import subprocess
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -816,3 +817,39 @@ def test_a_resumed_digester_run_counts_as_in_flight_and_keeps_its_earlier_posts(
     assert seen and "aren't complete" in seen[0]
     assert conn.execute("SELECT posts_fetched, status FROM x_runs").fetchone() == (1, "exported")
     conn.close()
+
+
+def test_a_standalone_fetch_stops_cleanly_on_a_quota_refusal_and_keeps_what_it_fetched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from functools import partial
+
+    from app.x import run as x_run
+
+    database = tmp_path / "standalone.db"
+    with closing(connect(database)) as setup:
+        upsert_account(setup, Account(handle="core", user_id="1", tier="core"))
+        upsert_account(setup, Account(handle="scan", user_id="2", tier="scan"))
+
+    def fetch(
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
+    ) -> FetchResult:
+        if handle == "scan":
+            raise XApiQuotaError(402, "UsageCapExceeded")
+        return FetchResult([_post("kept", "fetched before the cap", handle=handle)], 1)
+
+    monkeypatch.setattr(
+        x_run, "_cmd_fetch", partial(x_run._cmd_fetch, resolve_ids=lambda _: {}, fetch_posts=fetch)
+    )
+    monkeypatch.setattr(sys, "argv", ["x", "--db", str(database), "fetch"])
+
+    x_run.main()
+
+    assert "budget warning: X API returned HTTP 402" in capsys.readouterr().out
+    with closing(connect(database)) as conn:
+        assert conn.execute("SELECT post_id FROM x_posts").fetchall() == [("kept",)]
