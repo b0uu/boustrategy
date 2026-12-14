@@ -1,11 +1,12 @@
 import argparse
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from app.broker.valuation import exclusive
 from app.events.store import parse_watchlist
 from app.schemas.live_execution import LivePortfolioSnapshot
 from app.storage.database import connect
@@ -33,6 +34,7 @@ from app.x.pipeline import (
     route_predictions,
     stamp_note_provenance,
     store_note,
+    x_lock_path,
 )
 from app.x.posts import (
     BUDGET_FLOOR,
@@ -375,12 +377,24 @@ def main() -> None:
             "rehydrate": _cmd_rehydrate,
         }
         if args.command in handlers:
-            # Everything read before X refused for billing or rate limiting is already
-            # committed, so the command stops there as cycle() does rather than crashing.
-            try:
-                handlers[args.command](conn)
-            except XApiQuotaError as error:
-                print(f"budget warning: X API returned HTTP {error.status_code}; stopped fetching")
+            # fetch and rehydrate read X into the tables a cycle writes, so they take the cycle's
+            # lock and stand aside while one runs.
+            with (
+                exclusive(x_lock_path(Path(args.db)))
+                if args.command in ("fetch", "rehydrate")
+                else nullcontext(True)
+            ) as acquired:
+                if not acquired:
+                    print(f"{args.command}: another X cycle is running")
+                    return
+                # Everything read before X refused for billing or rate limiting is already
+                # committed, so the command stops there as cycle() does rather than crashing.
+                try:
+                    handlers[args.command](conn)
+                except XApiQuotaError as error:
+                    print(
+                        f"budget warning: X API returned HTTP {error.status_code}; stopped fetching"
+                    )
         elif args.command == "cycle":
             run_date = (
                 date.fromisoformat(args.run_date)

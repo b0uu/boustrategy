@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 
+from app.broker.valuation import exclusive
 from app.events.store import upcoming_events
 from app.x.calendar import slot_should_run
 from app.x.client import XApiQuotaError
@@ -17,6 +18,13 @@ LINK_ONLY_MAX_CHARS = 40
 # Task Scheduler kills a digester run at 30 minutes, so a run still 'started' past this age is
 # a corpse: nothing is writing to it, and reviews must neither wait on it nor refuse to resume it.
 STALE_RUN_AGE = timedelta(minutes=45)
+
+
+def x_lock_path(database: Path) -> Path:
+    """The lock file X writers hold beside the database while they write X tables."""
+    return database.with_name(f"{database.name}.x-cycle.lock")
+
+
 # A same-day digester run started after the given run; parameters: run_id, run_id, started_at.
 _LATER_RUN = "substr(run_id, 1, 10) = substr(?, 1, 10) AND run_id != ? AND started_at > ?"
 # Nothing resolves queued articles on its own, so a link left unread for two weeks is old news.
@@ -84,191 +92,186 @@ def cycle(
     if slot_should_run(run_date, slot) is None:
         print(f"{run_date.isoformat()} {slot}: calendar no-op")
         return
+    # One X cycle at a time: two interleaved cycles can order runs, cutoffs and routes against
+    # each other inconsistently. The OS frees the lock when its holder dies, so a run left
+    # 'started' by a killed cycle never overlaps a live one.
+    database = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+    with exclusive(x_lock_path(database)) as acquired:
+        if not acquired:
+            print(f"{run_date.isoformat()} {slot}: another X cycle is running")
+            return
 
-    conn.execute(
-        "UPDATE x_article_queue SET status = 'expired' WHERE status = 'pending' "
-        "AND julianday(queued_at) < julianday(?)",
-        ((_now() - ARTICLE_EXPIRY).isoformat(),),
-    )
-    conn.commit()
-    run_id = f"{run_date.isoformat()}-{slot}"
-    existing = conn.execute(
-        "SELECT status, started_at, reads_used, COALESCE(activity_at, started_at) FROM x_runs "
-        "WHERE run_id = ?",
-        (run_id,),
-    ).fetchone()
-    prior_reads = 0
-    if existing is not None:
-        if existing[0] in ("routed", "digested"):
+        conn.execute(
+            "UPDATE x_article_queue SET status = 'expired' WHERE status = 'pending' "
+            "AND julianday(queued_at) < julianday(?)",
+            ((_now() - ARTICLE_EXPIRY).isoformat(),),
+        )
+        conn.commit()
+        run_id = f"{run_date.isoformat()}-{slot}"
+        out = Path(out_dir)
+        existing = conn.execute(
+            "SELECT status, started_at, reads_used, COALESCE(activity_at, started_at) FROM x_runs "
+            "WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        prior_reads = 0
+        if existing is not None and existing[0] in ("routed", "digested"):
             print(f"{run_id}: already ran")
             return
-        killed = (
-            existing[0] == "started"
-            and _now() - datetime.fromisoformat(existing[3]) > STALE_RUN_AGE
-        )
-        if existing[0] != "failed" and not killed:
-            raise RuntimeError(f"{run_id} is stuck with status {existing[0]}")
-        started_at = existing[1]
-        prior_reads = existing[2]
-        # A later slot's export starts from the last completed run, so it already covers
-        # everything this run would fetch: once one has started, this run is closed as failed
-        # instead of resumed into an overlap. Otherwise only the run as it was read is resumed, so
-        # of two workers recovering it at the same moment only one fetches again.
-        if conn.execute(
-            "SELECT 1 FROM x_runs WHERE " + _LATER_RUN, (run_id, run_id, started_at)
-        ).fetchone():
+        if existing is not None:
+            killed = (
+                existing[0] == "started"
+                and _now() - datetime.fromisoformat(existing[3]) > STALE_RUN_AGE
+            )
+            if existing[0] != "failed" and not killed:
+                raise RuntimeError(f"{run_id} is stuck with status {existing[0]}")
+            started_at = existing[1]
+            prior_reads = existing[2]
+            # A later slot's export starts from the last completed run, so it already covers
+            # everything this run would fetch: once one has started, this run is closed as failed
+            # instead of resumed into an overlap.
+            if conn.execute(
+                "SELECT 1 FROM x_runs WHERE " + _LATER_RUN, (run_id, run_id, started_at)
+            ).fetchone():
+                conn.execute(
+                    "UPDATE x_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?) "
+                    "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ?",
+                    (_now().isoformat(), run_id, existing[0], existing[3]),
+                )
+                conn.commit()
+                print(f"{run_id}: a later run has started and covers it, recorded as failed")
+                return
+            resumed = conn.execute(
+                "UPDATE x_runs SET status = 'started', finished_at = NULL, activity_at = ? "
+                "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ? "
+                "AND NOT EXISTS (SELECT 1 FROM x_runs WHERE " + _LATER_RUN + ")",
+                (_now().isoformat(), run_id, existing[0], existing[3], run_id, run_id, started_at),
+            ).rowcount
+            if not resumed:
+                conn.commit()
+                raise RuntimeError(f"{run_id} was already resumed by another worker or a later run")
+            # Batches in its directory are this run's own export that was interrupted before the
+            # run was recorded exported, so nothing has read them; the export below replaces them.
+            for batch in out.glob("batch_*.jsonl"):
+                batch.unlink()
+        else:
+            started_at = _now().isoformat()
             conn.execute(
-                "UPDATE x_runs SET status = 'failed', finished_at = COALESCE(finished_at, ?) "
-                "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ?",
-                (_now().isoformat(), run_id, existing[0], existing[3]),
+                "INSERT INTO x_runs (run_id, slot, started_at, activity_at) VALUES (?, ?, ?, ?)",
+                (run_id, slot, started_at, started_at),
+            )
+        conn.commit()
+        if slot == "weekly":
+            conn.execute(
+                "UPDATE x_runs SET status = 'routed', finished_at = ? WHERE run_id = ?",
+                (_now().isoformat(), run_id),
             )
             conn.commit()
-            print(f"{run_id}: a later run has started and covers it, recorded as failed")
+            print(f"{run_id}: weekly ledger anchor created")
             return
-        resumed = conn.execute(
-            "UPDATE x_runs SET status = 'started', finished_at = NULL, activity_at = ? "
-            "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ? "
-            "AND NOT EXISTS (SELECT 1 FROM x_runs WHERE " + _LATER_RUN + ")",
-            (_now().isoformat(), run_id, existing[0], existing[3], run_id, run_id, started_at),
-        ).rowcount
-        if not resumed:
+
+        reads_before = reads_remaining(conn)
+        # Review preparation waits on an exported run as a digest in progress, but a failed one
+        # lets reviews go ahead on the digests that completed.
+        if reads_before <= BUDGET_FLOOR:
+            conn.execute(
+                "UPDATE x_runs SET reads_used = ?, status = 'failed', finished_at = ? "
+                "WHERE run_id = ?",
+                (prior_reads, _now().isoformat(), run_id),
+            )
             conn.commit()
-            raise RuntimeError(f"{run_id} was already resumed by another worker or a later run")
-        # Batches in its directory are this run's own export that was interrupted before the run
-        # was recorded exported, so nothing has read them; the export below replaces them.
-        for batch in Path(out_dir).glob("batch_*.jsonl"):
-            batch.unlink()
-    else:
-        started_at = _now().isoformat()
-        conn.execute(
-            "INSERT INTO x_runs (run_id, slot, started_at, activity_at) VALUES (?, ?, ?, ?)",
-            (run_id, slot, started_at, started_at),
-        )
-    conn.commit()
-    if slot == "weekly":
-        conn.execute(
-            "UPDATE x_runs SET status = 'routed', finished_at = ? WHERE run_id = ?",
-            (_now().isoformat(), run_id),
-        )
-        conn.commit()
-        print(f"{run_id}: weekly ledger anchor created")
-        return
-
-    reads_before = reads_remaining(conn)
-    # Review preparation waits on an exported run as a digest in progress, but a failed one
-    # lets reviews go ahead on the digests that completed.
-    if reads_before <= BUDGET_FLOOR:
-        conn.execute(
-            "UPDATE x_runs SET reads_used = ?, status = 'failed', finished_at = ? WHERE run_id = ?",
-            (prior_reads, _now().isoformat(), run_id),
-        )
-        conn.commit()
-        print(f"{run_id}: budget guard: only {reads_before} reads remaining, recorded as failed")
-        return
-    quota_refusal: XApiQuotaError | None = None
-    try:
-        fetch(conn)
-    except XApiQuotaError as error:
-        # Posts fetched before the cap are real and already committed; only the handles after it
-        # are lost, so the run is finished on what it got rather than discarded.
-        quota_refusal = error
-        print(f"budget warning: X API returned HTTP {error.status_code}; stopped fetching")
-    except Exception:
+            print(
+                f"{run_id}: budget guard: only {reads_before} reads remaining, recorded as failed"
+            )
+            return
+        quota_refusal: XApiQuotaError | None = None
+        try:
+            fetch(conn)
+        except XApiQuotaError as error:
+            # Posts fetched before the cap are real and already committed; only the handles after it
+            # are lost, so the run is finished on what it got rather than discarded.
+            quota_refusal = error
+            print(f"budget warning: X API returned HTTP {error.status_code}; stopped fetching")
+        except Exception:
+            reads_after = reads_remaining(conn)
+            fetched = conn.execute(
+                "SELECT COUNT(*) FROM x_posts WHERE fetched_at >= ?", (started_at,)
+            ).fetchone()[0]
+            conn.execute(
+                """
+                UPDATE x_runs SET posts_fetched = ?, reads_used = ?, status = 'failed',
+                    finished_at = ? WHERE run_id = ?
+                """,
+                (fetched, prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
+            )
+            conn.commit()
+            raise
         reads_after = reads_remaining(conn)
-        fetched = conn.execute(
-            "SELECT COUNT(*) FROM x_posts WHERE fetched_at >= ?", (started_at,)
-        ).fetchone()[0]
-        conn.execute(
+        new_rows = conn.execute(
             """
-            UPDATE x_runs SET posts_fetched = ?, reads_used = ?, status = 'failed', finished_at = ?
-            WHERE run_id = ?
+            SELECT post_id, text, media_json FROM x_posts
+            WHERE review_status = 'unreviewed' AND fetched_at >= ?
+              AND NOT EXISTS (SELECT 1 FROM x_route_decisions r WHERE r.post_id = x_posts.post_id)
             """,
-            (fetched, prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
-        )
-        conn.commit()
-        raise
-    reads_after = reads_remaining(conn)
-    new_rows = conn.execute(
-        """
-        SELECT post_id, text, media_json FROM x_posts
-        WHERE review_status = 'unreviewed' AND fetched_at >= ?
-          AND NOT EXISTS (SELECT 1 FROM x_route_decisions r WHERE r.post_id = x_posts.post_id)
-        """,
-        (started_at,),
-    ).fetchall()
-    if quota_refusal is not None and not new_rows:
-        conn.execute(
-            """
-            UPDATE x_runs SET posts_fetched = 0, reads_used = ?, status = 'failed', finished_at = ?
-            WHERE run_id = ?
-            """,
-            (prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
-        )
-        conn.commit()
-        print(f"{run_id}: no posts fetched before the quota refusal, recorded as failed")
-        return
-    decided_at = _now().isoformat()
-    for post_id, text, media_json in new_rows:
-        if _URL_PATTERN.search(text) and not json.loads(media_json):
-            remainder = _URL_PATTERN.sub("", text)
-            if len("".join(remainder.split())) <= LINK_ONLY_MAX_CHARS:
-                conn.execute(
-                    """
-                    INSERT INTO x_route_decisions
-                        (post_id, run_id, route, predictor, decided_at)
-                    VALUES (?, ?, 'article_queue', 'code:link_only', ?)
-                    """,
-                    (post_id, run_id, decided_at),
-                )
-                conn.execute(
-                    "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
-                    (post_id, decided_at),
-                )
+            (started_at,),
+        ).fetchall()
+        if quota_refusal is not None and not new_rows:
+            conn.execute(
+                """
+                UPDATE x_runs SET posts_fetched = 0, reads_used = ?, status = 'failed',
+                    finished_at = ? WHERE run_id = ?
+                """,
+                (prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
+            )
+            conn.commit()
+            print(f"{run_id}: no posts fetched before the quota refusal, recorded as failed")
+            return
+        decided_at = _now().isoformat()
+        for post_id, text, media_json in new_rows:
+            if _URL_PATTERN.search(text) and not json.loads(media_json):
+                remainder = _URL_PATTERN.sub("", text)
+                if len("".join(remainder.split())) <= LINK_ONLY_MAX_CHARS:
+                    conn.execute(
+                        """
+                        INSERT INTO x_route_decisions
+                            (post_id, run_id, route, predictor, decided_at)
+                        VALUES (?, ?, 'article_queue', 'code:link_only', ?)
+                        """,
+                        (post_id, run_id, decided_at),
+                    )
+                    conn.execute(
+                        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
+                        (post_id, decided_at),
+                    )
 
-    previous = conn.execute(
-        """
-        SELECT started_at FROM x_runs
-        WHERE run_id != ? AND finished_at IS NOT NULL AND status IN ('routed', 'digested')
-        ORDER BY finished_at DESC LIMIT 1
-        """,
-        (run_id,),
-    ).fetchone()
-    cutoff = previous[0] if previous is not None else (_now() - timedelta(hours=24)).isoformat()
-    _, exported = _export_posts(conn, Path(out_dir), cutoff)
-    # A later slot that started while this run was fetching exports from the last completed run
-    # on, so it covers this run's posts; this run is failed rather than exported beside it.
-    recorded = conn.execute(
-        """
-        UPDATE x_runs SET posts_fetched = ?, posts_exported = ?, reads_used = ?,
-            status = 'exported', finished_at = ? WHERE run_id = ?
-            AND NOT EXISTS (SELECT 1 FROM x_runs WHERE """
-        + _LATER_RUN
-        + ")",
-        (
-            len(new_rows),
-            exported,
-            prior_reads + reads_before - reads_after,
-            _now().isoformat(),
-            run_id,
-            run_id,
-            run_id,
-            started_at,
-        ),
-    ).rowcount
-    if not recorded:
-        conn.rollback()
+        previous = conn.execute(
+            """
+            SELECT started_at FROM x_runs
+            WHERE run_id != ? AND finished_at IS NOT NULL AND status IN ('routed', 'digested')
+            ORDER BY finished_at DESC LIMIT 1
+            """,
+            (run_id,),
+        ).fetchone()
+        cutoff = previous[0] if previous is not None else (_now() - timedelta(hours=24)).isoformat()
+        _, exported = _export_posts(conn, out, cutoff)
         conn.execute(
-            "UPDATE x_runs SET reads_used = ?, status = 'failed', finished_at = ? WHERE run_id = ?",
-            (prior_reads + reads_before - reads_after, _now().isoformat(), run_id),
+            """
+            UPDATE x_runs SET posts_fetched = ?, posts_exported = ?, reads_used = ?,
+                status = 'exported', finished_at = ? WHERE run_id = ?
+            """,
+            (
+                len(new_rows),
+                exported,
+                prior_reads + reads_before - reads_after,
+                _now().isoformat(),
+                run_id,
+            ),
         )
         conn.commit()
-        print(f"{run_id}: a later run started while it fetched and covers it, recorded as failed")
-        return
-    conn.commit()
-    print(
-        f"{run_id}: fetched={len(new_rows)} exported={exported} "
-        f"reads_used={reads_before - reads_after} remaining={reads_after}"
-    )
+        print(
+            f"{run_id}: fetched={len(new_rows)} exported={exported} "
+            f"reads_used={reads_before - reads_after} remaining={reads_after}"
+        )
 
 
 def route_predictions(
