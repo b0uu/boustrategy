@@ -188,6 +188,7 @@ def cycle(
         """
         SELECT post_id, text, media_json FROM x_posts
         WHERE review_status = 'unreviewed' AND fetched_at >= ?
+          AND NOT EXISTS (SELECT 1 FROM x_route_decisions r WHERE r.post_id = x_posts.post_id)
         """,
         (started_at,),
     ).fetchall()

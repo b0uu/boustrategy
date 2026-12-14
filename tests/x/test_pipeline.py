@@ -981,3 +981,25 @@ def test_a_stale_run_is_not_resumed_once_a_later_slot_has_routed_its_own_article
         "SELECT status FROM x_runs WHERE run_id='2026-07-20-morning'"
     ).fetchone() == ("failed",)
     conn.close()
+
+
+def test_a_resumed_run_refused_by_x_before_any_new_post_is_failed_not_exported(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "resumed-quota.db")
+    _stale_morning(conn)
+    insert_new_posts(conn, [_post("routed", "already decided")])
+    conn.execute(
+        "INSERT INTO x_route_decisions (post_id, run_id, route, predictor, decided_at) "
+        "VALUES ('routed', '2026-07-20-morning', 'skip', 'judge', ?)",
+        (datetime.now(UTC).isoformat(),),
+    )
+    conn.commit()
+
+    def refused(target: sqlite3.Connection) -> None:
+        raise XApiQuotaError(402, "UsageCapExceeded")
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", refused)
+
+    assert conn.execute("SELECT posts_fetched, status FROM x_runs").fetchone() == (0, "failed")
+    conn.close()
