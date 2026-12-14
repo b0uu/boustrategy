@@ -108,11 +108,16 @@ def cycle(
             raise RuntimeError(f"{run_id} is stuck with status {existing[0]}")
         started_at = existing[1]
         prior_reads = existing[2]
-        conn.execute(
+        # Only the run as it was read is resumed: a second worker recovering the same run at the
+        # same moment finds it changed and stops instead of fetching it again.
+        resumed = conn.execute(
             "UPDATE x_runs SET status = 'started', finished_at = NULL, activity_at = ? "
-            "WHERE run_id = ?",
-            (_now().isoformat(), run_id),
-        )
+            "WHERE run_id = ? AND status = ? AND COALESCE(activity_at, started_at) = ?",
+            (_now().isoformat(), run_id, existing[0], existing[3]),
+        ).rowcount
+        if not resumed:
+            conn.commit()
+            raise RuntimeError(f"{run_id} was already resumed by another worker")
     else:
         started_at = _now().isoformat()
         conn.execute(

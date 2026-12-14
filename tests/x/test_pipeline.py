@@ -854,3 +854,63 @@ def test_a_standalone_fetch_stops_cleanly_on_a_quota_refusal_and_keeps_what_it_f
     assert "budget warning: X API returned HTTP 402" in capsys.readouterr().out
     with closing(connect(database)) as conn:
         assert conn.execute("SELECT post_id FROM x_posts").fetchall() == [("kept",)]
+
+
+def test_only_one_of_two_workers_recovering_a_killed_run_fetches_again(tmp_path: Path) -> None:
+    from typing import cast
+
+    database = tmp_path / "race.db"
+    with closing(connect(database)) as setup:
+        setup.execute(
+            "INSERT INTO x_runs (run_id, slot, started_at) VALUES (?, 'morning', ?)",
+            ("2026-07-20-morning", (datetime.now(UTC) - timedelta(minutes=50)).isoformat()),
+        )
+        setup.commit()
+    fetches: list[str] = []
+
+    class InterleavedConnection:
+        """Lets worker B finish its own recovery right after worker A has read the run."""
+
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self.inner = inner
+            self.interleaved = False
+
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            cursor = self.inner.execute(sql, *args)  # type: ignore[arg-type]
+            if "FROM x_runs WHERE run_id = ?" in " ".join(sql.split()) and not self.interleaved:
+                self.interleaved = True
+                rows = cursor.fetchall()
+                with closing(connect(database)) as other:
+                    cycle(
+                        other,
+                        "morning",
+                        date(2026, 7, 20),
+                        tmp_path / "b",
+                        lambda _: fetches.append("b"),
+                    )
+                return cast(sqlite3.Cursor, _Rows(rows))
+            return cursor
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self.inner, name)
+
+    class _Rows:
+        def __init__(self, rows: list[object]) -> None:
+            self.rows = rows
+
+        def fetchone(self) -> object:
+            return self.rows[0] if self.rows else None
+
+    with closing(connect(database)) as conn:
+        worker_a = cast(sqlite3.Connection, InterleavedConnection(conn))
+        with pytest.raises(RuntimeError, match="already resumed by another worker"):
+            cycle(
+                worker_a,
+                "morning",
+                date(2026, 7, 20),
+                tmp_path / "a",
+                lambda _: fetches.append("a"),
+            )
+
+        assert fetches == ["b"]
+        assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
