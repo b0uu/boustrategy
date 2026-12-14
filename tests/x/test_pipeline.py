@@ -1003,3 +1003,23 @@ def test_a_resumed_run_refused_by_x_before_any_new_post_is_failed_not_exported(
 
     assert conn.execute("SELECT posts_fetched, status FROM x_runs").fetchone() == (0, "failed")
     conn.close()
+
+
+def test_a_stale_run_interrupted_mid_export_recovers_into_its_own_directory(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "interrupted.db")
+    _stale_morning(conn)
+    out = tmp_path / "2026-07-20-morning"
+    out.mkdir()
+    (out / "batch_001.jsonl").write_text('{"post_id": "partial"}\n', encoding="utf-8")
+
+    def recovery_fetch(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("fresh", "fetched on recovery")])
+
+    cycle(conn, "morning", date(2026, 7, 20), out, recovery_fetch)
+
+    assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
+    exported = (out / "batch_001.jsonl").read_text(encoding="utf-8")
+    assert '"post_id": "fresh"' in exported and "partial" not in exported
+    conn.close()

@@ -134,6 +134,10 @@ def cycle(
         if not resumed:
             conn.commit()
             raise RuntimeError(f"{run_id} was already resumed by another worker or a later run")
+        # Batches in its directory are this run's own export that was interrupted before the run
+        # was recorded exported, so nothing has read them; the export below replaces them.
+        for batch in Path(out_dir).glob("batch_*.jsonl"):
+            batch.unlink()
     else:
         started_at = _now().isoformat()
         conn.execute(
