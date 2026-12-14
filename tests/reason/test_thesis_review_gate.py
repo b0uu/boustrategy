@@ -1019,6 +1019,77 @@ def test_completion_metadata_that_cannot_be_recorded_releases_no_live_order(
     conn.close()
 
 
+class DeniesTheReviewsCommit(sqlite3.Connection):
+    """A connection whose first COMMIT carrying decisions fails, as a locked database can."""
+
+    denied = False
+
+    def commit(self) -> None:
+        if not self.denied and self.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0]:
+            self.denied = True
+            raise sqlite3.OperationalError("database is locked")
+        super().commit()
+
+
+def test_a_denied_commit_releases_no_live_order_and_leaves_the_connection_idle(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "boustrategy.db"
+    conn = connect(path)
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    submitting = sqlite3.connect(path, timeout=30.0, factory=DeniesTheReviewsCommit)
+    submitting.execute("PRAGMA busy_timeout = 30000")
+    submitting.execute("PRAGMA foreign_keys = ON")
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.12),
+                decision(namespace, "MU", "SELL", 0.0),
+            ],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+            ],
+            candidates_considered=[amd_clears_the_bar()],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id=episodes["MU"]["episode_id"],
+                    why_weakest="Its memory cycle has peaked.",
+                    verdict="swap",
+                    reasoning="AMD has more upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        submitting,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert submitting.denied
+    assert not submitting.in_transaction
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    for table in ("decision_records", "order_intents", "swap_pairs"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,), table
+    assert conn.execute(
+        "SELECT status, reason FROM runtime_attempts WHERE attempt_id=?", (attempt.attempt_id,)
+    ).fetchone() == ("blocked", "submission_blocked")
+    submitting.close()
+    conn.close()
+
+
 def test_a_fence_lost_at_completion_releases_no_live_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

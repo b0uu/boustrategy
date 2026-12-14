@@ -27,11 +27,12 @@ def immediate(conn: sqlite3.Connection) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
+        # A denied COMMIT leaves the transaction open, so it is rolled back here like any other
+        # failure: the caller's next runtime operation needs an idle connection.
+        conn.commit()
     except BaseException:
         conn.rollback()
         raise
-    else:
-        conn.commit()
 
 
 def save_run(conn: sqlite3.Connection, run: RuntimeRun) -> str:
