@@ -620,6 +620,59 @@ def test_a_review_that_still_skips_a_due_holding_keeps_its_new_buy_on_the_watchl
     conn.close()
 
 
+def test_a_report_after_a_morning_review_keeps_the_reviews_new_buy_on_the_watchlist(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - timedelta(hours=5), {"NVDA": (0.1, 200, 230)})
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    # 08:10 ET: inside the noon point's grace, so only the report that follows makes NVDA due.
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - timedelta(hours=4, minutes=50))
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-23', 'confirmed', 'agent', "
+        "'2026-09-22T15:00:00+00:00')"
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "AMD", "BUY", 0.12)],
+            candidates_considered=[amd_clears_the_bar()],
+            public_summary="Bought AMD, NVDA's report unanswered.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    ledger = conn.execute(
+        "SELECT ledger_json FROM review_ledgers WHERE attempt_id=?", (attempt.attempt_id,)
+    ).fetchone()
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT ticker, decision FROM decision_records").fetchall() == [
+        ("AMD", "WATCHLIST")
+    ]
+    assert conn.execute("SELECT ticker, cause, decided_at FROM held_back_buys").fetchall() == [
+        ("AMD", "it left a holding's review unanswered", None)
+    ]
+    assert ledger is not None
+    assert [(item["ticker"], item["outcome"]) for item in json.loads(ledger[0])["candidates"]] == [
+        ("AMD", "WATCHLIST")
+    ]
+    assert conn.execute("SELECT ticker, side FROM order_intents").fetchall() == []
+    conn.close()
+
+
 def test_a_later_review_that_weighs_a_held_back_buy_marks_it_decided(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)

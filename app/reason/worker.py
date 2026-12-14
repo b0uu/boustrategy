@@ -1181,8 +1181,8 @@ def execute_attempt(
                         )
                     ],
                     "candidates_considered": [
-                        candidate.model_copy(update={"outcome": "WATCHLIST"})
-                        if candidate.ticker in held_back and candidate.outcome == "BUY"
+                        candidate.model_copy(update={"outcome": Decision.WATCHLIST})
+                        if candidate.ticker in held_back and candidate.outcome == Decision.BUY
                         else candidate
                         for candidate in result.candidates_considered
                     ],
