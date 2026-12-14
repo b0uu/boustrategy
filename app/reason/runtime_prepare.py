@@ -50,11 +50,12 @@ def fit_prompt(head: str, intake: str, tail: str) -> str:
     exposure, regime and crisis blocks, due holdings, actionable headlines and the synthesis)
     is kept whole, and every cut is announced where it was made.
     """
-    over = len((head + intake + tail).encode()) - MAX_PROMPT_BYTES
-    if over <= 0:
+    if len((head + intake + tail).encode()) <= MAX_PROMPT_BYTES:
         return head + intake + tail
-    # Bundles written on Windows carry CRLF line ends; a trimmed intake comes back with LF.
+    # Bundles written on Windows carry CRLF line ends; an intake that has to be cut comes back
+    # with LF, so what it is over by is measured on that form.
     lines = intake.splitlines()
+    over = len((head + "\n".join(lines) + tail).encode()) - MAX_PROMPT_BYTES
     plans: list[tuple[str, list[int]]] = []
     for name in ("Context", "Notable"):
         picks: list[int] = []

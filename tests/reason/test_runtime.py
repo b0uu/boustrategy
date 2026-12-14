@@ -956,3 +956,19 @@ def test_an_oversized_intake_is_trimmed_on_both_authoring_passes_instead_of_bloc
     assert "from digest Context to stay within prompt budget]" in prompts[1]
     assert ("from digest Context" in prompts[0]) == (overflow == "first_pass")
     conn.close()
+
+
+def test_a_crlf_intake_that_fits_once_its_line_ends_are_normalized_loses_nothing() -> None:
+    from app.reason.codex_runner import MAX_PROMPT_BYTES
+    from app.reason.runtime_prepare import fit_prompt
+
+    intake = _sectioned_intake()
+    crlf = intake.replace("\n", "\r\n")
+    spare = crlf.count("\r\n") // 2
+    head = "H" * (MAX_PROMPT_BYTES - len(crlf.encode()) + spare)
+
+    fitted = fit_prompt(head, crlf, "")
+
+    assert len(fitted.encode()) <= MAX_PROMPT_BYTES
+    assert "Truncated" not in fitted
+    assert "- context 0 " in fitted
