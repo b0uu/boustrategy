@@ -109,6 +109,7 @@ def cycle(
         conn.commit()
         run_id = f"{run_date.isoformat()}-{slot}"
         out = Path(out_dir)
+        marker = out / ".x-run"
         existing = conn.execute(
             "SELECT status, started_at, reads_used, COALESCE(activity_at, started_at) FROM x_runs "
             "WHERE run_id = ?",
@@ -118,6 +119,12 @@ def cycle(
         if existing is not None and existing[0] in ("routed", "digested"):
             print(f"{run_id}: already ran")
             return
+        # An export directory is only ever reused by the run that wrote it, so a run handed another
+        # run's directory stops before touching anything rather than overwriting that export.
+        if any(out.glob("batch_*.jsonl")) and not (
+            marker.is_file() and marker.read_text(encoding="utf-8") == run_id
+        ):
+            raise ValueError(f"{out} holds another run's export batches")
         if existing is not None:
             killed = (
                 existing[0] == "started"
@@ -150,10 +157,6 @@ def cycle(
             if not resumed:
                 conn.commit()
                 raise RuntimeError(f"{run_id} was already resumed by another worker or a later run")
-            # Batches in its directory are this run's own export that was interrupted before the
-            # run was recorded exported, so nothing has read them; the export below replaces them.
-            for batch in out.glob("batch_*.jsonl"):
-                batch.unlink()
         else:
             started_at = _now().isoformat()
             conn.execute(
@@ -253,6 +256,12 @@ def cycle(
             (run_id,),
         ).fetchone()
         cutoff = previous[0] if previous is not None else (_now() - timedelta(hours=24)).isoformat()
+        # Batches already here are this run's own export, interrupted before the run was recorded
+        # exported, so nothing has read them; the ownership check above made sure of that.
+        for batch in out.glob("batch_*.jsonl"):
+            batch.unlink()
+        out.mkdir(parents=True, exist_ok=True)
+        marker.write_text(run_id, encoding="utf-8")
         _, exported = _export_posts(conn, out, cutoff)
         conn.execute(
             """

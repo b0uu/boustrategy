@@ -1010,6 +1010,24 @@ def test_the_x_lock_frees_when_its_holder_is_killed_and_blocks_writers_while_hel
         assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
 
 
+def test_recovery_leaves_another_run_s_batches_in_a_shared_directory_alone(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "shared.db")
+    _stale_morning(conn)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "batch_001.jsonl").write_text('{"post_id": "owner"}\n', encoding="utf-8")
+    (shared / ".x-run").write_text("2026-07-19-close", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="another run"):
+        cycle(conn, "morning", date(2026, 7, 20), shared, lambda _: None)
+
+    assert (shared / "batch_001.jsonl").read_text(encoding="utf-8") == '{"post_id": "owner"}\n'
+    assert conn.execute("SELECT status FROM x_runs").fetchone() == ("started",)
+    conn.close()
+
+
 def test_a_stale_run_is_not_resumed_once_a_later_slot_has_routed_its_own_articles(
     tmp_path: Path,
 ) -> None:
@@ -1060,6 +1078,7 @@ def test_a_stale_run_interrupted_mid_export_recovers_into_its_own_directory(
     _stale_morning(conn)
     out = tmp_path / "2026-07-20-morning"
     out.mkdir()
+    (out / ".x-run").write_text("2026-07-20-morning", encoding="utf-8")
     (out / "batch_001.jsonl").write_text('{"post_id": "partial"}\n', encoding="utf-8")
 
     def recovery_fetch(target: sqlite3.Connection) -> None:
