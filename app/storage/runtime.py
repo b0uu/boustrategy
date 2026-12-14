@@ -2,7 +2,7 @@
 
 import hashlib
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -164,6 +164,26 @@ def validate_fence(
     return attempt
 
 
+# A run's only attempt died on a transient runner exit strictly before submitting and left no
+# decision, order intent or execution packet behind: the one case a scheduled review may retry
+# on its own. Written against the attempt alias `a`.
+AUTOMATIC_RETRY_FENCE = """
+    a.attempt_number = 1 AND a.status = 'failed' AND a.reason = 'runner_failed'
+    AND a.failed_stage IN ('starting', 'authoring', 'validating')
+    AND (SELECT COUNT(*) FROM runtime_attempts n WHERE n.run_id = a.run_id) = 1
+    AND NOT EXISTS (
+      SELECT 1 FROM decision_records d WHERE d.runtime_attempt_id = a.attempt_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM order_intents i JOIN decision_records d
+      ON d.decision_id = i.decision_id WHERE d.runtime_attempt_id = a.attempt_id)
+    AND NOT EXISTS (
+      SELECT 1 FROM live_execution_packets p
+      JOIN order_intents i ON i.order_intent_id = p.order_intent_id
+      JOIN decision_records d ON d.decision_id = i.decision_id
+      WHERE d.runtime_attempt_id = a.attempt_id)
+"""
+
+
 def claim(
     conn: sqlite3.Connection,
     run_id: str,
@@ -172,16 +192,35 @@ def claim(
     *,
     retry: bool = False,
     enforce_grace: bool = False,
+    automatic_retry: bool = False,
+    clock: Callable[[], datetime] | None = None,
     lease_seconds: int = 120,
 ) -> RuntimeAttempt:
     if not model.strip() or not 10 <= lease_seconds <= 3600:
         raise ValueError("claim requires model and a lease between 10 and 3600 seconds")
+    retry = retry or automatic_retry
+    enforce_grace = enforce_grace or automatic_retry
     with immediate(conn):
+        # The time is read once the write lock is held, so waiting on the lock can't carry a
+        # claim past its grace deadline.
+        if clock is not None:
+            now = clock()
         expire(conn, now)
         run = get_run(conn, run_id)
         from app.storage.schedules import validate_claim
 
         validate_claim(conn, run, now, retry=retry, enforce_grace=enforce_grace)
+        # The scheduler picked this retry outside the lock, so every condition that made it
+        # eligible is checked again here: another worker may have retried it, or something may
+        # have been persisted, since.
+        if (
+            automatic_retry
+            and not conn.execute(
+                "SELECT 1 FROM runtime_attempts a WHERE a.run_id = ? AND " + AUTOMATIC_RETRY_FENCE,
+                (run_id,),
+            ).fetchone()
+        ):
+            raise ValueError("automatic_retry_not_eligible")
         if now < run.prepared_at:
             raise ValueError("claim precedes preparation")
         if run.session_date != now.astimezone(NEW_YORK).date():

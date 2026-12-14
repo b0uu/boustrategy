@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -563,4 +564,75 @@ def test_a_live_review_proceeds_on_a_dead_x_day_but_still_waits_on_a_digest_in_f
     conn.commit()
 
     assert [item["status"] for item in tick(NOW + timedelta(minutes=1))] == ["no_action"]
+    conn.close()
+
+
+@pytest.mark.parametrize("change", ["other_worker_retried", "decision_persisted", "lock_delay"])
+def test_an_automatic_retry_rechecks_its_admission_when_it_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    database = tmp_path / f"{change}.db"
+    conn = connect(database)
+    _, receipt_path = _scheduled_paper(conn, tmp_path, f"{change}-close")
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
+
+    def failing(prompt: str, **kwargs: object) -> AuthoredOutput:
+        raise RunnerFailure("runner_failed")
+
+    def tick(
+        target: sqlite3.Connection,
+        moment: datetime,
+        clock: Callable[[], datetime] | None = None,
+    ) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            target,
+            f"{change}-close",
+            "model",
+            moment,
+            output_dir=tmp_path / "intakes",
+            log_root=tmp_path / "logs",
+            digest_dir=tmp_path,
+            paper_intake=receipt_path,
+            runner=failing,
+            clock=clock or (lambda: moment),
+        )
+
+    assert [item["status"] for item in tick(conn, NOW)] == ["failed"]
+    first = conn.execute("SELECT attempt_id FROM runtime_attempts").fetchone()[0]
+    select = scheduler._retryable_occurrences
+    interleaved: list[str] = []
+
+    def select_then_interleave(*args: object) -> list[str]:
+        selected = select(*args)  # type: ignore[arg-type]
+        if interleaved:
+            return selected
+        interleaved.append(change)
+        with closing(connect(database)) as other:
+            if change == "other_worker_retried":
+                assert [item["status"] for item in tick(other, NOW + timedelta(minutes=6))] == [
+                    "failed"
+                ]
+            if change == "decision_persisted":
+                other.execute(
+                    "INSERT INTO decision_records (decision_id, created_at, ticker, decision, "
+                    "record_json, runtime_attempt_id) VALUES ('d1', ?, 'AAPL', 'BUY', '{}', ?)",
+                    (NOW.isoformat(), first),
+                )
+                other.commit()
+        return selected
+
+    monkeypatch.setattr(scheduler, "_retryable_occurrences", select_then_interleave)
+    deadline = NOW + timedelta(minutes=30)
+    readings = iter([deadline - timedelta(seconds=1)])
+    late = change == "lock_delay"
+
+    def delayed() -> datetime:
+        return next(readings, deadline + timedelta(seconds=1))
+
+    moment = deadline - timedelta(seconds=1) if late else NOW + timedelta(minutes=6)
+    outcome = tick(conn, moment, delayed if late else None)
+
+    attempts = 2 if change == "other_worker_retried" else 1
+    assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == attempts
+    assert [item["status"] for item in outcome] == ["not_claimed"]
     conn.close()

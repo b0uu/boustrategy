@@ -15,7 +15,7 @@ from app.reason.worker import execute_attempt
 from app.schemas.live_execution import ExecutionProfile
 from app.schemas.reasoning_run import ReasoningRun
 from app.schemas.runtime import RuntimeRun, ScheduleRevision, SchedulerObservation
-from app.storage.runtime import immediate
+from app.storage.runtime import AUTOMATIC_RETRY_FENCE, immediate
 from app.storage.schedules import latest_schedule, observe, record_due
 from app.x.calendar import NEW_YORK
 
@@ -23,13 +23,10 @@ from app.x.calendar import NEW_YORK
 def _retryable_occurrences(
     conn: sqlite3.Connection, schedule: ScheduleRevision, now: datetime
 ) -> list[str]:
-    """Claimed occurrences owed exactly one more attempt after a transient runner exit.
+    """Claimed occurrences that look owed one more attempt after a transient runner exit.
 
-    Every fence is read in a single statement, so a second worker can never act on a
-    half-checked occurrence: attempt 1 is the only attempt, it exited `runner_failed` strictly
-    before `submitting`, it left no decision, order intent or execution packet behind, the
-    grace deadline has not passed, and no lease is held on the scope. `claim()` re-checks the
-    deadline and the lease inside the claim transaction before the attempt is really taken.
+    This selection is read outside any lock, so it only proposes: `claim()` re-checks every
+    condition inside its write transaction, with a fresh time, before an attempt is taken.
     """
     return [
         occurrence
@@ -41,24 +38,12 @@ def _retryable_occurrences(
             JOIN runtime_attempts a ON a.run_id = r.run_id
             WHERE o.schedule_id = ? AND o.status = 'claimed' AND o.session_date = ?
               AND julianday(?) <= julianday(o.due_at, ?)
-              AND a.attempt_number = 1 AND a.status = 'failed' AND a.reason = 'runner_failed'
-              AND a.failed_stage IN ('starting', 'authoring', 'validating')
-              AND (SELECT COUNT(*) FROM runtime_attempts n WHERE n.run_id = r.run_id) = 1
-              AND NOT EXISTS (
-                SELECT 1 FROM decision_records d WHERE d.runtime_attempt_id = a.attempt_id)
-              AND NOT EXISTS (
-                SELECT 1 FROM order_intents i JOIN decision_records d
-                ON d.decision_id = i.decision_id WHERE d.runtime_attempt_id = a.attempt_id)
-              AND NOT EXISTS (
-                SELECT 1 FROM live_execution_packets p
-                JOIN order_intents i ON i.order_intent_id = p.order_intent_id
-                JOIN decision_records d ON d.decision_id = i.decision_id
-                WHERE d.runtime_attempt_id = a.attempt_id)
               AND NOT EXISTS (
                 SELECT 1 FROM runtime_leases l WHERE l.scope_key = ? AND l.attempt_id IS NOT NULL
                 AND julianday(l.expires_at) > julianday(?))
-            ORDER BY o.occurrence_id
-            """,
+              AND """
+            + AUTOMATIC_RETRY_FENCE
+            + " ORDER BY o.occurrence_id",
             (
                 schedule.schedule_id,
                 now.astimezone(NEW_YORK).date().isoformat(),
@@ -235,7 +220,7 @@ def execute_due(
                 profile=profile,
                 clock=clock,
                 snapshot_collector=snapshot_collector,
-                retry=occurrence in retries,
+                automatic_retry=occurrence in retries,
                 enforce_grace=True,
                 **options,
             )
@@ -244,6 +229,7 @@ def execute_due(
                 "overlap",
                 "explicit_retry_required_or_run_complete",
                 "occurrence_not_eligible",
+                "automatic_retry_not_eligible",
             }:
                 raise
             outcomes.append(
