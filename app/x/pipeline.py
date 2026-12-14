@@ -91,7 +91,9 @@ def cycle(
     conn.commit()
     run_id = f"{run_date.isoformat()}-{slot}"
     existing = conn.execute(
-        "SELECT status, started_at, reads_used FROM x_runs WHERE run_id = ?", (run_id,)
+        "SELECT status, started_at, reads_used, COALESCE(activity_at, started_at) FROM x_runs "
+        "WHERE run_id = ?",
+        (run_id,),
     ).fetchone()
     prior_reads = 0
     if existing is not None:
@@ -100,21 +102,22 @@ def cycle(
             return
         killed = (
             existing[0] == "started"
-            and _now() - datetime.fromisoformat(existing[1]) > STALE_RUN_AGE
+            and _now() - datetime.fromisoformat(existing[3]) > STALE_RUN_AGE
         )
         if existing[0] != "failed" and not killed:
             raise RuntimeError(f"{run_id} is stuck with status {existing[0]}")
         started_at = existing[1]
         prior_reads = existing[2]
         conn.execute(
-            "UPDATE x_runs SET status = 'started', finished_at = NULL WHERE run_id = ?",
-            (run_id,),
+            "UPDATE x_runs SET status = 'started', finished_at = NULL, activity_at = ? "
+            "WHERE run_id = ?",
+            (_now().isoformat(), run_id),
         )
     else:
         started_at = _now().isoformat()
         conn.execute(
-            "INSERT INTO x_runs (run_id, slot, started_at) VALUES (?, ?, ?)",
-            (run_id, slot, started_at),
+            "INSERT INTO x_runs (run_id, slot, started_at, activity_at) VALUES (?, ?, ?, ?)",
+            (run_id, slot, started_at, started_at),
         )
     conn.commit()
     if slot == "weekly":

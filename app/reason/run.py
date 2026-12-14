@@ -100,7 +100,8 @@ def _completed_digest_runs(
         (run_id, slot, started_at, "failed" if status == "started" and expired else status)
         for run_id, slot, started_at, status, expired in conn.execute(
             """
-        SELECT run_id, slot, started_at, status, julianday(started_at) <= julianday(?) AS expired
+        SELECT run_id, slot, started_at, status,
+            julianday(COALESCE(activity_at, started_at)) <= julianday(?) AS expired
         FROM x_runs WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
         """,
             (((now or datetime.now(UTC)) - STALE_RUN_AGE).isoformat(), on_date.isoformat()),
@@ -134,7 +135,9 @@ def _completed_digest_runs(
     completed = [run_id for run_id, _, _, status in rows if status == "digested"]
     if not completed and not allow_missing_digest:
         raise ValueError(f"no digester run completed for {on_date}")
-    return completed
+    # A digested run whose file is gone leaves the review nothing to read, so it is the same
+    # degraded day as one with no digest at all.
+    return completed if digest_path.is_file() else []
 
 
 def _pending_intent_dates(conn: sqlite3.Connection) -> dict[str, date]:
@@ -233,7 +236,13 @@ def prepare_session(
         digest_banner=None
         if completed_runs
         else DIGEST_UNAVAILABLE.format(
-            on_date=on_date.isoformat(), reason="no digester run completed"
+            on_date=on_date.isoformat(),
+            reason="digest file missing"
+            if conn.execute(
+                "SELECT 1 FROM x_runs WHERE substr(run_id, 1, 10) = ? AND status = 'digested'",
+                (on_date.isoformat(),),
+            ).fetchone()
+            else "no digester run completed",
         ),
     )
     result = PreparationResult(
@@ -267,13 +276,21 @@ def prepare_live_runs(
     digest_dir: str | Path = "data/digests",
     started_at: datetime | None = None,
 ) -> list[ReasoningRun]:
+    start = started_at or datetime.now(UTC)
     # Broker snapshots, prices and regime are fresh on their own, so a dead X day degrades the
-    # intake instead of cancelling the review; the banner keeps that explicit in the bundle.
+    # intake instead of cancelling the review; the banner keeps that explicit in the bundle. A
+    # digest still in flight holds preparation back, as it does a scheduled review.
+    completed = _completed_digest_runs(
+        conn,
+        on_date,
+        Path(digest_dir) / f"{on_date.isoformat()}.md",
+        allow_missing_digest=True,
+        now=start,
+    )
     digested = conn.execute(
-        "SELECT COUNT(*) FROM x_runs WHERE substr(run_id, 1, 10) = ? AND status = 'digested'",
+        "SELECT 1 FROM x_runs WHERE substr(run_id, 1, 10) = ? AND status = 'digested'",
         (on_date.isoformat(),),
-    ).fetchone()[0]
-    digest_available = bool(digested) and (Path(digest_dir) / f"{on_date.isoformat()}.md").is_file()
+    ).fetchone()
     bundle_path = build_intake(
         conn,
         on_date,
@@ -281,14 +298,13 @@ def prepare_live_runs(
         digest_dir,
         live=True,
         digest_banner=None
-        if digest_available
+        if completed
         else DIGEST_UNAVAILABLE.format(
             on_date=on_date.isoformat(),
             reason="digest file missing" if digested else "no digester run completed",
         ),
     )
     bundle_hash = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
-    start = started_at or datetime.now(UTC)
     runs = []
     for execution_profile_id, model_label, portfolio_snapshot_id in profiles:
         snapshot = get_live_portfolio_snapshot(conn, portfolio_snapshot_id)

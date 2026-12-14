@@ -879,3 +879,72 @@ def test_pending_headline_triggers_skip_what_the_digests_print_and_anything_two_
     assert "2 digest headline triggers" in pending
     assert len(json.loads((tmp_path / "out" / "triggers.json").read_text())) == 4
     conn.close()
+
+
+def _live_snapshot(conn: object, captured_at: datetime) -> None:
+    from tests.reason.test_live_submit import _profile
+
+    save_live_portfolio_snapshot(
+        conn,  # type: ignore[arg-type]
+        LivePortfolioSnapshot(
+            portfolio_snapshot_id="snap_codex",
+            execution_profile_id="codex",
+            broker_account_fingerprint="0" * 16,
+            captured_at=captured_at,
+            account_equity=100,
+            buying_power=100,
+        ),
+        _profile(),
+    )
+
+
+def test_live_preparation_waits_on_a_newer_digest_in_flight_and_banners_a_lost_digest_file(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "digest-state.db")
+    start = datetime(2026, 8, 27, 20, 1, tzinfo=UTC)
+    _live_snapshot(conn, start - timedelta(minutes=1))
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    (digests / "2026-08-27.md").write_text("# digest\n\n## Actionable\n\n- A.\n", encoding="utf-8")
+    conn.executemany(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES (?, ?, ?, ?)",
+        [
+            ("2026-08-27-morning", "morning", "2026-08-27T13:45:00+00:00", "digested"),
+            ("2026-08-27-close", "close", (start - timedelta(minutes=10)).isoformat(), "started"),
+        ],
+    )
+    conn.commit()
+
+    def prepare(slot: str) -> str:
+        runs = prepare_live_runs(
+            conn,
+            date(2026, 8, 27),
+            slot,
+            tmp_path / slot,
+            [("codex", "Codex", "snap_codex")],
+            digest_dir=digests,
+            started_at=start,
+        )
+        return Path(runs[0].shared_bundle_path).read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="aren't complete"):
+        prepare("close")
+    conn.execute("UPDATE x_runs SET status='failed' WHERE run_id='2026-08-27-close'")
+    conn.commit()
+    (digests / "2026-08-27.md").unlink()
+
+    assert "X digest unavailable for 2026-08-27 (status: digest file missing)" in prepare("close")
+    assert (
+        _completed_digest_runs(
+            conn,
+            date(2026, 8, 27),
+            digests / "2026-08-27.md",
+            allow_missing_digest=True,
+            now=start,
+        )
+        == []
+    )
+    with pytest.raises(FileNotFoundError):
+        _completed_digest_runs(conn, date(2026, 8, 27), digests / "2026-08-27.md", now=start)
+    conn.close()

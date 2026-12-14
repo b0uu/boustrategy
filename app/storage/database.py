@@ -245,7 +245,8 @@ CREATE TABLE IF NOT EXISTS x_runs (
     posts_fetched INTEGER NOT NULL DEFAULT 0,
     posts_exported INTEGER NOT NULL DEFAULT 0,
     reads_used INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'started'
+    status TEXT NOT NULL DEFAULT 'started',
+    activity_at TEXT
 );
 CREATE TABLE IF NOT EXISTS x_route_decisions (
     post_id TEXT PRIMARY KEY,
@@ -431,6 +432,10 @@ _COLUMNS: dict[str, dict[str, str]] = {
     # The stage an attempt failed in, which 'finished' used to erase; NULL on attempts that
     # finished before this column shipped and on attempts that never failed.
     "runtime_attempts": {"failed_stage": "TEXT"},
+    # When a digester run last (re)started. A resumed run keeps its original started_at as the
+    # watermark for the posts it fetched, so its age as a possibly killed run is read from here;
+    # NULL on runs recorded before this column shipped, which fall back to started_at.
+    "x_runs": {"activity_at": "TEXT"},
     # The input a due review last waited on ("digest", "intake", or "intake_size" when the
     # assembled intake was over the prompt limit). It outlives the grace_expired reason that
     # replaces it, so a skipped review can say what it waited for; NULL means no scheduler tick

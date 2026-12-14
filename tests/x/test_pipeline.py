@@ -786,3 +786,33 @@ def test_cycle_expires_articles_left_pending_for_two_weeks(tmp_path: Path) -> No
         "SELECT post_id, status FROM x_article_queue ORDER BY post_id"
     ).fetchall() == [("recent", "pending"), ("stale", "expired")]
     conn.close()
+
+
+def test_a_resumed_digester_run_counts_as_in_flight_and_keeps_its_earlier_posts(
+    tmp_path: Path,
+) -> None:
+    from app.reason.run import _completed_digest_runs
+
+    conn = connect(tmp_path / "resumed.db")
+    killed_at = datetime.now(UTC) - timedelta(minutes=50)
+    insert_new_posts(conn, [_post("early", "fetched before the kill", fetched_at=killed_at)])
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at) VALUES ('2026-07-20-morning', 'morning', ?)",
+        ((killed_at - timedelta(minutes=1)).isoformat(),),
+    )
+    conn.commit()
+    seen: list[str] = []
+
+    def fetch(target: sqlite3.Connection) -> None:
+        try:
+            _completed_digest_runs(
+                target, date(2026, 7, 20), tmp_path / "2026-07-20.md", allow_missing_digest=True
+            )
+        except ValueError as error:
+            seen.append(str(error))
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", fetch)
+
+    assert seen and "aren't complete" in seen[0]
+    assert conn.execute("SELECT posts_fetched, status FROM x_runs").fetchone() == (1, "exported")
+    conn.close()

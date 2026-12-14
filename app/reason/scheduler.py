@@ -101,12 +101,13 @@ def execute_due(
             "SELECT run_json FROM runtime_runs WHERE occurrence_id=?", (occurrence,)
         ).fetchone()
         prepared = RuntimeRun.model_validate_json(existing[0]) if existing else None
-        if prepared is None:
-            waited_on = "digest"
-            try:
-                # A live risk review is the last line of defence on real money, so a dead X
-                # day degrades it rather than skipping it; its prepared bundle carries the
-                # banner. Paper stays strict, and both still wait on a digest in flight.
+        waited_on = "digest"
+        try:
+            # A live risk review is the last line of defence on real money, so a dead X day
+            # degrades it rather than skipping it; its prepared bundle carries the banner. Paper
+            # stays strict, even for an occurrence whose run was prepared before a restart, and
+            # both wait on a digest in flight.
+            if prepared is None or schedule.mode == "paper":
                 _completed_digest_runs(
                     conn,
                     day,
@@ -114,7 +115,18 @@ def execute_due(
                     allow_missing_digest=schedule.mode == "live",
                     now=now,
                 )
-                waited_on = "intake"
+            waited_on = "intake"
+            if schedule.mode == "paper":
+                if paper_intake is None:
+                    raise ValueError("prepared paper intake missing")
+                from app.reason.run import PreparationResult
+
+                receipt = PreparationResult.model_validate_json(
+                    paper_intake.read_text(encoding="utf-8")
+                )
+                if receipt.session_date != day or not receipt.completed_digest_runs:
+                    raise ValueError("prepared paper intake belongs to another session")
+            if prepared is None:
                 if schedule.mode == "live":
                     raw = conn.execute(
                         "SELECT run_json FROM reasoning_runs WHERE session_date=? AND "
@@ -127,15 +139,6 @@ def execute_due(
                     intake, legacy_id = Path(legacy.shared_bundle_path), legacy.reasoning_run_id
                     expected_hash = legacy.shared_bundle_sha256
                 else:
-                    if paper_intake is None:
-                        raise ValueError("prepared paper intake missing")
-                    from app.reason.run import PreparationResult
-
-                    receipt = PreparationResult.model_validate_json(
-                        paper_intake.read_text(encoding="utf-8")
-                    )
-                    if receipt.session_date != day or not receipt.completed_digest_runs:
-                        raise ValueError("prepared paper intake belongs to another session")
                     intake, legacy_id = Path(receipt.bundle_path), None
                     expected_hash = None
                 if intake.stat().st_size > 512_000:
@@ -143,22 +146,22 @@ def execute_due(
                 checksum = hashlib.sha256(intake.read_bytes()).hexdigest()
                 if expected_hash and checksum != expected_hash:
                     raise ValueError("intake_changed")
-            except (OSError, ValueError) as error:
-                diagnostic = log_root / (
-                    "schedule_" + hashlib.sha256(schedule_id.encode()).hexdigest()[:24]
+        except (OSError, ValueError) as error:
+            diagnostic = log_root / (
+                "schedule_" + hashlib.sha256(schedule_id.encode()).hexdigest()[:24]
+            )
+            diagnostic.mkdir(parents=True, exist_ok=True)
+            (diagnostic / "dependency.txt").write_text(
+                "".join(traceback.format_exception(error))[-64000:], encoding="utf-8"
+            )
+            with immediate(conn):
+                conn.execute(
+                    "UPDATE schedule_occurrences SET reason='dependency_missing', "
+                    "waited_on=?, observed_at=? WHERE occurrence_id=? AND status='waiting'",
+                    (waited_on, now.isoformat(), occurrence),
                 )
-                diagnostic.mkdir(parents=True, exist_ok=True)
-                (diagnostic / "dependency.txt").write_text(
-                    "".join(traceback.format_exception(error))[-64000:], encoding="utf-8"
-                )
-                with immediate(conn):
-                    conn.execute(
-                        "UPDATE schedule_occurrences SET reason='dependency_missing', "
-                        "waited_on=?, observed_at=? WHERE occurrence_id=? AND status='waiting'",
-                        (waited_on, now.isoformat(), occurrence),
-                    )
-                outcomes.append({"status": "waiting", "reason": "dependency_missing"})
-                continue
+            outcomes.append({"status": "waiting", "reason": "dependency_missing"})
+            continue
         overlap = conn.execute(
             "SELECT 1 FROM runtime_leases WHERE scope_key=? AND attempt_id IS "
             "NOT NULL AND julianday(expires_at)>julianday(?)",

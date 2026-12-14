@@ -636,3 +636,37 @@ def test_an_automatic_retry_rechecks_its_admission_when_it_claims(
     assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == attempts
     assert [item["status"] for item in outcome] == ["not_claimed"]
     conn.close()
+
+
+def test_a_prepared_paper_occurrence_still_waits_on_its_digest_when_it_restarts(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "paper-restart.db")
+    _, receipt_path = _scheduled_paper(conn, tmp_path, "restart-close")
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES (?, 'close', ?, 'started')",
+        (f"{NOW.date()}-close", (NOW - timedelta(minutes=5)).isoformat()),
+    )
+    conn.commit()
+    prompts: list[str] = []
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        return AuthoredOutput(public_summary="No action after review.")
+
+    outcome = scheduler.execute_due(
+        conn,
+        "restart-close",
+        "model",
+        NOW,
+        output_dir=tmp_path / "intakes",
+        log_root=tmp_path / "logs",
+        digest_dir=tmp_path,
+        paper_intake=receipt_path,
+        runner=author,
+        clock=lambda: NOW,
+    )
+
+    assert outcome == [{"status": "waiting", "reason": "dependency_missing"}]
+    assert prompts == []
+    conn.close()
