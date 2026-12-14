@@ -970,3 +970,21 @@ def test_an_intake_near_the_start_of_calendar_coverage_still_renders_its_trigger
 
     assert "status/early" in bundle
     conn.close()
+
+
+def test_a_digest_with_only_a_synthesis_still_reaches_the_review(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "synthesis.db")
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    (digests / "2026-06-10.md").write_text(
+        "# 2026-06-10\n\n## Actionable\n\n## Synthesis\n\nQuiet tape; nothing new on holdings.\n",
+        encoding="utf-8",
+    )
+
+    bundle = build_intake(conn, date(2026, 6, 10), tmp_path / "out", digests).read_text(
+        encoding="utf-8"
+    )
+
+    assert "Quiet tape; nothing new on holdings." in bundle
+    assert "No ACTIONABLE headline items." in bundle
+    conn.close()

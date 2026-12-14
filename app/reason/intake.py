@@ -179,11 +179,11 @@ def build_intake(
             path,
             ("Actionable", "Notable", "Context", "Synthesis") if index == 0 else ("Actionable",),
         )
-        digest_lines.extend(
-            sections
-            if any(line.startswith(("- ", "* ")) for line in sections)
-            else ["- No ACTIONABLE headline items."]
-        )
+        if not any(line.startswith(("- ", "* ")) for line in sections):
+            # A day without posts can still carry the digester's synthesis.
+            written = any(line and not line.startswith("#### ") for line in sections)
+            sections = ["- No ACTIONABLE headline items.", *(sections if written else [])]
+        digest_lines.extend(sections)
         digest_lines.append("")
     if not digest_paths:
         digest_lines.append("None.")
