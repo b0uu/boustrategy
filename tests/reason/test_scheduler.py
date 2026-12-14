@@ -1,13 +1,15 @@
 import hashlib
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 
 from app.reason import scheduler
+from app.reason.codex_runner import RunnerFailure
 from app.reason.run import PreparationResult
 from app.schemas.runtime import AuthoredOutput, ScheduleRevision, SchedulerObservation
 from app.storage.database import connect
@@ -285,3 +287,142 @@ def test_grace_window_crossing_et_midnight_skips_instead_of_crashing(
         "dependency_missing",
     )
     same_day_conn.close()
+
+
+def _scheduled_paper(
+    conn: sqlite3.Connection, tmp_path: Path, schedule_id: str
+) -> tuple[str, Path]:
+    schedule = ScheduleRevision(
+        schedule_id=schedule_id,
+        revision=1,
+        mode="paper",
+        account_id="paper",
+        schedule_mode="scheduled",
+        enabled=True,
+        configured_at=NOW - timedelta(hours=2),
+    )
+    save_schedule(conn, schedule)
+    observe(
+        conn,
+        SchedulerObservation(
+            schedule_id=schedule_id,
+            revision=1,
+            observed_at=NOW,
+            observer="worker",
+            configured=True,
+            enabled=True,
+        ),
+    )
+    occurrence = record_due(conn, schedule_id, NOW)[0]
+    prepared = paper_run(conn, tmp_path, origin="scheduled", occurrence_id=occurrence)
+    receipt = PreparationResult(
+        session_date=NOW.date(),
+        prepared_at=NOW,
+        digest_path="digest.md",
+        completed_digest_runs=["digest"],
+        refreshed_price_bars={},
+        refreshed_calendar_events={},
+        fills_created=0,
+        intents_awaiting_price=0,
+        trigger_counts={},
+        regime="GREEN",
+        raw_regime="GREEN",
+        regime_score=5,
+        bundle_path=prepared.intake_path,
+    )
+    receipt_path = tmp_path / f"{schedule_id}-preparation.json"
+    receipt_path.write_text(receipt.model_dump_json(), encoding="utf-8")
+    return occurrence, receipt_path
+
+
+def test_a_transient_runner_failure_before_submitting_auto_retries_once_inside_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "retry.db")
+    _, receipt_path = _scheduled_paper(conn, tmp_path, "retry-close")
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
+    prompts: list[str] = []
+
+    def flaky(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            raise RunnerFailure("runner_failed")
+        return AuthoredOutput(public_summary="No action after review.")
+
+    def tick(moment: datetime) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            conn,
+            "retry-close",
+            "model",
+            moment,
+            output_dir=tmp_path / "retry-intakes",
+            log_root=tmp_path / "retry-logs",
+            digest_dir=tmp_path,
+            paper_intake=receipt_path,
+            runner=flaky,
+            clock=lambda: moment,
+        )
+
+    assert [item["status"] for item in tick(NOW)] == ["failed"]
+    assert [item["status"] for item in tick(NOW + timedelta(minutes=5))] == ["no_action"]
+    assert len(prompts) == 2
+    assert conn.execute(
+        "SELECT attempt_number, status, reason FROM runtime_attempts ORDER BY attempt_number"
+    ).fetchall() == [(1, "failed", "runner_failed"), (2, "no_action", None)]
+    assert tick(NOW + timedelta(minutes=10)) == []
+    assert conn.execute("SELECT COUNT(*) FROM runtime_runs").fetchone()[0] == 1
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "blocker", ["submitting_stage", "persisted_decision", "grace_expired", "log_write_failed"]
+)
+def test_a_failed_scheduled_attempt_never_auto_retries_once_any_fence_is_unmet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str
+) -> None:
+    conn = connect(tmp_path / f"{blocker}.db")
+    _, receipt_path = _scheduled_paper(conn, tmp_path, f"{blocker}-close")
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
+    prompts: list[str] = []
+
+    def failing(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        raise RunnerFailure(
+            "log_write_failed" if blocker == "log_write_failed" else "runner_failed"
+        )
+
+    def tick(moment: datetime) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            conn,
+            f"{blocker}-close",
+            "model",
+            moment,
+            output_dir=tmp_path / f"{blocker}-intakes",
+            log_root=tmp_path / f"{blocker}-logs",
+            digest_dir=tmp_path,
+            paper_intake=receipt_path,
+            runner=failing,
+            clock=lambda: moment,
+        )
+
+    assert [item["status"] for item in tick(NOW)] == ["failed"]
+    attempt_id = conn.execute("SELECT attempt_id FROM runtime_attempts").fetchone()[0]
+    if blocker == "submitting_stage":
+        conn.execute(
+            "UPDATE runtime_attempts SET failed_stage='submitting' WHERE attempt_id=?",
+            (attempt_id,),
+        )
+        conn.commit()
+    if blocker == "persisted_decision":
+        conn.execute(
+            "INSERT INTO decision_records (decision_id, created_at, ticker, decision, "
+            "record_json, runtime_attempt_id) VALUES ('d1', ?, 'AAPL', 'BUY', '{}', ?)",
+            (NOW.isoformat(), attempt_id),
+        )
+        conn.commit()
+
+    later = NOW + timedelta(minutes=45 if blocker == "grace_expired" else 5)
+    assert tick(later) == []
+    assert len(prompts) == 1
+    assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == 1
+    conn.close()

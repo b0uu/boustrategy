@@ -912,6 +912,7 @@ def execute_attempt(
     log_root: Path,
     profile: ExecutionProfile | None = None,
     retry: bool = False,
+    enforce_grace: bool = False,
     runner: Callable[..., AuthoredOutput] = run_codex,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     timeout_seconds: float = 1800,
@@ -923,7 +924,7 @@ def execute_attempt(
         hunt_minimum if hunt_minimum is not None else HUNT_MINIMUM if runner is run_codex else 0
     )
     started = time.monotonic()
-    attempt = claim(conn, run_id, model, clock(), retry=retry)
+    attempt = claim(conn, run_id, model, clock(), retry=retry, enforce_grace=enforce_grace)
     run = get_run(conn, run_id)
     try:
         crisis = run.mode == "live" and bool(
@@ -1512,7 +1513,7 @@ def execute_attempt(
             "runner_canceled": ("canceled", "operator_canceled"),
             "runner_failed": ("failed", "runner_failed"),
             "subprocess_pipe_cleanup_failed": ("failed", "subprocess_pipe_cleanup_failed"),
-            "log_write_failed": ("failed", "runner_failed"),
+            "log_write_failed": ("failed", "log_write_failed"),
             "output_too_large": ("failed", "invalid_output"),
             "insufficient_research": ("failed", "insufficient_research"),
             "invalid_output": ("failed", "invalid_output"),

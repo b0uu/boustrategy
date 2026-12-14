@@ -224,3 +224,6 @@ class RuntimeAttempt(RuntimeModel):
     finished_at: AwareDatetime | None = None
     reason: str | None = None
     public_summary: str | None = None
+    # `stage` is overwritten with 'finished' on every terminal status, so the stage the attempt
+    # was actually in when it failed is kept here; NULL on attempts that never failed.
+    failed_stage: Literal["starting", "authoring", "validating", "submitting"] | None = None

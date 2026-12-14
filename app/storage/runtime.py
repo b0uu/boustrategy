@@ -133,8 +133,8 @@ def expire(conn: sqlite3.Connection, now: datetime) -> int:
     for (attempt_id,) in rows:
         conn.execute(
             "UPDATE runtime_attempts SET status='expired', stage='finished', "
-            "finished_at=?, reason='lease_expired' WHERE attempt_id=? AND "
-            "status='running'",
+            "failed_stage=stage, finished_at=?, reason='lease_expired' WHERE "
+            "attempt_id=? AND status='running'",
             (now.isoformat(), attempt_id),
         )
         conn.execute(
@@ -171,6 +171,7 @@ def claim(
     now: datetime,
     *,
     retry: bool = False,
+    enforce_grace: bool = False,
     lease_seconds: int = 120,
 ) -> RuntimeAttempt:
     if not model.strip() or not 10 <= lease_seconds <= 3600:
@@ -180,7 +181,7 @@ def claim(
         run = get_run(conn, run_id)
         from app.storage.schedules import validate_claim
 
-        validate_claim(conn, run, now, retry=retry)
+        validate_claim(conn, run, now, retry=retry, enforce_grace=enforce_grace)
         if now < run.prepared_at:
             raise ValueError("claim precedes preparation")
         if run.session_date != now.astimezone(NEW_YORK).date():
@@ -286,6 +287,7 @@ def finish(
         "intake_too_large",
         "runner_timeout",
         "runner_failed",
+        "log_write_failed",
         "subprocess_pipe_cleanup_failed",
         "operator_canceled",
         "invalid_output",
@@ -337,9 +339,16 @@ def finish(
                 )
                 complete_reasoning_run(conn, completed, commit=False)
         conn.execute(
-            "UPDATE runtime_attempts SET status=?, stage='finished', "
+            "UPDATE runtime_attempts SET status=?, stage='finished', failed_stage=?, "
             "finished_at=?, reason=?, public_summary=? WHERE attempt_id=?",
-            (status, now.isoformat(), reason, public_summary, attempt_id),
+            (
+                status,
+                None if status in {"completed", "no_action"} else attempt.stage,
+                now.isoformat(),
+                reason,
+                public_summary,
+                attempt_id,
+            ),
         )
         conn.execute(
             "UPDATE runtime_leases SET attempt_id=NULL, expires_at=NULL WHERE attempt_id=?",

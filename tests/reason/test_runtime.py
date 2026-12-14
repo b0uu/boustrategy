@@ -754,3 +754,60 @@ def test_an_uncommitted_submission_cannot_consume_triggers() -> None:
 
     assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 0
     conn.close()
+
+
+def test_a_failed_attempt_keeps_the_stage_it_failed_in_and_a_log_write_failure_is_its_own_cause(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "stage.db")
+    transient_run = paper_run(conn, tmp_path, run_id="transient")
+
+    def transient(prompt: str, **kwargs: object) -> AuthoredOutput:
+        raise RunnerFailure("runner_failed")
+
+    transient_attempt = execute_attempt(
+        conn,
+        transient_run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=transient,
+        clock=lambda: NOW,
+    )
+
+    assert (transient_attempt.status, transient_attempt.reason) == ("failed", "runner_failed")
+    assert transient_attempt.stage == "finished"
+    assert transient_attempt.failed_stage == "authoring"
+
+    disk_run = paper_run(conn, tmp_path, run_id="disk")
+
+    def log_write_failure(prompt: str, **kwargs: object) -> AuthoredOutput:
+        raise RunnerFailure("log_write_failed")
+
+    disk_attempt = execute_attempt(
+        conn,
+        disk_run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=log_write_failure,
+        clock=lambda: NOW,
+    )
+
+    assert (disk_attempt.status, disk_attempt.reason) == ("failed", "log_write_failed")
+    assert disk_attempt.failed_stage == "authoring"
+
+    def no_action(prompt: str, **kwargs: object) -> AuthoredOutput:
+        return AuthoredOutput(public_summary="No action after review.")
+
+    quiet_run = paper_run(conn, tmp_path, run_id="quiet")
+    quiet_attempt = execute_attempt(
+        conn,
+        quiet_run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=no_action,
+        clock=lambda: NOW,
+    )
+
+    assert quiet_attempt.status == "no_action"
+    assert quiet_attempt.failed_stage is None
+    conn.close()

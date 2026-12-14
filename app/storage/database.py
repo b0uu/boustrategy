@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS runtime_attempts (
     attempt_number INTEGER NOT NULL, fence INTEGER NOT NULL, status TEXT NOT NULL,
     stage TEXT NOT NULL, model TEXT NOT NULL, observed_model TEXT, started_at TEXT NOT NULL,
     heartbeat_at TEXT NOT NULL, finished_at TEXT, reason TEXT, public_summary TEXT,
+    failed_stage TEXT,
     UNIQUE(run_id, attempt_number)
 );
 CREATE TABLE IF NOT EXISTS runtime_leases (
@@ -427,6 +428,9 @@ _COLUMNS: dict[str, dict[str, str]] = {
     "x_digest_notes": {"model": "TEXT", "reasoning_effort": "TEXT"},
     "paper_fills": {"simulation_version": "TEXT NOT NULL DEFAULT 'legacy_close_v1'"},
     "decision_records": {"runtime_attempt_id": "TEXT NOT NULL DEFAULT ''"},
+    # The stage an attempt failed in, which 'finished' used to erase; NULL on attempts that
+    # finished before this column shipped and on attempts that never failed.
+    "runtime_attempts": {"failed_stage": "TEXT"},
     # The input a due review last waited on ("digest", "intake", or "intake_size" when the
     # assembled intake was over the prompt limit). It outlives the grace_expired reason that
     # replaces it, so a skipped review can say what it waited for; NULL means no scheduler tick
