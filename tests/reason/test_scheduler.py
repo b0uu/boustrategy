@@ -670,3 +670,129 @@ def test_a_prepared_paper_occurrence_still_waits_on_its_digest_when_it_restarts(
     assert outcome == [{"status": "waiting", "reason": "dependency_missing"}]
     assert prompts == []
     conn.close()
+
+
+def test_a_dead_x_day_reaches_live_authoring_through_the_production_preparation_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from app.reason import run as reason_run
+    from app.regime.rules import Component, RegimeScore
+    from app.schemas.decision_record import RegimeState
+    from app.schemas.live_execution import LivePortfolioSnapshot
+    from app.storage.records import save_live_portfolio_snapshot
+    from tests.reason.test_live_submit import _profile
+
+    database = tmp_path / "dead-x.db"
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    watchlist = tmp_path / "watchlist.md"
+    watchlist.write_text("- NVDA \N{EM DASH} approved\n", encoding="utf-8")
+    with closing(connect(database)) as setup:
+        setup.execute(
+            "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES "
+            "('2026-06-10-morning', 'morning', '2026-06-10T13:45:00+00:00', 'failed')"
+        )
+        setup.execute(
+            "INSERT INTO regime_snapshots VALUES "
+            "('2026-06-10','GREEN','GREEN',5,'{}','2026-06-10T20:00:00+00:00')"
+        )
+        setup.commit()
+    score = RegimeScore(RegimeState.GREEN, 4, {"test": Component(1.0, 4)})
+    monkeypatch.setattr(reason_run, "refresh_ticker", lambda *args: 0)
+    monkeypatch.setattr(reason_run, "settle", lambda conn, through_date: (0, 0))
+    monkeypatch.setattr(reason_run, "refresh_earnings", lambda conn, ticker, today: 0)
+    monkeypatch.setattr(reason_run, "sync_fomc", lambda conn, through: 0)
+    monkeypatch.setattr(reason_run, "evaluate_triggers", lambda conn, tickers, on_date: {})
+    monkeypatch.setattr(reason_run, "score_date", lambda conn, on_date: (RegimeState.GREEN, score))
+    market = [
+        "app.reason.run",
+        "--db",
+        str(database),
+        "prepare",
+        "--date",
+        "2026-06-10",
+        "--out",
+        str(tmp_path / "market"),
+        "--digest-dir",
+        str(digests),
+        "--watchlist",
+        str(watchlist),
+    ]
+
+    monkeypatch.setattr(sys, "argv", market)
+    with pytest.raises(FileNotFoundError, match="missing same-day digest"):
+        reason_run.main()
+    monkeypatch.setattr(sys, "argv", [*market, "--allow-missing-digest"])
+    reason_run.main()
+
+    conn = connect(database)
+    save_live_portfolio_snapshot(
+        conn,
+        LivePortfolioSnapshot(
+            portfolio_snapshot_id="starting",
+            execution_profile_id="codex",
+            broker_account_fingerprint="0" * 16,
+            captured_at=NOW,
+            account_equity=100,
+            buying_power=100,
+        ),
+        _profile(),
+    )
+    reason_run.prepare_live_runs(
+        conn,
+        NOW.date(),
+        "close",
+        tmp_path / "live",
+        [("codex", "model", "starting")],
+        digest_dir=digests,
+        started_at=NOW,
+    )
+    save_schedule(
+        conn,
+        ScheduleRevision(
+            schedule_id="live-close",
+            revision=1,
+            mode="live",
+            account_id="0" * 16,
+            execution_profile_id="codex",
+            schedule_mode="scheduled",
+            enabled=True,
+            configured_at=NOW - timedelta(hours=2),
+        ),
+        _profile(),
+    )
+    observe(
+        conn,
+        SchedulerObservation(
+            schedule_id="live-close",
+            revision=1,
+            observed_at=NOW,
+            observer="worker",
+            configured=True,
+            enabled=True,
+        ),
+    )
+    prompts: list[str] = []
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        return AuthoredOutput(public_summary="No action after review.")
+
+    outcome = scheduler.execute_due(
+        conn,
+        "live-close",
+        "model",
+        NOW,
+        output_dir=tmp_path / "intakes",
+        log_root=tmp_path / "logs",
+        digest_dir=digests,
+        profile=_profile(),
+        runner=author,
+        clock=lambda: NOW,
+    )
+
+    assert [item["status"] for item in outcome] == ["no_action"]
+    assert "X digest unavailable for 2026-06-10" in prompts[0]
+    conn.close()

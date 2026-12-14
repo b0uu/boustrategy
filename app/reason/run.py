@@ -583,6 +583,12 @@ def main() -> None:
     prepare_parser.add_argument("--out", required=True)
     prepare_parser.add_argument("--digest-dir", default="data/digests")
     prepare_parser.add_argument("--watchlist", default="docs/watchlist.md")
+    prepare_parser.add_argument(
+        "--allow-missing-digest",
+        action="store_true",
+        help="live preparation only: go ahead with the X digest bannered as unavailable when X "
+        "produced nothing today; paper preparation must not pass this",
+    )
 
     intake_parser = subparsers.add_parser("intake")
     intake_parser.add_argument("--date")
@@ -628,6 +634,7 @@ def main() -> None:
                 args.out,
                 digest_dir=args.digest_dir,
                 watchlist_path=args.watchlist,
+                allow_missing_digest=args.allow_missing_digest,
             )
             print(result.model_dump_json())
         elif args.command == "intake":
