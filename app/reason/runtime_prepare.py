@@ -85,6 +85,9 @@ def assemble_intake(
         live_episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
         positions = []
         for position in snapshot.positions:
+            # A line the broker still lists at no value isn't a holding.
+            if position.market_value <= 0:
+                continue
             cost = costs.get(position.ticker)
             price = float(cost.price) if cost and cost.price is not None else None
             stated = thesis_prices(
@@ -393,8 +396,7 @@ def assemble_intake(
             "# Newsletter research leads for current holdings",
             json.dumps(newsletter, sort_keys=True),
             "Newsletter leads are private research inputs. They aren't "
-            "registered public corroboration. This adapter authors from "
-            "supplied evidence only; it doesn't fetch outside research.",
+            "registered public corroboration.",
         ]
     )
 

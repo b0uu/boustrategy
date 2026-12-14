@@ -35,13 +35,11 @@ def events(folder: Path, *, searches: int = 0, opens: int = 0, reasoning: int = 
                 },
             }
         )
+    # Codex logs a page open as an "other" action with an empty query, as real logs show.
+    opened = {"type": "web_search", "query": "", "action": {"type": "other"}}
     for _ in range(opens):
-        lines.append(
-            {"type": "item.started", "item": {"type": "web_search", "action": {"type": "other"}}}
-        )
-        lines.append(
-            {"type": "item.completed", "item": {"type": "web_search", "action": {"type": "other"}}}
-        )
+        lines.append({"type": "item.started", "item": opened})
+        lines.append({"type": "item.completed", "item": opened})
     lines.append(
         {
             "type": "turn.completed",
@@ -103,6 +101,33 @@ def test_research_activity_counts_searches_opens_and_tokens(tmp_path: Path) -> N
         "output_tokens": 50,
     }
     assert research_activity(tmp_path / "missing")["opens"] == 0
+
+
+def test_only_a_logged_page_open_counts_as_a_page_opened(tmp_path: Path) -> None:
+    def web(kind: str, query: str) -> dict[str, Any]:
+        return {
+            "type": "item.completed",
+            "item": {"type": "web_search", "query": query, "action": {"type": kind}},
+        }
+
+    lines = [
+        web("open_page", ""),
+        web("other", ""),
+        web("other", "https://ir.amd.com/"),
+        web("find_in_page", "'Long-term debt'"),
+        web("other", "'Market Open'"),
+        web("scroll", "https://ir.amd.com/"),
+        {"type": "item.completed", "item": {"type": "web_search", "query": ""}},
+        {"type": "item.completed", "item": {"type": "web_search", "action": {"type": "other"}}},
+        web("search", "AMD MI400 orders"),
+    ]
+    (tmp_path / "events.jsonl").write_text(
+        "\n".join(json.dumps(line) for line in lines), encoding="utf-8"
+    )
+
+    activity = research_activity(tmp_path)
+
+    assert (activity["searches"], activity["opens"]) == (1, 3)
 
 
 def test_holdings_do_not_count_toward_the_hunt() -> None:

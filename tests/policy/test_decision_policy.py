@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from app.policy.decision_policy import PortfolioContext, evaluate_decision_policy
 from app.schemas.decision_record import InvestmentDecisionRecord, RegimeState
 from tests.fixtures.decision_records import decision_record_with, valid_decision_record
@@ -115,6 +117,23 @@ def test_rejects_a_short_call_whose_review_sits_beyond_the_horizon():
     )
 
     assert not result.approved
+    assert "short_review_horizon_exceeded" in result.reasons
+
+
+def test_a_short_calls_review_horizon_counts_from_its_new_york_day():
+    # 02:00 UTC on 2026-06-02 is still 2026-06-01 in New York: 31 days before the review date.
+    created_at = datetime(2026, 6, 2, 2, 0, tzinfo=UTC)
+    record = short_watchlist(
+        created_at=created_at,
+        short_removal_conditions={
+            "cover_below": 150.0,
+            "stop_above": 260.0,
+            "review_by": "2026-07-02",
+        },
+    )
+
+    result = evaluate_decision_policy(record)
+
     assert "short_review_horizon_exceeded" in result.reasons
 
 

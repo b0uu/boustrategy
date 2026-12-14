@@ -26,12 +26,13 @@ from app.schemas.runtime import (
     AuthoredThesisReview,
     AuthoredXTriage,
     CandidateConsidered,
+    RuntimeAttempt,
     RuntimeRun,
 )
 from app.storage.database import connect
 from app.storage.holding_reviews import live_holding_episodes
 from app.storage.records import save_reasoning_run
-from app.storage.runtime import save_run
+from app.storage.runtime import finish, save_run
 from tests.fixtures.decision_records import valid_decision_record_data
 from tests.reason.test_live_submit import _profile
 from tests.storage.test_holding_reviews import ACCOUNT, review, snapshot_at, x_post
@@ -619,6 +620,59 @@ def test_a_review_that_still_skips_a_due_holding_keeps_its_new_buy_on_the_watchl
     conn.close()
 
 
+def test_a_report_after_a_morning_review_keeps_the_reviews_new_buy_on_the_watchlist(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - timedelta(hours=5), {"NVDA": (0.1, 200, 230)})
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    # 08:10 ET: inside the noon point's grace, so only the report that follows makes NVDA due.
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - timedelta(hours=4, minutes=50))
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-23', 'confirmed', 'agent', "
+        "'2026-09-22T15:00:00+00:00')"
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "AMD", "BUY", 0.12)],
+            candidates_considered=[amd_clears_the_bar()],
+            public_summary="Bought AMD, NVDA's report unanswered.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    ledger = conn.execute(
+        "SELECT ledger_json FROM review_ledgers WHERE attempt_id=?", (attempt.attempt_id,)
+    ).fetchone()
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT ticker, decision FROM decision_records").fetchall() == [
+        ("AMD", "WATCHLIST")
+    ]
+    assert conn.execute("SELECT ticker, cause, decided_at FROM held_back_buys").fetchall() == [
+        ("AMD", "it left a holding's review unanswered", None)
+    ]
+    assert ledger is not None
+    assert [(item["ticker"], item["outcome"]) for item in json.loads(ledger[0])["candidates"]] == [
+        ("AMD", "WATCHLIST")
+    ]
+    assert conn.execute("SELECT ticker, side FROM order_intents").fetchall() == []
+    conn.close()
+
+
 def test_a_later_review_that_weighs_a_held_back_buy_marks_it_decided(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)
@@ -717,7 +771,9 @@ def test_a_review_restates_the_range_and_loosens_it_only_with_evidence(tmp_path:
         run,
         AuthoredOutput(
             thesis_reviews=[
-                complete_review(episode).model_copy(update={"realization_price_low": None})
+                complete_review(episode).model_copy(
+                    update={"realization_price_low": None, "realization_price_high": None}
+                )
             ],
             public_summary="x",
         ),
@@ -864,4 +920,310 @@ def test_a_review_records_the_x_posts_it_cited_and_may_not_cite_uncollected_ones
     assert "222" in (
         uncollected_x_citations(conn, passed("https://x.com/someone/status/222")) or ""
     )
+    conn.close()
+
+
+def test_a_late_leg_failure_rolls_back_every_live_order_pairing_and_record(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        watch = decision(namespace, "TSM", "WATCHLIST", 0.0)
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.12),
+                decision(namespace, "MU", "SELL", 0.0),
+                watch,
+                # The same decision ID with other content: the last leg fails.
+                watch.model_copy(update={"public_summary": "Conflicting immutable record"}),
+            ],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+            ],
+            candidates_considered=[amd_clears_the_bar()],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id=episodes["MU"]["episode_id"],
+                    why_weakest="Its memory cycle has peaked.",
+                    verdict="swap",
+                    reasoning="AMD has more upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    for table in (
+        "order_intents WHERE ticker IN ('AMD', 'MU')",
+        "swap_pairs",
+        "decision_records",
+        "policy_evaluations",
+        "reasoning_run_decisions",
+        "held_back_buys",
+        "review_ledgers",
+        "thesis_reviews",
+    ):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,), table
+    conn.close()
+
+
+def test_completion_metadata_that_cannot_be_recorded_releases_no_live_order(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "MU", "SELL", 0.0),
+                decision(namespace, "AMD", "BUY", 0.05),
+            ],
+            # Long enough that the held-back explanation pushes it past the summary limit.
+            public_summary="x" * 3990,
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
+    conn.close()
+
+
+class DeniesTheReviewsCommit(sqlite3.Connection):
+    """A connection whose first COMMIT carrying decisions fails, as a locked database can."""
+
+    denied = False
+
+    def commit(self) -> None:
+        if not self.denied and self.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0]:
+            self.denied = True
+            raise sqlite3.OperationalError("database is locked")
+        super().commit()
+
+
+def test_a_denied_commit_releases_no_live_order_and_leaves_the_connection_idle(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "boustrategy.db"
+    conn = connect(path)
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    submitting = sqlite3.connect(path, timeout=30.0, factory=DeniesTheReviewsCommit)
+    submitting.execute("PRAGMA busy_timeout = 30000")
+    submitting.execute("PRAGMA foreign_keys = ON")
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.12),
+                decision(namespace, "MU", "SELL", 0.0),
+            ],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+            ],
+            candidates_considered=[amd_clears_the_bar()],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id=episodes["MU"]["episode_id"],
+                    why_weakest="Its memory cycle has peaked.",
+                    verdict="swap",
+                    reasoning="AMD has more upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        submitting,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert submitting.denied
+    assert not submitting.in_transaction
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    for table in ("decision_records", "order_intents", "swap_pairs"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,), table
+    assert conn.execute(
+        "SELECT status, reason FROM runtime_attempts WHERE attempt_id=?", (attempt.attempt_id,)
+    ).fetchone() == ("blocked", "submission_blocked")
+    submitting.close()
+    conn.close()
+
+
+def test_a_fence_lost_at_completion_releases_no_live_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    current = [WEDNESDAY_MIDDAY]
+
+    def finish_after_the_lease_ran_out(
+        conn: sqlite3.Connection, attempt_id: str, fence: int, now: datetime, **kwargs: Any
+    ) -> RuntimeAttempt:
+        current[0] += timedelta(days=1)
+        return finish(conn, attempt_id, fence, current[0], **kwargs)
+
+    monkeypatch.setattr("app.reason.worker.finish", finish_after_the_lease_ran_out)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.12),
+                decision(namespace, "MU", "SELL", 0.0),
+            ],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+            ],
+            candidates_considered=[amd_clears_the_bar()],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id=episodes["MU"]["episode_id"],
+                    why_weakest="Its memory cycle has peaked.",
+                    verdict="swap",
+                    reasoning="AMD has more upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: current[0],
+        log_root=tmp_path / "logs",
+    )
+
+    assert attempt.status == "expired"
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM swap_pairs").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM thesis_reviews").fetchone() == (0,)
+    conn.close()
+
+
+def test_an_urgent_sale_rolls_back_with_a_later_failing_leg(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        watch = decision(namespace, "TSM", "WATCHLIST", 0.0)
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "MU", "SELL", 0.0),
+                watch,
+                watch.model_copy(update={"public_summary": "Conflicting immutable record"}),
+            ],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73).model_copy(
+                    update={"state": "invalidated"}
+                ),
+            ],
+            public_summary="Sold MU on a broken thesis.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    # Accepted trade-off: no partial release, even of an exit.
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
+    conn.close()
+
+
+def test_a_line_worth_nothing_is_left_out_of_the_intake_and_the_challenger_ranking(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    # The collector drops such a line now, but a snapshot stored before it did may still list one.
+    snapshot_id, snapshot_json = conn.execute(
+        "SELECT portfolio_snapshot_id, snapshot_json FROM live_portfolio_snapshots"
+    ).fetchone()
+    stored = json.loads(snapshot_json)
+    stored["positions"].append({"ticker": "TSM", "market_value": 0.0, "primary_theme_id": ""})
+    stored["reporting"]["positions"].append(
+        {
+            **stored["reporting"]["positions"][0],
+            "ticker": "TSM",
+            "quantity": "0",
+            "market_value": "0.00",
+        }
+    )
+    conn.execute(
+        "UPDATE live_portfolio_snapshots SET snapshot_json=? WHERE portfolio_snapshot_id=?",
+        (json.dumps(stored), snapshot_id),
+    )
+    conn.commit()
+
+    prepared = assemble_intake(conn, run, tmp_path / "out", _profile())
+    gap = unanswered_challengers(
+        conn,
+        run,
+        AuthoredOutput(candidates_considered=[amd_clears_the_bar()], public_summary="x"),
+    )
+
+    text = Path(prepared.intake_path).read_text(encoding="utf-8")
+    facts = json.loads(text.split("# Starting portfolio facts\n\n")[1].split("\n\n", 1)[0])
+    assert sorted(position["ticker"] for position in facts["positions"]) == ["MU", "NVDA"]
+    assert gap and "cash can't fund it" in gap
     conn.close()

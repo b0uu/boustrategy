@@ -21,6 +21,7 @@ from app.schemas.decision_record import (
     XSignalUsageType,
 )
 from app.schemas.policy_reporting import PortfolioInputs, RuleCheck
+from app.x.calendar import NEW_YORK
 
 PortfolioContext = PortfolioInputs
 
@@ -248,7 +249,11 @@ def evaluate_decision_policy(
         passed=has_upside,
     )
     conditions = record.short_removal_conditions
-    horizon = (conditions.review_by - record.created_at.date()).days if conditions else None
+    horizon = (
+        (conditions.review_by - record.created_at.astimezone(NEW_YORK).date()).days
+        if conditions
+        else None
+    )
     check(
         "short_review_horizon_exceeded",
         applicable=conditions is not None,

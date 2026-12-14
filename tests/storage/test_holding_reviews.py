@@ -7,7 +7,7 @@ from typing import Any, Literal
 import pytest
 
 from app.broker.collector import collect_snapshot
-from app.schemas.live_execution import LivePortfolioSnapshot
+from app.schemas.live_execution import LivePortfolioSnapshot, LivePosition
 from app.schemas.public_authoring import ThesisReview
 from app.storage.database import connect
 from app.storage.holding_reviews import (
@@ -225,6 +225,83 @@ def test_reported_earnings_since_the_last_review_make_a_holding_due(tmp_path: Pa
     due = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(days=2))
 
     assert [item["reasons"] for item in due] == [["earnings_reported"]]
+    conn.close()
+
+
+def test_a_confirmed_report_is_due_from_that_days_open_until_a_review_follows_it(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    # Monday 13:00 ET: after Monday's review point, so the schedule waits for Wednesday's.
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(hours=3))
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-22', 'confirmed', 'agent', "
+        "'2026-09-21T15:00:00+00:00')"
+    )
+    tuesday_before_open = MONDAY_MORNING + timedelta(days=1, hours=-2)
+    tuesday_late_morning = MONDAY_MORNING + timedelta(days=1, hours=1)
+
+    before_the_open = holdings_due(conn, snapshot, tuesday_before_open)
+    reported = holdings_due(conn, snapshot, tuesday_late_morning)
+    review(conn, episode, "NVDA", tuesday_late_morning + timedelta(minutes=10))
+    next_morning = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(days=2))
+
+    assert before_the_open == []
+    assert [item["reasons"] for item in reported] == [["earnings_reported"]]
+    assert next_morning == []
+    conn.close()
+
+
+def test_an_estimated_report_is_due_only_from_the_next_day(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(hours=3))
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-22', 'estimated', 'agent', "
+        "'2026-09-21T15:00:00+00:00')"
+    )
+
+    on_the_day = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(days=1, hours=5))
+    next_day = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(days=2))
+
+    assert on_the_day == []
+    assert [item["reasons"] for item in next_day] == [["earnings_reported"]]
+    conn.close()
+
+
+def test_reported_earnings_are_due_inside_a_trigger_cooldown(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(hours=3), reasons=["price_move"])
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-22', 'estimated', 'agent', "
+        "'2026-09-21T15:00:00+00:00')"
+    )
+
+    due = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(days=2))
+
+    assert [item["reasons"] for item in due] == [["earnings_reported"]]
+    conn.close()
+
+
+def test_a_line_worth_nothing_is_not_a_holding_to_review(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    collected = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    # The collector drops such a line now, but a snapshot stored before it did may still list one.
+    snapshot = collected.model_copy(
+        update={"positions": [*collected.positions, LivePosition(ticker="AMD", market_value=0.0)]}
+    )
+
+    due = holdings_due(conn, snapshot, MONDAY_MORNING)
+
+    assert [item["ticker"] for item in due] == ["NVDA"]
     conn.close()
 
 

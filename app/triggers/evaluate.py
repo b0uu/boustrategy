@@ -118,16 +118,22 @@ def evaluate_triggers(
                 continue
             bars = get_daily_prices(conn, call.ticker, end=evaluation_date)
             close = bars[-1].close if bars else None
-            due = short_removal_status(call, close, evaluation_date)
+            due = short_removal_status(
+                call, close, evaluation_date, close_date=bars[-1].bar_date if bars else None
+            )
+            # Paper and each live profile hold their own call on a ticker, so each gets its own
+            # trigger rather than the first one fired swallowing the rest.
+            scope = [mode, *([call.execution_profile_id] if call.execution_profile_id else [])]
             if due and insert_trigger(
                 conn,
                 "short_removal_due",
-                call.ticker,
+                ":".join([*scope, call.ticker]),
                 evaluation_date,
                 evaluation_date,
                 {
                     "due": due,
                     "close": close,
+                    "ticker": call.ticker,
                     "mode": mode,
                     "declared_by": call.declarations[-1].decision_id,
                 },

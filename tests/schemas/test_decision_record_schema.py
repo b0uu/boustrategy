@@ -303,3 +303,32 @@ def test_the_thesis_range_is_ordered(overrides: dict[str, object], message: str)
 
     with pytest.raises(ValidationError, match=message):
         InvestmentDecisionRecord.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "field", ["theme_ids", "strategy_belief_ids", "thesis_invalidation_criteria"]
+)
+def test_a_blank_list_entry_fails_validation(field: str) -> None:
+    data = valid_decision_record_data()
+    data[field] = [*data[field], "   "]
+
+    with pytest.raises(ValidationError, match="cannot be blank"):
+        InvestmentDecisionRecord.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("theme_ids", ["ai_semiconductors", " emergent_theme "]),
+        ("strategy_belief_ids", ["SB-002 "]),
+        ("primary_theme_id", " ai_semiconductors"),
+    ],
+)
+def test_an_identifier_with_surrounding_whitespace_fails_validation(
+    field: str, value: object
+) -> None:
+    data = valid_decision_record_data()
+    data[field] = value
+
+    with pytest.raises(ValidationError, match="surrounding whitespace"):
+        InvestmentDecisionRecord.model_validate(data)

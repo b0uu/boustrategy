@@ -38,8 +38,9 @@ TRIGGER_REASONS = frozenset(
         "moved_since_review",
     }
 )
-# No cooldown holds these back: the mandate requires the first four the same day, and a
-# holding with no stated range can't be ranked until a review states one.
+# No cooldown holds these back: the mandate requires the first four the same day, a
+# holding with no stated range can't be ranked until a review states one, and a report is new
+# information rather than the same move.
 MANDATORY_REASONS = frozenset(
     {
         "down_40_percent_from_cost",
@@ -47,6 +48,7 @@ MANDATORY_REASONS = frozenset(
         "above_realization_range",
         "below_invalidation_price",
         "range_missing",
+        "earnings_reported",
     }
 )
 PRICE_FIELDS = ("realization_price_low", "realization_price_high", "invalidation_price")
@@ -272,6 +274,9 @@ def holdings_due(
                 )
     due = []
     for position in snapshot.positions:
+        # A line the broker still lists at no value isn't a holding to review.
+        if position.market_value <= 0:
+            continue
         ticker = position.ticker
         opened_at = opened[ticker]
         episode = {
@@ -305,14 +310,31 @@ def holdings_due(
             if since < close <= prepared_at and trigger_type not in reasons:
                 reasons.append(trigger_type)
         # A confirmed date the agent read from a source outranks a feed estimate within a month.
-        if conn.execute(
-            "SELECT 1 FROM calendar_events e WHERE event_type='earnings' AND ticker=? "
-            "AND event_date>=? AND event_date<? AND (source='agent' OR NOT EXISTS ("
-            "SELECT 1 FROM calendar_events a WHERE a.event_type='earnings' "
-            "AND a.ticker=e.ticker AND a.source='agent' AND a.label='confirmed' "
-            "AND abs(julianday(a.event_date)-julianday(e.event_date))<=30))",
-            (ticker, since.astimezone(NEW_YORK).date().isoformat(), session_day.isoformat()),
-        ).fetchone():
+        # A report counts once it can have happened: a confirmed date at that day's open, as
+        # companies report before it, any other at the end of its day, as it may come after the
+        # close. Any review of the holding from then on has seen it.
+        reported = [
+            datetime.combine(event_date, time(9, 30), NEW_YORK)
+            if label == "confirmed"
+            else datetime.combine(event_date + timedelta(days=1), time(), NEW_YORK)
+            for event_date, label in (
+                (datetime.fromisoformat(row[0]).date(), row[1])
+                for row in conn.execute(
+                    "SELECT event_date, label FROM calendar_events e "
+                    "WHERE event_type='earnings' AND ticker=? AND event_date>=? "
+                    "AND event_date<=? AND (source='agent' OR NOT EXISTS ("
+                    "SELECT 1 FROM calendar_events a WHERE a.event_type='earnings' "
+                    "AND a.ticker=e.ticker AND a.source='agent' AND a.label='confirmed' "
+                    "AND abs(julianday(a.event_date)-julianday(e.event_date))<=30))",
+                    (
+                        ticker,
+                        (since.astimezone(NEW_YORK).date() - timedelta(days=1)).isoformat(),
+                        session_day.isoformat(),
+                    ),
+                )
+            )
+        ]
+        if any(since < at <= prepared_at for at in reported):
             reasons.append("earnings_reported")
         # The digester tags each post with the tickers it bears on, named or implied. Posts
         # routed before tagging existed only match on the symbol itself.

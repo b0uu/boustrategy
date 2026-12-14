@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -442,11 +443,15 @@ def submit_decision(
     funded_by_sale: bool = False,
     frees_holding: bool = False,
     max_snapshot_age: timedelta = LIVE_SNAPSHOT_MAX_AGE,
+    commit: bool = True,
 ) -> ProcessOutcome:
     processing_time = submitted_at or datetime.now(UTC)
     if (runtime_attempt_id is None) != (fence is None):
         raise ValueError("runtime submission requires both attempt and fence")
-    with immediate(conn):
+    # Consuming triggers commits on its own, which would end the caller's transaction early.
+    if not commit and (not conn.in_transaction or consume_trigger_ids):
+        raise ValueError("an uncommitted submission needs the caller's transaction")
+    with immediate(conn) if commit else nullcontext():
         if runtime_attempt_id is not None and fence is not None:
             attempt = validate_fence(conn, runtime_attempt_id, fence, processing_time)
             runtime_run = get_run(conn, attempt.run_id)
