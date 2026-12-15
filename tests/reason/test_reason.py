@@ -638,6 +638,51 @@ def test_a_failing_counterfactual_ticker_is_recorded_while_a_failing_tracked_tic
     conn.close()
 
 
+def test_backfill_prices_fills_every_historical_ticker_and_the_regime_indexes_from_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    _seed_exited_and_passed_tickers(conn, tmp_path)
+    conn.close()
+    refreshed: dict[str, tuple[date, date]] = {}
+
+    def fake_refresh(conn: object, ticker: str, start: date, end: date) -> int:
+        if ticker == "MRVL":
+            raise PricesUnavailable(f"daily bars unavailable for {ticker}")
+        refreshed[ticker] = (start, end)
+        return 3
+
+    monkeypatch.setattr("app.reason.run.refresh_ticker", fake_refresh)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 6, 9)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "app.reason.run",
+            "backfill-prices",
+            "--db",
+            str(tmp_path / "test.db"),
+            "--since",
+            "2026-05-01",
+            "--date",
+            "2026-06-10",
+        ],
+    )
+
+    main()
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary == {
+        "refreshed_price_bars": {
+            ticker: 3 for ticker in ("AVGO", "COHR", "NVDA", "PLTR", "QQQ", "SMH", "SPY")
+        },
+        "unavailable": ["MRVL"],
+    }
+    assert set(refreshed.values()) == {(date(2026, 5, 1), date(2026, 6, 10))}
+
+
 @pytest.mark.parametrize(
     ("kind", "expected_status", "consumed"),
     [

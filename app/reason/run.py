@@ -660,6 +660,12 @@ def main() -> None:
     submit_parser.add_argument("--reasoning-run")
     submit_parser.add_argument("--portfolio-snapshot")
 
+    backfill_parser = subparsers.add_parser("backfill-prices")
+    # Accepted after the subcommand too, so the one-shot backfill reads as one command line.
+    backfill_parser.add_argument("--db", default=argparse.SUPPRESS)
+    backfill_parser.add_argument("--since", default="2026-09-01")
+    backfill_parser.add_argument("--date")
+
     args = parser.parse_args()
     conn = connect(args.db)
     try:
@@ -715,6 +721,19 @@ def main() -> None:
                 digest_dir=args.digest_dir,
             )
             print(json.dumps({"runs": [run.model_dump(mode="json") for run in runs]}))
+        elif args.command == "backfill-prices":
+            since = date.fromisoformat(args.since)
+            end = completed_through(on_date, datetime.now(UTC)) + timedelta(days=1)
+            backfilled: dict[str, int] = {}
+            unavailable: list[str] = []
+            # Every ticker is re-read from --since, not from its latest bar, so a gap between an
+            # exit and today is filled whole.
+            for ticker in sorted(_historical_price_tickers(conn) | {"SPY", "QQQ", "SMH"}):
+                try:
+                    backfilled[ticker] = refresh_ticker(conn, ticker, since, end)
+                except PricesUnavailable:
+                    unavailable.append(ticker)
+            print(json.dumps({"refreshed_price_bars": backfilled, "unavailable": unavailable}))
         elif args.command == "complete-live":
             run = ReasoningRun.model_validate_json(
                 Path(args.input_path).read_text(encoding="utf-8")
