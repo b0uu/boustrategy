@@ -1767,7 +1767,6 @@ def test_a_funding_sale_is_required_only_by_the_range_that_will_stand(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_add_of_a_ticker_not_held_is_a_purchase_and_cant_bypass_a_losing_verdict(
     tmp_path: Path,
 ) -> None:

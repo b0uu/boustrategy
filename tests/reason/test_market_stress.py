@@ -503,7 +503,6 @@ def test_the_review_is_judged_against_the_refreshed_account(tmp_path: Path) -> N
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_crisis_mode_pairs_no_swap_and_one_sale_never_funds_two_buys(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -688,7 +687,7 @@ def test_an_unsupported_range_change_cannot_clear_a_breach_or_be_saved(
     ("opens", "saved"),
     [
         (0, 0),
-        pytest.param(9, 0, marks=pytest.mark.xfail(strict=True, reason="049b")),
+        (9, 0),
         (10, 10),
     ],
 )
@@ -703,7 +702,8 @@ def test_thesis_reviews_without_their_own_opened_pages_are_not_saved(
     episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
 
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
-        events(kwargs["log_dir"], opens=opens)
+        # The pages counted are the whole review's: none more on a second pass.
+        events(kwargs["log_dir"], opens=0 if kwargs["log_dir"].name == "second-pass" else opens)
         return AuthoredOutput(
             thesis_reviews=[
                 complete_review(episodes[ticker]["episode_id"], ticker, 5.5)
@@ -1121,7 +1121,6 @@ def test_an_add_that_doesnt_go_in_reads_as_hold_in_the_ledger(tmp_path: Path) ->
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_buys_that_a_stale_crisis_review_cant_submit_wait_on_the_watchlist(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)

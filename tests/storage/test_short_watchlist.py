@@ -409,9 +409,7 @@ def test_a_renewal_policy_rejects_does_not_answer_a_due_short_call(tmp_path: Pat
     conn.close()
 
 
-@pytest.mark.parametrize(
-    "regime", ["GREEN", pytest.param("RED", marks=pytest.mark.xfail(strict=True, reason="049b"))]
-)
+@pytest.mark.parametrize("regime", ["GREEN", "RED"])
 def test_only_a_removal_policy_approves_answers_a_due_short_call(
     tmp_path: Path, regime: str
 ) -> None:
@@ -426,6 +424,11 @@ def test_only_a_removal_policy_approves_answers_a_due_short_call(
         short_call("s1", "SHORT_WATCHLIST", 1, 120.0),
         paper_context(conn),
         received_at=RECEIVED,
+    )
+    # The published regime the removal's stated regime is checked against.
+    conn.execute(
+        "INSERT INTO regime_snapshots VALUES "
+        "('2026-10-01', 'GREEN', 'GREEN', 5, '{}', '2026-10-01T21:00:00+00:00')"
     )
     conn.commit()
 

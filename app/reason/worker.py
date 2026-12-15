@@ -999,7 +999,9 @@ def unanswered_challengers(
             (
                 decision
                 for decision in result.decisions
-                if decision.ticker == candidate and decision.decision == Decision.BUY
+                # An ADD of a ticker not held opens a new holding just as a BUY does.
+                if decision.ticker == candidate
+                and decision.decision in {Decision.BUY, Decision.ADD}
             ),
             None,
         )
@@ -1701,12 +1703,16 @@ def execute_attempt(
             if decision.decision_id in unsubmittable:
                 set_aside[decision.decision_id] = "it couldn't submit them as written"
             elif decision.decision in increasing and stale_fallback:
-                set_aside[decision.decision_id] = "the account refresh failed"
+                set_aside[decision.decision_id] = (
+                    "the account refresh failed, and no purchase goes in on facts up to 30 "
+                    "minutes old"
+                )
             elif (
                 decision.decision in increasing
                 and crisis
-                and not decision.extraordinary_opportunity
+                and (not decision.extraordinary_opportunity or decision.ticker in challenged)
             ):
+                # No rotation during a panic: a swap's purchase waits like any other.
                 set_aside[decision.decision_id] = "crisis mode is on"
         rejected: dict[str, PolicyEvaluationRecord] = {}
         held_back: dict[str, str] = {}
