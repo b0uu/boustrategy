@@ -345,7 +345,9 @@ def test_private_operator_reports_actual_runtime_attempt(tmp_path: Path) -> None
         (NOW.isoformat(),),
     )
     conn.execute(
-        "INSERT INTO runtime_attempts VALUES "
+        "INSERT INTO runtime_attempts (attempt_id, public_id, run_id, attempt_number, fence, "
+        "status, stage, model, observed_model, started_at, heartbeat_at, finished_at, reason, "
+        "public_summary, failed_stage) VALUES "
         "('attempt', 'attempt-public', 'runtime', 1, 1, 'no_action', 'finished', "
         "'test-model', NULL, ?, ?, ?, NULL, 'No action', NULL)",
         (NOW.isoformat(), NOW.isoformat(), NOW.isoformat()),

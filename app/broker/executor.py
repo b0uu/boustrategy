@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +24,7 @@ from app.broker.config import get_live_profile, load_live_profiles
 from app.broker.lifecycle import append_execution_event, latest_execution_status
 from app.broker.session import BrokerSessionFailure, run_broker_session
 from app.broker.valuation import exclusive
+from app.reason.codex_runner import VALID_REASONING_EFFORTS
 from app.schemas.broker_execution import BrokerExecutionEvent, BrokerExecutionStatus
 from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
 from app.schemas.order_intent import OrderIntent, OrderSide
@@ -772,6 +774,10 @@ def main() -> None:
     parser.add_argument("--profiles", default="ops/live.local.json")
     parser.add_argument("--profile", default="codex")
     parser.add_argument("--model", default=DEFAULT_EXECUTION_MODEL)
+    parser.add_argument("--collector-model", default=DEFAULT_COLLECTOR_MODEL)
+    parser.add_argument(
+        "--reasoning-effort", choices=sorted(VALID_REASONING_EFFORTS), default="low"
+    )
     parser.add_argument("--codex-home", default=default_codex_home())
     parser.add_argument("--logs", default="data/logs/broker")
     parser.add_argument("--max-intents", type=int, default=2)
@@ -795,7 +801,7 @@ def main() -> None:
             return collect_snapshot(
                 conn,
                 profile,
-                model=DEFAULT_COLLECTOR_MODEL,
+                model=args.collector_model,
                 codex_home=args.codex_home,
                 log_dir=Path(args.logs),
             )
@@ -805,6 +811,7 @@ def main() -> None:
         profile,
         model=args.model,
         codex_home=args.codex_home,
+        session=partial(run_broker_session, reasoning_effort=args.reasoning_effort),
         repo_root=os.getcwd(),
         log_dir=Path(args.logs),
         max_intents=args.max_intents,

@@ -19,7 +19,7 @@ from app.storage.records import get_live_portfolio_snapshot
 from app.storage.runtime import save_run
 from app.triggers.store import insert_trigger
 from tests.reason.test_live_submit import _profile
-from tests.reason.test_research_hunt import candidate, events
+from tests.reason.test_research_hunt import candidate, events, report_model
 from tests.reason.test_thesis_review_gate import (
     FULLY_INVESTED,
     WEDNESDAY_MIDDAY,
@@ -315,4 +315,43 @@ def test_an_event_review_starts_on_an_urgent_cause_away_from_scheduled_slots(
     assert quiet is None
     assert cause == "NVDA:below_invalidation_price"
     assert repeated is None
+    conn.close()
+
+
+def test_a_kept_first_answer_records_the_model_that_wrote_it(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    calls = 0
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        nonlocal calls
+        calls += 1
+        first = calls == 1
+        events(kwargs["log_dir"], opens=5 if first else 0)
+        report_model(kwargs["log_dir"], "first-model" if first else "second-model")
+        return AuthoredOutput(
+            candidates_considered=[candidate(ticker) for ticker in ("AMD", "TSM", "LRCX")]
+            if first
+            else [candidate("AMD")],
+            public_summary="First pass." if first else "Second pass.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+        hunt_minimum=3,
+    )
+
+    assert (attempt.status, attempt.public_summary, attempt.observed_model) == (
+        "no_action",
+        "First pass.",
+        "first-model",
+    )
+    assert calls == 2
     conn.close()

@@ -16,6 +16,7 @@ from pathlib import Path
 from app.broker.collector import DEFAULT_COLLECTOR_MODEL, collect_snapshot, default_codex_home
 from app.broker.config import get_live_profile, load_live_profiles
 from app.broker.valuation import session_window
+from app.reason.codex_runner import REASONING_EFFORT, VALID_REASONING_EFFORTS
 from app.reason.run import prepare_live_runs
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
@@ -116,6 +117,9 @@ def main() -> None:
     parser.add_argument("--profile", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--collector-model", default=DEFAULT_COLLECTOR_MODEL)
+    parser.add_argument(
+        "--reasoning-effort", choices=sorted(VALID_REASONING_EFFORTS), default=REASONING_EFFORT
+    )
     parser.add_argument("--digest-dir", default="data/digests")
     parser.add_argument("--out", default="data/runtime-intakes")
     parser.add_argument("--logs", default="data/runtime-logs")
@@ -214,6 +218,7 @@ def main() -> None:
             log_root=Path(args.logs),
             profile=profile,
             snapshot_collector=collector,
+            reasoning_effort=args.reasoning_effort,
         )
         print(json.dumps({"cause": cause, "slot": slot, "attempt": attempt.status}))
     finally:

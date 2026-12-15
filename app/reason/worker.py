@@ -1,6 +1,7 @@
 """Run a fenced authoring attempt and submit its output through trusted boundaries."""
 
 import hashlib
+import inspect
 import json
 import sqlite3
 import subprocess
@@ -21,7 +22,10 @@ from app.prices.cache import get_daily_prices
 from app.public.explanations import narrative_projection
 from app.reason.codex_runner import (
     MAX_PROMPT_BYTES,
+    REASONING_EFFORT,
+    VALID_REASONING_EFFORTS,
     RunnerFailure,
+    observed_model_from_events,
     research_activity,
     run_codex,
 )
@@ -919,7 +923,20 @@ def execute_attempt(
     timeout_seconds: float = 1800,
     snapshot_collector: Callable[[], object] | None = None,
     hunt_minimum: int | None = None,
+    reasoning_effort: str = REASONING_EFFORT,
 ) -> RuntimeAttempt:
+    if reasoning_effort not in VALID_REASONING_EFFORTS:
+        raise ValueError("unsupported reasoning effort")
+    # An injected runner written before efforts were configurable can't take one; it's decided
+    # here, before claiming, so the attempt records no effort it never asked for.
+    effort_option = (
+        {"reasoning_effort": reasoning_effort}
+        if any(
+            parameter.name == "reasoning_effort" or parameter.kind is parameter.VAR_KEYWORD
+            for parameter in inspect.signature(runner).parameters.values()
+        )
+        else {}
+    )
     # Real authoring always enforces the hunt; an injected test runner opts in explicitly.
     required = (
         hunt_minimum if hunt_minimum is not None else HUNT_MINIMUM if runner is run_codex else 0
@@ -934,8 +951,12 @@ def execute_attempt(
         enforce_grace=enforce_grace,
         automatic_retry=automatic_retry,
         clock=clock,
+        reasoning_effort=effort_option.get("reasoning_effort"),
     )
     run = get_run(conn, run_id)
+    # The log of the authoring session whose answer is being used, or that was running when the
+    # attempt failed: the model it reports is the one the attempt is attributed to.
+    answer_log = log_root / attempt.attempt_id
     try:
         crisis = run.mode == "live" and bool(
             crisis_reasons(conn, _starting_snapshot(conn, run), clock())
@@ -1043,6 +1064,7 @@ def execute_attempt(
                 timeout_seconds=budget,
                 pulse=lambda: heartbeat(conn, attempt.attempt_id, attempt.fence, clock()),
                 cancelled=lambda: get_attempt(conn, attempt.attempt_id).status != "running",
+                **effort_option,
             )
 
         result = author(prompt, attempt_log, timeout_seconds)
@@ -1076,6 +1098,7 @@ def execute_attempt(
             if len(amended.encode()) > MAX_PROMPT_BYTES:
                 amended = fit_prompt(head, intake.decode("utf-8"), facts + correction)
             first_result, first_shortfall, first_gaps = result, shortfall, gaps
+            answer_log = second_log
             result = author(amended, second_log, remaining)
             retry_activity = research_activity(second_log)
             # The retry amends the first answer, so pages either session opened count toward it.
@@ -1094,6 +1117,7 @@ def execute_attempt(
                 # The retry made things worse: the first answer met every required check, so it
                 # stands, with only its holdings gap, which partial acceptance handles below.
                 result, shortfall, gaps = first_result, None, first_gaps
+                answer_log = attempt_log
                 passes.append({"kept_first_pass": True})
         _record_research(attempt_log, passes, result)
         if shortfall:
@@ -1486,6 +1510,7 @@ def execute_attempt(
                 status="completed" if count else "no_action",
                 public_summary=result.public_summary,
                 commit=False,
+                observed_model=observed_model_from_events(answer_log),
             )
     except LeaseLost:
         with immediate(conn):
@@ -1539,5 +1564,11 @@ def execute_attempt(
         }
         status, reason = reasons.get(code, ("blocked", "submission_blocked"))
         return finish(
-            conn, attempt.attempt_id, attempt.fence, clock(), status=status, reason=reason
+            conn,
+            attempt.attempt_id,
+            attempt.fence,
+            clock(),
+            status=status,
+            reason=reason,
+            observed_model=observed_model_from_events(answer_log),
         )

@@ -260,3 +260,49 @@ def test_only_active_automatic_review_times_quiet_alerts_once_schedules_are_conf
 
     assert near_inactive == "crisis"
     conn.close()
+
+
+def test_an_event_review_authors_at_the_requested_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "event.db"
+    now = _at(REGULAR_DAY, 11, 40)
+    setup = connect(database)
+    fresh = _snapshot(setup, datetime.now(UTC) - timedelta(minutes=1))
+    setup.close()
+    forwarded: list[object] = []
+
+    def capture(*args: object, **kwargs: object) -> object:
+        forwarded.append(kwargs["reasoning_effort"])
+        return type("Attempt", (), {"status": "no_action"})()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(events, "datetime", _Frozen(now))
+    monkeypatch.setattr(events, "load_live_profiles", lambda path: [])
+    monkeypatch.setattr(events, "get_live_profile", lambda profiles, name: _profile())
+    monkeypatch.setattr(events, "default_codex_home", lambda: tmp_path)
+    monkeypatch.setattr(events, "event_review_cause", lambda *args: "crisis")
+    monkeypatch.setattr(events, "collect_snapshot", lambda *args, **kwargs: fresh)
+    monkeypatch.setattr(events, "assemble_intake", lambda conn, run, out, profile: run)
+    monkeypatch.setattr(events, "execute_attempt", capture)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "events",
+            "--db",
+            str(database),
+            "--profile",
+            "codex",
+            "--model",
+            "model",
+            "--digest-dir",
+            str(tmp_path / "digests"),
+            "--reasoning-effort",
+            "high",
+        ],
+    )
+
+    events.main()
+
+    assert forwarded == ["high"]

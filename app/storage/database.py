@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS runtime_attempts (
     attempt_number INTEGER NOT NULL, fence INTEGER NOT NULL, status TEXT NOT NULL,
     stage TEXT NOT NULL, model TEXT NOT NULL, observed_model TEXT, started_at TEXT NOT NULL,
     heartbeat_at TEXT NOT NULL, finished_at TEXT, reason TEXT, public_summary TEXT,
-    failed_stage TEXT,
+    failed_stage TEXT, reasoning_effort TEXT,
     UNIQUE(run_id, attempt_number)
 );
 CREATE TABLE IF NOT EXISTS runtime_leases (
@@ -431,7 +431,8 @@ _COLUMNS: dict[str, dict[str, str]] = {
     "decision_records": {"runtime_attempt_id": "TEXT NOT NULL DEFAULT ''"},
     # The stage an attempt failed in, which 'finished' used to erase; NULL on attempts that
     # finished before this column shipped and on attempts that never failed.
-    "runtime_attempts": {"failed_stage": "TEXT"},
+    # reasoning_effort is the effort an attempt requested, NULL on attempts recorded before it.
+    "runtime_attempts": {"failed_stage": "TEXT", "reasoning_effort": "TEXT"},
     # When a digester run last (re)started. A resumed run keeps its original started_at as the
     # watermark for the posts it fetched, so its age as a possibly killed run is read from here;
     # NULL on runs recorded before this column shipped, which fall back to started_at.

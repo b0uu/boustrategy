@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from app.broker.collector import DEFAULT_COLLECTOR_MODEL
 from app.broker.executor import (
     MAX_ATTEMPTS_PER_INTENT,
     RECOVERY_WARNING,
@@ -1476,3 +1477,41 @@ def test_a_fill_reported_by_a_later_batch_keeps_its_own_time(tmp_path: Path) -> 
     ).fetchone()[0]
     conn.close()
     assert datetime.fromisoformat(filled_at) == datetime(2026, 9, 10, 15, 35, tzinfo=UTC)
+
+
+def test_the_executor_cli_routes_its_collector_model_and_reasoning_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.broker import executor
+
+    collector_models: list[object] = []
+    session_efforts: list[object] = []
+
+    def fake_execute_pending(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        kwargs["snapshot"]()
+        kwargs["session"]("prompt", model=kwargs["model"])
+        return []
+
+    monkeypatch.setattr(executor, "load_live_profiles", lambda path: [])
+    monkeypatch.setattr(executor, "get_live_profile", lambda profiles, name: _profile())
+    monkeypatch.setattr(
+        executor,
+        "collect_snapshot",
+        lambda conn, profile, **kwargs: collector_models.append(kwargs["model"]),
+    )
+    monkeypatch.setattr(
+        executor,
+        "run_broker_session",
+        lambda prompt, **kwargs: session_efforts.append(kwargs["reasoning_effort"]),
+    )
+    monkeypatch.setattr(executor, "execute_pending", fake_execute_pending)
+    base = ["executor", "--db", str(tmp_path / "source.db"), "--codex-home", str(tmp_path)]
+    monkeypatch.setattr("sys.argv", base)
+    executor.main()
+    monkeypatch.setattr(
+        "sys.argv", [*base, "--collector-model", "collector-x", "--reasoning-effort", "medium"]
+    )
+    executor.main()
+
+    assert collector_models == [DEFAULT_COLLECTOR_MODEL, "collector-x"]
+    assert session_efforts == ["low", "medium"]

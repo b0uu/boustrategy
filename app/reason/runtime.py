@@ -13,6 +13,7 @@ from uuid import uuid4
 from app.broker.collector import DEFAULT_COLLECTOR_MODEL, collect_snapshot, default_codex_home
 from app.broker.config import get_live_profile, load_live_profiles
 from app.public.database import open_readonly
+from app.reason.codex_runner import REASONING_EFFORT, VALID_REASONING_EFFORTS
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
 from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
@@ -65,6 +66,9 @@ def main() -> None:
         runner.add_argument("--logs", default="data/runtime-logs")
         runner.add_argument("--timeout", type=float, default=1800)
         runner.add_argument("--collector-model", default=DEFAULT_COLLECTOR_MODEL)
+        runner.add_argument(
+            "--reasoning-effort", choices=sorted(VALID_REASONING_EFFORTS), default=REASONING_EFFORT
+        )
     cancel = sub.add_parser("cancel")
     cancel.add_argument("--attempt", required=True)
     sub.add_parser("reconcile")
@@ -83,6 +87,9 @@ def main() -> None:
     scheduled.add_argument("--digest-dir", default="data/digests")
     scheduled.add_argument("--paper-preparation")
     scheduled.add_argument("--collector-model", default=DEFAULT_COLLECTOR_MODEL)
+    scheduled.add_argument(
+        "--reasoning-effort", choices=sorted(VALID_REASONING_EFFORTS), default=REASONING_EFFORT
+    )
     args = parser.parse_args()
     now = datetime.now(UTC)
     if args.command == "preview":
@@ -152,6 +159,7 @@ def main() -> None:
                 retry=args.command == "retry",
                 timeout_seconds=args.timeout,
                 snapshot_collector=_collector(conn, profile, args.collector_model, args.logs),
+                reasoning_effort=args.reasoning_effort,
             )
             print(attempt.model_dump_json())
         elif args.command == "scheduled":
@@ -184,6 +192,7 @@ def main() -> None:
                         snapshot_collector=_collector(
                             conn, profile, args.collector_model, args.logs
                         ),
+                        reasoning_effort=args.reasoning_effort,
                     )
                 )
             )

@@ -97,3 +97,34 @@ def test_a_legacy_table_gains_its_added_columns(tmp_path: Path) -> None:
 
     assert {"conversation_id", "reply_context", "media_json"} <= columns
     assert "x_posts_review" in indexes
+
+
+def test_an_attempt_recorded_before_effort_was_kept_reads_back_with_no_effort(
+    tmp_path: Path,
+) -> None:
+    from app.storage.runtime import get_attempt
+
+    path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.execute(
+            "CREATE TABLE runtime_attempts (attempt_id TEXT PRIMARY KEY, public_id TEXT NOT NULL "
+            "UNIQUE, run_id TEXT NOT NULL, attempt_number INTEGER NOT NULL, fence INTEGER NOT "
+            "NULL, status TEXT NOT NULL, stage TEXT NOT NULL, model TEXT NOT NULL, observed_model "
+            "TEXT, started_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, finished_at TEXT, reason "
+            "TEXT, public_summary TEXT, UNIQUE(run_id, attempt_number))"
+        )
+        legacy.execute(
+            "INSERT INTO runtime_attempts VALUES ('attempt', 'public', 'run', 1, 1, 'no_action', "
+            "'finished', 'model', NULL, '2026-06-10T21:45:00+00:00', "
+            "'2026-06-10T21:45:00+00:00', '2026-06-10T21:46:00+00:00', NULL, 'No action.')"
+        )
+        legacy.commit()
+
+    with closing(connect(path)) as conn:
+        attempt = get_attempt(conn, "attempt")
+
+    assert (attempt.status, attempt.failed_stage, attempt.reasoning_effort) == (
+        "no_action",
+        None,
+        None,
+    )

@@ -20,6 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from app.reason.codex_runner import VALID_REASONING_EFFORTS
 from app.reason.process_tree import WindowsProcessTree
 
 MAX_PROMPT_BYTES = 200_000
@@ -136,6 +137,7 @@ def run_broker_session[T: BaseModel](
     log_path: Path | None = None,
     run: Runner = run_in_job,
     approved_tools: tuple[str, ...] = (),
+    reasoning_effort: str = "low",
 ) -> T:
     encoded = prompt.encode("utf-8")
     if not encoded.strip() or len(encoded) > MAX_PROMPT_BYTES:
@@ -144,6 +146,8 @@ def run_broker_session[T: BaseModel](
         raise ValueError("broker session requires a model, a Codex home and a positive timeout")
     if sandbox not in {"read-only", "workspace-write"}:
         raise ValueError("broker session sandbox must be read-only or workspace-write")
+    if reasoning_effort not in VALID_REASONING_EFFORTS:
+        raise ValueError("unsupported reasoning effort")
     with tempfile.TemporaryDirectory(prefix="bou-broker-") as folder:
         work = Path(folder)
         schema_path = work / "schema.json"
@@ -166,6 +170,10 @@ def run_broker_session[T: BaseModel](
             str(cwd or work),
             "-m",
             model,
+            # Stated on every session so an edit to CODEX_HOME/config.toml can't slow a broker
+            # session past its quote's expiry.
+            "-c",
+            f"model_reasoning_effort={reasoning_effort}",
             "-c",
             "mcp_servers.robinhood-trading.enabled=true",
         ]
