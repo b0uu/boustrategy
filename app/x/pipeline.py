@@ -51,6 +51,9 @@ ARTICLE_EXPIRY = timedelta(days=14)
 # Routing and rendering run inside a digester session, so they wait this long for a cycle or
 # another session to finish with the X tables before giving up without writing.
 X_LOCK_WAIT_SECONDS = 300.0
+# Windows refuses to replace a file another process holds open, as a digest reader briefly does.
+PUBLISH_ATTEMPTS = 5
+PUBLISH_RETRY_SECONDS = 0.2
 _URL_PATTERN = re.compile(r"https?://\S+")
 _RANKS = ("headline", "notable", "context")
 _TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,11}$")
@@ -556,7 +559,16 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
         # are certified digested.
         staged = path.with_name(path.name + ".tmp")
         staged.write_text(text, encoding="utf-8")
-        os.replace(staged, path)
+        for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+            try:
+                os.replace(staged, path)
+                break
+            except PermissionError:
+                if attempt == PUBLISH_ATTEMPTS:
+                    # Nothing was published, so no superseded mark or certification stands.
+                    conn.rollback()
+                    raise
+                time.sleep(PUBLISH_RETRY_SECONDS)
         conn.executemany(
             "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
             [(run_id,) for run_id, _, _, _, _, status in runs if status == "routed"],
@@ -651,7 +663,14 @@ def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path
         path.parent.mkdir(parents=True, exist_ok=True)
         staged = path.with_name(path.name + ".tmp")
         staged.write_text(text, encoding="utf-8")
-        os.replace(staged, path)
+        for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+            try:
+                os.replace(staged, path)
+                break
+            except PermissionError:
+                if attempt == PUBLISH_ATTEMPTS:
+                    raise
+                time.sleep(PUBLISH_RETRY_SECONDS)
         conn.execute("UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",))
         conn.commit()
         return text

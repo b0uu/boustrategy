@@ -1286,3 +1286,103 @@ def test_a_cycle_whose_export_directory_another_cycle_holds_exits_without_writin
     assert conn.execute("SELECT COUNT(*) FROM x_runs").fetchone() == (0,)
     assert not out.exists()
     conn.close()
+
+
+def test_render_digest_retries_a_swap_a_reader_briefly_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    conn = connect(tmp_path / "synthetic.db")
+    _run(conn, "2026-07-20-morning", "routed")
+    replace = os.replace
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def blocked_once(source: str, target: str) -> None:
+        calls.append(target)
+        if len(calls) == 1:
+            raise PermissionError(13, "in use")
+        replace(source, target)
+
+    monkeypatch.setattr("app.x.pipeline.os.replace", blocked_once)
+    monkeypatch.setattr("app.x.pipeline.time.sleep", sleeps.append)
+
+    render_digest(conn, date(2026, 7, 20), tmp_path / "digest.md")
+
+    assert (tmp_path / "digest.md").is_file()
+    assert conn.execute("SELECT status FROM x_runs").fetchone() == ("digested",)
+    assert len(sleeps) == 1
+    conn.close()
+
+
+def test_render_digest_that_cannot_swap_raises_and_leaves_no_transaction_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    conn.executemany(
+        """
+        INSERT INTO x_runs (run_id, slot, started_at, finished_at, status)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                "2026-07-20-morning",
+                "morning",
+                "2026-07-20T12:45:00+00:00",
+                "2026-07-20T12:50:00+00:00",
+                "exported",
+            ),
+            (
+                "2026-07-20-midday",
+                "midday",
+                "2026-07-20T16:30:00+00:00",
+                "2026-07-20T16:35:00+00:00",
+                "routed",
+            ),
+        ],
+    )
+    conn.commit()
+
+    def always_blocked(source: str, target: str) -> None:
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr("app.x.pipeline.os.replace", always_blocked)
+    monkeypatch.setattr("app.x.pipeline.time.sleep", lambda seconds: None)
+
+    with pytest.raises(PermissionError):
+        render_digest(conn, date(2026, 7, 20), tmp_path / "digest.md")
+
+    assert conn.in_transaction is False
+    assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+        "2026-07-20-morning": "exported",
+        "2026-07-20-midday": "routed",
+    }
+    assert not (tmp_path / "digest.md").exists()
+    conn.close()
+
+
+def test_render_weekly_retries_a_swap_a_reader_briefly_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    conn = connect(tmp_path / "synthetic.db")
+    _run(conn, "2026-07-19-weekly", "routed")
+    replace = os.replace
+    calls: list[str] = []
+
+    def blocked_once(source: str, target: str) -> None:
+        calls.append(target)
+        if len(calls) == 1:
+            raise PermissionError(13, "in use")
+        replace(source, target)
+
+    monkeypatch.setattr("app.x.pipeline.os.replace", blocked_once)
+    monkeypatch.setattr("app.x.pipeline.time.sleep", lambda seconds: None)
+
+    render_weekly(conn, date(2026, 7, 19), tmp_path / "weekly.md")
+
+    assert (tmp_path / "weekly.md").is_file()
+    assert conn.execute("SELECT status FROM x_runs").fetchone() == ("digested",)
+    conn.close()
