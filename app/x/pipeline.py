@@ -438,7 +438,9 @@ def _post_lines(rows: Sequence[sqlite3.Row | tuple[object, ...]], snippet: int) 
     return lines
 
 
-def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | Path) -> str:
+def render_digest(
+    conn: sqlite3.Connection, digest_date: date, out_path: str | Path, *, certify: bool = True
+) -> str:
     # Publication reads routed evidence and certifies it in one step, so no route or other
     # render can slip between them.
     with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
@@ -467,7 +469,7 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
         )
         # Runs are ordered by when they last (re)started: a run resumed after a later slot completed
         # fetched posts that slot's digest never saw, so it isn't superseded by it.
-        if latest_completed is not None:
+        if certify and latest_completed is not None:
             superseded = [
                 (run_id,)
                 for run_id, slot, active_at, status in day_runs
@@ -569,15 +571,18 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
                     conn.rollback()
                     raise
                 time.sleep(PUBLISH_RETRY_SECONDS)
-        conn.executemany(
-            "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
-            [(run_id,) for run_id, _, _, _, _, status in runs if status == "routed"],
-        )
+        if certify:
+            conn.executemany(
+                "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
+                [(run_id,) for run_id, _, _, _, _, status in runs if status == "routed"],
+            )
         conn.commit()
         return text
 
 
-def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path) -> str:
+def render_weekly(
+    conn: sqlite3.Connection, end_date: date, out_path: str | Path, *, certify: bool = True
+) -> str:
     with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
         if not acquired:
             raise RuntimeError(
@@ -671,7 +676,10 @@ def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path
                 if attempt == PUBLISH_ATTEMPTS:
                     raise
                 time.sleep(PUBLISH_RETRY_SECONDS)
-        conn.execute("UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",))
+        if certify:
+            conn.execute(
+                "UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",)
+            )
         conn.commit()
         return text
 

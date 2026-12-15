@@ -1319,30 +1319,8 @@ def test_render_digest_retries_a_swap_a_reader_briefly_blocks(
 def test_render_digest_that_cannot_swap_raises_and_leaves_no_transaction_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _superseded_morning_and_routed_midday(tmp_path / "synthetic.db")
     conn = connect(tmp_path / "synthetic.db")
-    conn.executemany(
-        """
-        INSERT INTO x_runs (run_id, slot, started_at, finished_at, status)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        [
-            (
-                "2026-07-20-morning",
-                "morning",
-                "2026-07-20T12:45:00+00:00",
-                "2026-07-20T12:50:00+00:00",
-                "exported",
-            ),
-            (
-                "2026-07-20-midday",
-                "midday",
-                "2026-07-20T16:30:00+00:00",
-                "2026-07-20T16:35:00+00:00",
-                "routed",
-            ),
-        ],
-    )
-    conn.commit()
 
     def always_blocked(source: str, target: str) -> None:
         raise PermissionError(13, "in use")
@@ -1447,3 +1425,115 @@ def test_verify_waits_for_the_x_lock_and_gives_up_without_reading(
             _cmd_verify(conn, "morning", date(2026, 7, 20), str(tmp_path))
 
     conn.close()
+
+
+def _superseded_morning_and_routed_midday(database: Path) -> None:
+    with closing(connect(database)) as setup:
+        setup.executemany(
+            """
+            INSERT INTO x_runs (run_id, slot, started_at, finished_at, status)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "2026-07-20-morning",
+                    "morning",
+                    "2026-07-20T12:45:00+00:00",
+                    "2026-07-20T12:50:00+00:00",
+                    "exported",
+                ),
+                (
+                    "2026-07-20-midday",
+                    "midday",
+                    "2026-07-20T16:30:00+00:00",
+                    "2026-07-20T16:35:00+00:00",
+                    "routed",
+                ),
+            ],
+        )
+        setup.commit()
+
+
+def test_digest_render_to_another_path_is_a_preview_that_certifies_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from app.x import run as x_run
+
+    database = tmp_path / "preview.db"
+    _superseded_morning_and_routed_midday(database)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["x", "--db", str(database), "digest-render", "--date", "2026-07-20", "--out", "p.md"],
+    )
+
+    x_run.main()
+
+    assert (tmp_path / "p.md").is_file()
+    assert "preview" in capsys.readouterr().out
+    with closing(connect(database)) as conn:
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "exported",
+            "2026-07-20-midday": "routed",
+        }
+
+
+def test_digest_render_to_the_canonical_path_certifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from app.x import run as x_run
+
+    database = tmp_path / "canonical.db"
+    _superseded_morning_and_routed_midday(database)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "x",
+            "--db",
+            str(database),
+            "digest-render",
+            "--date",
+            "2026-07-20",
+            "--out",
+            "data/digests/2026-07-20.md",
+        ],
+    )
+
+    x_run.main()
+
+    with closing(connect(database)) as conn:
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "failed",
+            "2026-07-20-midday": "digested",
+        }
+
+
+def test_weekly_render_to_another_path_is_a_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from app.x import run as x_run
+
+    database = tmp_path / "weekly.db"
+    with closing(connect(database)) as setup:
+        _run(setup, "2026-07-19-weekly", "routed")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["x", "--db", str(database), "weekly-render", "--date", "2026-07-19", "--out", "w.md"],
+    )
+
+    x_run.main()
+
+    assert (tmp_path / "w.md").is_file()
+    with closing(connect(database)) as conn:
+        assert conn.execute("SELECT status FROM x_runs").fetchone() == ("routed",)

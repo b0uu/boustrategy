@@ -456,14 +456,19 @@ def main() -> None:
             print(f"stored note for {args.note_date}-{args.slot}")
         elif args.command == "digest-render":
             digest_date = date.fromisoformat(args.digest_date)
-            out = args.out or f"data/digests/{digest_date.isoformat()}.md"
-            render_digest(conn, digest_date, out)
-            print(f"rendered {out}")
+            canonical = Path(f"data/digests/{digest_date.isoformat()}.md")
+            out = Path(args.out) if args.out else canonical
+            # Reviews read only the canonical digest, so a render anywhere else is a preview.
+            certify = out.resolve() == canonical.resolve()
+            render_digest(conn, digest_date, out, certify=certify)
+            print(f"rendered {out}" if certify else f"rendered {out} (preview; runs not certified)")
         elif args.command == "weekly-render":
             weekly_date = date.fromisoformat(args.weekly_date)
-            out = args.out or f"data/digests/weekly-{weekly_date.isoformat()}.md"
-            render_weekly(conn, weekly_date, out)
-            print(f"rendered {out}")
+            canonical = Path(f"data/digests/weekly-{weekly_date.isoformat()}.md")
+            out = Path(args.out) if args.out else canonical
+            certify = out.resolve() == canonical.resolve()
+            render_weekly(conn, weekly_date, out, certify=certify)
+            print(f"rendered {out}" if certify else f"rendered {out} (preview; runs not certified)")
         elif args.command == "media":
             download_media(args.dir or f"data/x_runs/{args.run_id}")
         elif args.command == "note-provenance":
