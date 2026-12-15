@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import subprocess
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -1016,6 +1017,11 @@ def test_recovery_leaves_another_run_s_batches_in_a_shared_directory_alone(
 ) -> None:
     conn = connect(tmp_path / "shared.db")
     _stale_morning(conn)
+    conn.execute(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('old', ?)",
+        ((datetime.now(UTC) - timedelta(days=20)).isoformat(),),
+    )
+    conn.commit()
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "batch_001.jsonl").write_text('{"post_id": "owner"}\n', encoding="utf-8")
@@ -1026,7 +1032,29 @@ def test_recovery_leaves_another_run_s_batches_in_a_shared_directory_alone(
 
     assert (shared / "batch_001.jsonl").read_text(encoding="utf-8") == '{"post_id": "owner"}\n'
     assert conn.execute("SELECT status FROM x_runs").fetchone() == ("started",)
+    assert conn.execute("SELECT status FROM x_article_queue").fetchone() == ("pending",)
     conn.close()
+
+
+def test_a_run_of_the_same_name_from_another_database_leaves_a_shared_export_alone(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+
+    def fetch_one(post_id: str) -> Callable[[sqlite3.Connection], None]:
+        def fetch(target: sqlite3.Connection) -> None:
+            insert_new_posts(target, [_post(post_id, f"post {post_id}")])
+
+        return fetch
+
+    with closing(connect(tmp_path / "first.db")) as first:
+        cycle(first, "morning", date(2026, 7, 20), shared, fetch_one("db1"))
+    with closing(connect(tmp_path / "second.db")) as second:
+        _stale_morning(second)
+        with pytest.raises(ValueError, match="another run"):
+            cycle(second, "morning", date(2026, 7, 20), shared, fetch_one("db2"))
+
+    assert '"post_id": "db1"' in (shared / "batch_001.jsonl").read_text(encoding="utf-8")
 
 
 def test_a_stale_run_is_not_resumed_once_a_later_slot_has_routed_its_own_articles(
@@ -1079,7 +1107,9 @@ def test_a_stale_run_interrupted_mid_export_recovers_into_its_own_directory(
     _stale_morning(conn)
     out = tmp_path / "2026-07-20-morning"
     out.mkdir()
-    (out / ".x-run").write_text("2026-07-20-morning", encoding="utf-8")
+    (out / ".x-run").write_text(
+        f"2026-07-20-morning\n{(tmp_path / 'interrupted.db').resolve()}", encoding="utf-8"
+    )
     (out / "batch_001.jsonl").write_text('{"post_id": "partial"}\n', encoding="utf-8")
 
     def recovery_fetch(target: sqlite3.Connection) -> None:

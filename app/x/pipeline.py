@@ -122,15 +122,11 @@ def cycle(
             print(f"{run_date.isoformat()} {slot}: another X cycle is running")
             return
 
-        conn.execute(
-            "UPDATE x_article_queue SET status = 'expired' WHERE status = 'pending' "
-            "AND julianday(queued_at) < julianday(?)",
-            ((_now() - ARTICLE_EXPIRY).isoformat(),),
-        )
-        conn.commit()
         run_id = f"{run_date.isoformat()}-{slot}"
         out = Path(out_dir)
         marker = out / ".x-run"
+        # The same run name exists in every database, so the marker names the database too.
+        owner = f"{run_id}\n{Path(conn.execute('PRAGMA database_list').fetchone()[2]).resolve()}"
         existing = conn.execute(
             "SELECT status, started_at, reads_used, COALESCE(activity_at, started_at) FROM x_runs "
             "WHERE run_id = ?",
@@ -143,9 +139,15 @@ def cycle(
         # An export directory is only ever reused by the run that wrote it, so a run handed another
         # run's directory stops before touching anything rather than overwriting that export.
         if any(out.glob("batch_*.jsonl")) and not (
-            marker.is_file() and marker.read_text(encoding="utf-8") == run_id
+            marker.is_file() and marker.read_text(encoding="utf-8") == owner
         ):
             raise ValueError(f"{out} holds another run's export batches")
+        conn.execute(
+            "UPDATE x_article_queue SET status = 'expired' WHERE status = 'pending' "
+            "AND julianday(queued_at) < julianday(?)",
+            ((_now() - ARTICLE_EXPIRY).isoformat(),),
+        )
+        conn.commit()
         if existing is not None:
             killed = (
                 existing[0] == "started"
@@ -282,7 +284,7 @@ def cycle(
         for batch in out.glob("batch_*.jsonl"):
             batch.unlink()
         out.mkdir(parents=True, exist_ok=True)
-        marker.write_text(run_id, encoding="utf-8")
+        marker.write_text(owner, encoding="utf-8")
         _, exported = _export_posts(conn, out, cutoff)
         conn.execute(
             """
