@@ -804,7 +804,12 @@ def test_a_review_restates_the_range_and_loosens_it_only_with_evidence(tmp_path:
 
     unexplained = gap(raised)
     explained = gap(raised.model_copy(update={"range_change_evidence": "Guidance rose 20%."}))
-    overpriced = gap(complete_review(episode, price=150))
+    # A supported replacement stands, so its own upper bound decides the breach.
+    overpriced = gap(
+        complete_review(episode, price=150).model_copy(
+            update={"range_change_evidence": "Guidance was cut by a third."}
+        )
+    )
 
     assert no_prices and "must restate realization_price_low" in no_prices
     assert unexplained and "without range_change_evidence" in unexplained

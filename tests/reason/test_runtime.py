@@ -1331,3 +1331,74 @@ def test_a_policy_outcome_that_differs_from_its_rehearsal_fails_closed(
     assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
     assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
     conn.close()
+
+
+def test_a_paper_swap_sells_its_holding_beside_its_purchase(tmp_path: Path) -> None:
+    from datetime import date
+
+    from app.paper.broker import settle
+    from app.prices.cache import upsert_daily_prices
+    from app.schemas.runtime import AuthoredChallenger
+    from tests.paper.test_paper import _bar, _intent
+
+    # Round 1 #58: a paper MU position, sold to fund an AMD buy the review swaps it for.
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+    _intent(conn, "mu", "BUY", 0.10, date(2026, 6, 8), ticker="MU")
+    upsert_daily_prices(conn, [_bar("MU", date(2026, 6, 8), 50), _bar("MU", date(2026, 6, 9), 50)])
+    settle(conn)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                InvestmentDecisionRecord.model_validate(
+                    {
+                        **submittable_decision_record_data(),
+                        "decision_id": namespace + "amd",
+                        "ticker": "AMD",
+                        "final_target_weight": 0.10,
+                        "proposed_target_weight": 0.10,
+                    }
+                ),
+                InvestmentDecisionRecord.model_validate(
+                    {
+                        **submittable_decision_record_data(),
+                        "decision_id": namespace + "mu",
+                        "ticker": "MU",
+                        "decision": "SELL",
+                        "final_target_weight": 0.0,
+                        "proposed_target_weight": 0.0,
+                    }
+                ),
+            ],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id="paper",
+                    why_weakest="The weakest holding.",
+                    verdict="swap",
+                    reasoning="More upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: NOW,
+    )
+
+    assert attempt.status == "completed"
+    assert sorted(
+        row[0]
+        for row in conn.execute(
+            "SELECT ticker FROM order_intents WHERE decision_id LIKE ?", (run.run_id + "%",)
+        )
+    ) == ["AMD", "MU"]
+    conn.close()

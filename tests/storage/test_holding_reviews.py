@@ -828,3 +828,18 @@ def test_an_opening_buy_belongs_to_the_episode_its_fill_opened(tmp_path: Path) -
 
     assert stated is not None and stated["realization_price_low"] == 230
     conn.close()
+
+
+def test_a_later_intact_review_doesnt_lift_an_unanswered_invalidation(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(minutes=10), state="invalidated")
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(minutes=20))
+    conn.commit()
+
+    (due,) = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(hours=1))
+
+    # Only a sale answers an invalidation; no sale has gone since it.
+    assert "invalidated_without_exit" in due["reasons"]
+    conn.close()

@@ -465,12 +465,11 @@ def holdings_due(
                     )
                 ):
                     reasons.append(reason)
-        if (
-            reviews
-            and reviews[0]["state"] == "invalidated"
-            and not _sold_since(
-                conn, snapshot.execution_profile_id, ticker, reviews[0]["reviewed_at"], session_open
-            )
+        # A thesis judged invalidated owes its exit until a sale answers it; a later intact
+        # verdict doesn't lift that.
+        invalidated = next((review for review in reviews if review["state"] == "invalidated"), None)
+        if invalidated is not None and not _sold_since(
+            conn, snapshot.execution_profile_id, ticker, invalidated["reviewed_at"], session_open
         ):
             reasons.append("invalidated_without_exit")
         triggered = next(

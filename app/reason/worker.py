@@ -295,6 +295,12 @@ def hunt_shortfall(
         f"decision_id {decision_id} is used by more than one record; give each its own"
         for decision_id in sorted({item for item in identities if identities.count(item) > 1})
     )
+    # A candidate tested against two holdings leaves its swap ambiguous.
+    challenged = [challenger.candidate for challenger in result.challenger_reviews]
+    problems.extend(
+        f"{candidate} is challenged more than once; test it against one holding"
+        for candidate in sorted({item for item in challenged if challenged.count(item) > 1})
+    )
     reviewed = [review.episode_id for review in result.thesis_reviews]
     problems.extend(
         f"episode {episode_id} has more than one thesis review; give it one"
@@ -515,7 +521,13 @@ def undecided_held_back_buys(
     conn: sqlite3.Connection, run: RuntimeRun, result: AuthoredOutput
 ) -> str | None:
     """Name the buys an earlier review had held back that this review didn't decide."""
-    considered = {candidate.ticker for candidate in result.candidates_considered}
+    # A purchase claimed with no record of it answers nothing.
+    recorded = {decision.ticker for decision in result.decisions}
+    considered = {
+        candidate.ticker
+        for candidate in result.candidates_considered
+        if candidate.outcome not in {Decision.BUY, Decision.ADD} or candidate.ticker in recorded
+    }
     undecided = sorted(
         {
             ticker
@@ -585,13 +597,15 @@ def _authorization_facts(
             for position in snapshot.positions
             if position.market_value > 0
         ),
+        # Only reviews of the episodes now held can bind it; history of a closed one can't.
         [
             row[0]
             for row in conn.execute(
-                "SELECT review_id FROM thesis_reviews WHERE mode='live' AND account_id=? "
-                "ORDER BY review_id",
+                "SELECT review_id, episode_id FROM thesis_reviews WHERE mode='live' "
+                "AND account_id=? ORDER BY review_id",
                 (run.account_id,),
             )
+            if row[1] in {episode["episode_id"] for episode in episodes.values()}
         ],
         [
             row[0]
@@ -755,7 +769,7 @@ def unreviewed_holdings(
             for headline, verdict in zip(holding["x_headlines"], headline_verdicts, strict=True)
             if verdict is None
         )
-        if set(holding["reasons"]) - {"invalidated_without_exit"} or any(
+        if holding["reasons"] or any(
             verdict and verdict.changes_thesis for verdict in headline_verdicts
         ):
             gap = "this review has none" if review is None else _review_gap(review)
@@ -831,7 +845,9 @@ def unreviewed_holdings(
                 "reviewed on; a range moved without range_change_evidence doesn't answer that, "
                 "so exit or trim it, or name the new fact"
             )
-        if trading_open and price is not None and review.ticker not in exits:
+        # A replacement that can't stand states no boundary of its own: only the range it would
+        # have replaced decides a breach.
+        if not unsupported and trading_open and price is not None and review.ticker not in exits:
             if price >= high:
                 mandatory.append(
                     f"{review.ticker} trades at {price:.2f}, at or above its overpriced bound "
@@ -1114,7 +1130,8 @@ def unfunded_purchases(
         if item.decision in {Decision.BUY, Decision.ADD}
     )
     free = snapshot.buying_power / snapshot.account_equity - reserved
-    if needed > free:
+    # An earlier deficit bars more cash going out, not a review that spends none.
+    if needed > 0 and needed > free:
         problems.append(
             f"its purchases need {needed:.1%} of the account in cash beyond what their own "
             f"sales free, but only {max(0.0, free):.1%} is free after today's open purchases"
@@ -1255,7 +1272,7 @@ def _review_shortfall(
     unsaved_invalidations = [
         review.ticker
         for review in result.thesis_reviews
-        if review.state == "invalidated" and standing is not result
+        if review.state == "invalidated" and (standing is not result or _review_gap(review))
     ]
     parts = [
         hunt_shortfall(result, activity, required, trading_open=trading_open, held=held),
@@ -1271,8 +1288,8 @@ def _review_shortfall(
             mandatory_only=True,
         ),
         f"the invalidation of {', '.join(sorted(unsaved_invalidations))} can't be saved without "
-        "a page opened for each review, and while the market is closed nothing else carries it "
-        "to the next review"
+        "a complete review and a page opened for each review, and while the market is closed "
+        "nothing else carries it to the next review"
         if unsaved_invalidations and not trading_open and run.mode == "live"
         else None,
     ]
@@ -1409,16 +1426,22 @@ def execute_attempt(
             if reviewed is not None
             else None
         )
+        captured_at = clock()
         captured = (
-            _authorization_facts(conn, run, reviewed, clock()) if reviewed is not None else None
+            _authorization_facts(conn, run, reviewed, captured_at) if reviewed is not None else None
         )
-        # Statements recorded after preparation but before the refreshed account bind the
-        # review too, so it is judged as of that account.
+        # Capture: everything recorded up to this moment binds the review, statements after
+        # preparation included, and the crisis verdict is the refreshed account's.
         judged = (
-            run.model_copy(update={"prepared_at": max(run.prepared_at, reviewed.captured_at)})
+            run.model_copy(update={"prepared_at": max(run.prepared_at, captured_at)})
             if reviewed is not None
             else run
         )
+        if reviewed is not None and not stale_fallback:
+            crisis = bool(crisis_reasons(conn, reviewed, captured_at))
+            if crisis:
+                required = 0
+                timeout_seconds = max(timeout_seconds, CRISIS_TIMEOUT_SECONDS)
         path = Path(run.intake_path)
         if not path.is_file():
             raise RunnerFailure("intake_missing")
@@ -1562,17 +1585,9 @@ def execute_attempt(
         authored, authored_gaps = result, frozenset(gaps)
         due: list[dict[str, Any]] = []
         due_reasons: dict[str, list[str]] = {}
-        open_episodes: set[str] = set()
         triaged: list[AuthoredXTriage] = []
-        if run.mode == "live":
-            snapshot = _starting_snapshot(conn, run)
-            open_episodes = {
-                episode["episode_id"]
-                for episode in live_holding_episodes(
-                    conn, run.account_id, snapshot.captured_at
-                ).values()
-            }
-            due = holdings_due(conn, snapshot, run.prepared_at, crisis=crisis)
+        if reviewed is not None:
+            due = holdings_due(conn, reviewed, judged.prepared_at, crisis=crisis)
             listed = {
                 (headline["post_id"], holding["ticker"])
                 for holding in due
@@ -1652,7 +1667,7 @@ def execute_attempt(
         authored_swaps = [
             (challenger.candidate, challenger.incumbent)
             for challenger in result.challenger_reviews
-            if challenger.verdict == "swap"
+            if challenger.verdict == "swap" and run.mode == "live"
         ]
         challenged = [candidate for candidate, _ in authored_swaps]
         swaps = (
@@ -1674,25 +1689,52 @@ def execute_attempt(
             and swaps.get(decision.ticker) in sales
             and named.count(swaps[decision.ticker]) == 1
         }
-        # A sale is a required exit when the review couldn't stand without it.
-        required_exits = {
-            ticker
-            for ticker, sale in sales.items()
-            if _review_shortfall(
-                conn,
-                judged,
-                result.model_copy(
-                    update={"decisions": [item for item in result.decisions if item != sale]}
-                ),
-                activity,
-                required,
-                trading_open,
-                clock,
-                crisis,
-                reviewed,
-            )[0]
-            is not None
-        }
+
+        def exits_required(account: LivePortfolioSnapshot | None) -> frozenset[str]:
+            """The sales the review couldn't stand without, judged on this account."""
+            return frozenset(
+                ticker
+                for ticker, sale in sales.items()
+                if _review_shortfall(
+                    conn,
+                    judged,
+                    result.model_copy(
+                        update={"decisions": [item for item in result.decisions if item != sale]}
+                    ),
+                    activity,
+                    required,
+                    trading_open,
+                    clock,
+                    crisis,
+                    account,
+                )[0]
+                is not None
+            )
+
+        def funding_feasibility(account: LivePortfolioSnapshot) -> tuple[bool, ...]:
+            """Whether each purchase, with its own sale, and all of them together fit the cash."""
+            purchases = [item for item in result.decisions if item.decision in increasing]
+            return tuple(
+                unfunded_purchases(
+                    conn,
+                    judged,
+                    result.model_copy(
+                        update={
+                            "decisions": [
+                                item
+                                for item in result.decisions
+                                if item.decision not in increasing or item == purchase
+                            ]
+                        }
+                    ),
+                    snapshot=account,
+                )
+                is None
+                for purchase in purchases
+            ) + (unfunded_purchases(conn, judged, result, snapshot=account) is None,)
+
+        required_exits = exits_required(reviewed)
+        feasible = funding_feasibility(reviewed) if reviewed is not None else ()
         funding_sales = {
             sales[incumbent].decision_id for _, incumbent in authored_swaps if incumbent in sales
         }
@@ -1735,7 +1777,22 @@ def execute_attempt(
                     ):
                         continue
                 kept.append(decision)
-            return result.model_copy(update={"decisions": kept})
+            # The worker's own WATCHLIST stands in for the authored purchase in the ledger the
+            # review is checked against, so its research still matches its calls.
+            watched = {item.ticker for item in kept if item.decision == Decision.WATCHLIST} - {
+                item.ticker for item in result.decisions if item.decision == Decision.WATCHLIST
+            }
+            return result.model_copy(
+                update={
+                    "decisions": kept,
+                    "candidates_considered": [
+                        candidate.model_copy(update={"outcome": Decision.WATCHLIST})
+                        if candidate.ticker in watched
+                        else candidate
+                        for candidate in result.candidates_considered
+                    ],
+                }
+            )
 
         def submit_all(
             output: AuthoredOutput,
@@ -1854,6 +1911,8 @@ def execute_attempt(
         # The whole review, its completion included, commits as one transaction: a failure
         # partway would otherwise leave some of its live orders for the executor, and a retry
         # decides in a new namespace, so it could place the same trade again.
+        # Every authorization after Bind runs on the bound account.
+        account = reviewed
         with immediate(conn):
             validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
             if captured is not None:
@@ -1866,13 +1925,19 @@ def execute_attempt(
                 bound_shortfall, bound_gaps = _review_shortfall(
                     conn, judged, authored, activity, required, trading_open, clock, crisis, bound
                 )
-                if bound_shortfall is not None or frozenset(bound_gaps) != authored_gaps:
+                if (
+                    bound_shortfall is not None
+                    or frozenset(bound_gaps) != authored_gaps
+                    or exits_required(bound) != required_exits
+                    or funding_feasibility(bound) != feasible
+                ):
                     raise ValueError("snapshot_stale")
+                account = bound
             # Converge: each rehearsal can only take purchases out of order eligibility. A
             # rejected one keeps its rejection and never comes back, however the rest change.
             actionable = sum(item.decision in _PRICED_ACTIONS for item in result.decisions)
             rehearsed: dict[str, tuple[str, tuple[str, ...], bool, str | None]] = {}
-            for _ in range(actionable + 2):
+            for _ in range(actionable + 1):
                 output = assemble()
                 conn.execute("SAVEPOINT rehearsal")
                 rehearsed = submit_all(output)
@@ -1904,7 +1969,7 @@ def execute_attempt(
                 if changed:
                     continue
                 gaps_now = _review_shortfall(
-                    conn, judged, output, activity, required, trading_open, clock, crisis, reviewed
+                    conn, judged, output, activity, required, trading_open, clock, crisis, account
                 )[1]
                 pending = [
                     item.decision_id for item in output.decisions if item.decision in increasing
@@ -1932,27 +1997,50 @@ def execute_attempt(
                 }
             )
             owed, gaps_left = _review_shortfall(
-                conn, judged, answered, activity, required, trading_open, clock, crisis, reviewed
+                conn, judged, answered, activity, required, trading_open, clock, crisis, account
             )
             if owed is not None:
                 raise RunnerFailure("insufficient_research")
+            ordered = {item for item, (_, _, intent, _) in rehearsed.items() if intent}
+            weights = (
+                {
+                    position.ticker: position.market_value / account.account_equity
+                    for position in account.positions
+                    if position.market_value > 0
+                }
+                if account is not None
+                else {}
+            )
+            # An authored reduction is a promise to lower invested weight, owed or not: the
+            # orders that survive must do it, from the bound weights to their targets.
             if (
-                result.exposure_decision is not None
+                account is not None
+                and result.exposure_decision is not None
                 and result.exposure_decision.action == "reduce"
-                and unanswered_exposure(
-                    conn,
-                    judged,
-                    answered,
-                    trading_open=trading_open,
-                    now=clock(),
-                    snapshot=reviewed,
+                and sum(
+                    item.final_target_weight - weights.get(item.ticker, 0.0)
+                    for item in final.decisions
+                    if item.decision_id in ordered
                 )
+                >= 0
             ):
                 raise RunnerFailure("insufficient_research")
-            ordered = {item for item, (_, _, intent, _) in rehearsed.items() if intent}
             buy_of = {sale.decision_id: buy for buy, sale in funding.items()}
             if (
                 ordered & set(rejected)
+                # A live sale or trim must be of a holding the bound account has, in its current
+                # episode.
+                or any(
+                    item.decision in {Decision.SELL, Decision.TRIM}
+                    and item.decision_id in ordered
+                    and (
+                        item.ticker not in weights
+                        or current_episodes is None
+                        or item.ticker not in current_episodes
+                    )
+                    for item in final.decisions
+                    if run.mode == "live"
+                )
                 or (
                     gaps_left
                     and any(
@@ -1969,7 +2057,7 @@ def execute_attempt(
                     )
                     if sale in buy_of
                 )
-                or unfunded_purchases(conn, judged, answered, snapshot=reviewed)
+                or unfunded_purchases(conn, judged, answered, snapshot=account)
             ):
                 raise ValueError("authorization failed")
             # Commit: the real submission must match the last rehearsal call for call.
@@ -2089,7 +2177,8 @@ def execute_attempt(
             for draft_review in result.thesis_reviews:
                 if run.mode == "live" and (
                     not enough_opens
-                    or draft_review.episode_id not in open_episodes
+                    or current_episodes is None
+                    or current_episodes.get(draft_review.ticker) != draft_review.episode_id
                     or _review_gap(draft_review)
                 ):
                     continue
