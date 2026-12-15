@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
 
+import pytest
+
 from app.x.client import _REHYDRATE_HANDLE, _TWEET_PARAMS, _map_tweet, _parse_tweets_response
 from app.x.posts import MediaItem
 
@@ -254,6 +256,8 @@ def test_fetch_posts_by_ids_uses_shared_tweet_params_and_joins_ids(monkeypatch):
     captured: dict[str, object] = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self) -> None:
             pass
 
@@ -284,6 +288,8 @@ def test_fetch_post_usage_returns_authoritative_project_usage(monkeypatch):
     captured: dict[str, object] = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self) -> None:
             pass
 
@@ -322,6 +328,8 @@ def test_fetch_user_posts_sends_recent_start_time(monkeypatch):
     captured: dict[str, object] = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self) -> None:
             pass
 
@@ -348,6 +356,8 @@ def test_fetch_user_posts_excludes_replies_when_asked(monkeypatch):
     captured: dict[str, object] = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self) -> None:
             pass
 
@@ -374,6 +384,8 @@ def test_fetch_user_posts_sends_no_exclude_by_default(monkeypatch):
     captured: dict[str, object] = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self) -> None:
             pass
 
@@ -394,3 +406,27 @@ def test_fetch_user_posts_sends_no_exclude_by_default(monkeypatch):
     params = captured["params"]
     assert isinstance(params, dict)
     assert "exclude" not in params
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_a_billing_or_rate_refusal_raises_a_quota_error_carrying_the_code(monkeypatch, status):
+    class FakeResponse:
+        status_code = status
+        text = "UsageCapExceeded: monthly product cap reached"
+
+        def raise_for_status(self) -> None:
+            raise AssertionError("a quota refusal must not reach raise_for_status")
+
+        def json(self) -> dict[str, object]:
+            return {"data": []}
+
+    monkeypatch.setenv("X_BEARER_TOKEN", "test-token")
+    monkeypatch.setattr("app.x.client.httpx.get", lambda *args, **kwargs: FakeResponse())
+
+    from app.x.client import XApiQuotaError, fetch_user_posts
+
+    with pytest.raises(XApiQuotaError) as caught:
+        fetch_user_posts("1", "analyst")
+
+    assert caught.value.status_code == status
+    assert "UsageCapExceeded" in str(caught.value)

@@ -9,14 +9,52 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.reason.run import _completed_digest_runs
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
 from app.schemas.live_execution import ExecutionProfile
 from app.schemas.reasoning_run import ReasoningRun
-from app.schemas.runtime import RuntimeRun, SchedulerObservation
-from app.storage.runtime import immediate
+from app.schemas.runtime import RuntimeRun, ScheduleRevision, SchedulerObservation
+from app.storage.runtime import AUTOMATIC_RETRY_FENCE, immediate
 from app.storage.schedules import latest_schedule, observe, record_due
+from app.x.calendar import NEW_YORK
+
+
+def _retryable_occurrences(
+    conn: sqlite3.Connection, schedule: ScheduleRevision, now: datetime
+) -> list[str]:
+    """Claimed occurrences that look owed one more attempt after a transient runner exit.
+
+    This selection is read outside any lock, so it only proposes: `claim()` re-checks every
+    condition inside its write transaction, with a fresh time, before an attempt is taken.
+    """
+    return [
+        occurrence
+        for (occurrence,) in conn.execute(
+            """
+            SELECT o.occurrence_id
+            FROM schedule_occurrences o
+            JOIN runtime_runs r ON r.occurrence_id = o.occurrence_id
+            JOIN runtime_attempts a ON a.run_id = r.run_id
+            WHERE o.schedule_id = ? AND o.status = 'claimed' AND o.session_date = ?
+              AND julianday(?) <= julianday(o.due_at, ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM runtime_leases l WHERE l.scope_key = ? AND l.attempt_id IS NOT NULL
+                AND julianday(l.expires_at) > julianday(?))
+              AND """
+            + AUTOMATIC_RETRY_FENCE
+            + " ORDER BY o.occurrence_id",
+            (
+                schedule.schedule_id,
+                now.astimezone(NEW_YORK).date().isoformat(),
+                now.isoformat(),
+                f"+{schedule.grace_seconds} seconds",
+                f"{schedule.mode}/{schedule.account_id}",
+                now.isoformat(),
+            ),
+        )
+    ]
 
 
 def execute_due(
@@ -49,29 +87,37 @@ def execute_due(
         ),
     )
     outcomes = []
-    for occurrence in record_due(conn, schedule_id, now):
+    retries = set(_retryable_occurrences(conn, schedule, now))
+    for occurrence in record_due(conn, schedule_id, now) + sorted(retries):
         row = conn.execute(
             "SELECT session_date FROM schedule_occurrences WHERE occurrence_id=?", (occurrence,)
         ).fetchone()
         from datetime import date
 
         day = date.fromisoformat(row[0])
+        # An occurrence whose immutable runtime run is already prepared reuses it, verified
+        # intake and all. A retry has to: attempt 1 marked the legacy reasoning row FAILED, so
+        # the PREPARED lookup below would no longer find the prepared live intake.
+        existing = conn.execute(
+            "SELECT run_json FROM runtime_runs WHERE occurrence_id=?", (occurrence,)
+        ).fetchone()
+        prepared = RuntimeRun.model_validate_json(existing[0]) if existing else None
         waited_on = "digest"
         try:
-            _completed_digest_runs(conn, day, digest_dir / f"{day}.md")
+            # A live risk review is the last line of defence on real money, so a dead X day
+            # degrades it rather than skipping it; its prepared bundle carries the banner. Paper
+            # stays strict. Every review, even one whose immutable run was prepared before a
+            # restart or is being retried, waits while a newer digest is in flight rather than
+            # authoring on an older one; a retry's grace deadline still binds at its claim.
+            _completed_digest_runs(
+                conn,
+                day,
+                digest_dir / f"{day}.md",
+                allow_missing_digest=schedule.mode == "live",
+                now=now,
+            )
             waited_on = "intake"
-            if schedule.mode == "live":
-                raw = conn.execute(
-                    "SELECT run_json FROM reasoning_runs WHERE session_date=? AND "
-                    "slot=? AND execution_profile_id=? AND result='PREPARED'",
-                    (str(day), schedule.slot, schedule.execution_profile_id),
-                ).fetchone()
-                if raw is None:
-                    raise ValueError("prepared live intake missing")
-                legacy = ReasoningRun.model_validate_json(raw[0])
-                intake, legacy_id = Path(legacy.shared_bundle_path), legacy.reasoning_run_id
-                expected_hash = legacy.shared_bundle_sha256
-            else:
+            if schedule.mode == "paper":
                 if paper_intake is None:
                     raise ValueError("prepared paper intake missing")
                 from app.reason.run import PreparationResult
@@ -81,13 +127,26 @@ def execute_due(
                 )
                 if receipt.session_date != day or not receipt.completed_digest_runs:
                     raise ValueError("prepared paper intake belongs to another session")
-                intake, legacy_id = Path(receipt.bundle_path), None
-                expected_hash = None
-            if intake.stat().st_size > 512_000:
-                raise ValueError("intake_too_large")
-            checksum = hashlib.sha256(intake.read_bytes()).hexdigest()
-            if expected_hash and checksum != expected_hash:
-                raise ValueError("intake_changed")
+            if prepared is None:
+                if schedule.mode == "live":
+                    raw = conn.execute(
+                        "SELECT run_json FROM reasoning_runs WHERE session_date=? AND "
+                        "slot=? AND execution_profile_id=? AND result='PREPARED'",
+                        (str(day), schedule.slot, schedule.execution_profile_id),
+                    ).fetchone()
+                    if raw is None:
+                        raise ValueError("prepared live intake missing")
+                    legacy = ReasoningRun.model_validate_json(raw[0])
+                    intake, legacy_id = Path(legacy.shared_bundle_path), legacy.reasoning_run_id
+                    expected_hash = legacy.shared_bundle_sha256
+                else:
+                    intake, legacy_id = Path(receipt.bundle_path), None
+                    expected_hash = None
+                if intake.stat().st_size > MAX_SOURCE_INTAKE_BYTES:
+                    raise ValueError("intake_too_large")
+                checksum = hashlib.sha256(intake.read_bytes()).hexdigest()
+                if expected_hash and checksum != expected_hash:
+                    raise ValueError("intake_changed")
         except (OSError, ValueError) as error:
             diagnostic = log_root / (
                 "schedule_" + hashlib.sha256(schedule_id.encode()).hexdigest()[:24]
@@ -98,8 +157,8 @@ def execute_due(
             )
             with immediate(conn):
                 conn.execute(
-                    "UPDATE schedule_occurrences SET reason='dependency_missing', waited_on=?, "
-                    "observed_at=? WHERE occurrence_id=? AND status='waiting'",
+                    "UPDATE schedule_occurrences SET reason='dependency_missing', "
+                    "waited_on=?, observed_at=? WHERE occurrence_id=? AND status='waiting'",
                     (waited_on, now.isoformat(), occurrence),
                 )
             outcomes.append({"status": "waiting", "reason": "dependency_missing"})
@@ -119,26 +178,21 @@ def execute_due(
                 )
             outcomes.append({"status": "skipped", "reason": "overlap"})
             continue
-        run = RuntimeRun(
-            run_id="runtime_" + uuid4().hex,
-            mode=schedule.mode,
-            account_id=schedule.account_id,
-            execution_profile_id=schedule.execution_profile_id,
-            session_date=day,
-            slot=schedule.slot,
-            prepared_at=now,
-            intake_path=str(intake.resolve()),
-            intake_sha256=checksum,
-            reasoning_run_id=legacy_id,
-            occurrence_id=occurrence,
-            origin="scheduled",
-        )
-        existing = conn.execute(
-            "SELECT run_json FROM runtime_runs WHERE occurrence_id=?", (occurrence,)
-        ).fetchone()
-        if existing:
-            prepared = RuntimeRun.model_validate_json(existing[0])
-        else:
+        if prepared is None:
+            run = RuntimeRun(
+                run_id="runtime_" + uuid4().hex,
+                mode=schedule.mode,
+                account_id=schedule.account_id,
+                execution_profile_id=schedule.execution_profile_id,
+                session_date=day,
+                slot=schedule.slot,
+                prepared_at=now,
+                intake_path=str(intake.resolve()),
+                intake_sha256=checksum,
+                reasoning_run_id=legacy_id,
+                occurrence_id=occurrence,
+                origin="scheduled",
+            )
             try:
                 prepared = assemble_intake(conn, run, output_dir, profile)
             except sqlite3.IntegrityError:
@@ -170,6 +224,8 @@ def execute_due(
                 profile=profile,
                 clock=clock,
                 snapshot_collector=snapshot_collector,
+                automatic_retry=occurrence in retries,
+                enforce_grace=True,
                 **options,
             )
         except ValueError as error:
@@ -177,6 +233,7 @@ def execute_due(
                 "overlap",
                 "explicit_retry_required_or_run_complete",
                 "occurrence_not_eligible",
+                "automatic_retry_not_eligible",
             }:
                 raise
             outcomes.append(

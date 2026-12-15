@@ -332,13 +332,16 @@ def test_a_failed_digester_run_does_not_hold_back_reviews_but_one_in_progress_do
     )
     conn.commit()
 
-    completed = _completed_digest_runs(conn, date(2026, 6, 10), digest)
+    # Both runs started at the top of 2026-06-10, so the clock is pinned here: a run still
+    # 'started' 45 minutes on counts as killed, not as a digest in progress.
+    now = datetime(2026, 6, 10, 0, 30, tzinfo=UTC)
+    completed = _completed_digest_runs(conn, date(2026, 6, 10), digest, now=now)
     conn.execute("UPDATE x_runs SET status='started' WHERE run_id='2026-06-10-afternoon'")
     conn.commit()
 
     assert completed == ["2026-06-10-morning"]
     with pytest.raises(ValueError, match="aren't complete"):
-        _completed_digest_runs(conn, date(2026, 6, 10), digest)
+        _completed_digest_runs(conn, date(2026, 6, 10), digest, now=now)
     conn.close()
 
 
@@ -419,6 +422,7 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
         on_date: date,
         out_dir: str | Path,
         digest_dir: str | Path,
+        **kwargs: object,
     ) -> Path:
         path = Path(out_dir) / "bundle.md"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -650,3 +654,384 @@ def test_submit_cli_prints_full_outcome(
     assert outcome["final_status"] == "order_intent_created"
     assert outcome["policy_reasons"] == []
     assert outcome["order_intent_id"] == "oi_dec_001"
+
+
+def test_a_started_digester_run_past_the_task_kill_limit_stops_blocking_reviews(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "stale-started.db")
+    digest = tmp_path / "2026-06-10.md"
+    digest.write_text("# digest\n", encoding="utf-8")
+    conn.executemany(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES (?, ?, ?, ?)",
+        [
+            ("2026-06-10-morning", "morning", "2026-06-10T13:45:00+00:00", "digested"),
+            ("2026-06-10-midday", "midday", "2026-06-10T16:30:00+00:00", "started"),
+        ],
+    )
+    conn.commit()
+
+    with pytest.raises(ValueError, match="aren't complete"):
+        _completed_digest_runs(
+            conn, date(2026, 6, 10), digest, now=datetime(2026, 6, 10, 17, tzinfo=UTC)
+        )
+
+    assert _completed_digest_runs(
+        conn, date(2026, 6, 10), digest, now=datetime(2026, 6, 10, 17, 20, tzinfo=UTC)
+    ) == ["2026-06-10-morning"]
+    conn.close()
+
+
+def test_an_all_failed_x_day_only_waives_the_digest_for_a_caller_that_asks(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "all-failed.db")
+    digest = tmp_path / "2026-06-10.md"
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES "
+        "('2026-06-10-morning', 'morning', '2026-06-10T13:45:00+00:00', 'failed')"
+    )
+    conn.commit()
+    now = datetime(2026, 6, 10, 21, 45, tzinfo=UTC)
+
+    with pytest.raises(FileNotFoundError, match="missing same-day digest"):
+        _completed_digest_runs(conn, date(2026, 6, 10), digest, now=now)
+
+    assert (
+        _completed_digest_runs(conn, date(2026, 6, 10), digest, allow_missing_digest=True, now=now)
+        == []
+    )
+
+    conn.execute("UPDATE x_runs SET status='started', started_at=?", (now.isoformat(),))
+    conn.commit()
+    with pytest.raises(ValueError, match="aren't complete"):
+        _completed_digest_runs(conn, date(2026, 6, 10), digest, allow_missing_digest=True, now=now)
+    conn.close()
+
+
+def test_live_preparation_banners_an_unavailable_x_digest_and_stays_quiet_once_one_lands(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "live-digest.db")
+    profile = ExecutionProfile(
+        execution_profile_id="codex",
+        agent_provider="CODEX",
+        account_alias="codex-agentic",
+        broker_account_fingerprint="0" * 16,
+        enabled=True,
+        max_order_notional=20,
+        max_quote_age_seconds=60,
+        max_spread_bps=50,
+    )
+    snapshot = LivePortfolioSnapshot(
+        portfolio_snapshot_id="snap_codex",
+        execution_profile_id="codex",
+        broker_account_fingerprint=profile.broker_account_fingerprint,
+        captured_at=datetime(2026, 8, 27, 20, tzinfo=UTC),
+        account_equity=100,
+        buying_power=100,
+    )
+    save_live_portfolio_snapshot(conn, snapshot, profile)
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES "
+        "('2026-08-27-midday', 'midday', '2026-08-27T16:30:00+00:00', 'failed')"
+    )
+    conn.commit()
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    start = datetime(2026, 8, 27, 20, 1, tzinfo=UTC)
+
+    degraded = prepare_live_runs(
+        conn,
+        date(2026, 8, 27),
+        "close",
+        tmp_path / "degraded",
+        [("codex", "Codex", "snap_codex")],
+        digest_dir=digests,
+        started_at=start,
+    )
+    bundle = Path(degraded[0].shared_bundle_path).read_text(encoding="utf-8")
+    assert "X digest unavailable for 2026-08-27" in bundle
+    assert "independently fresh broker and market data" in bundle
+
+    (digests / "2026-08-27.md").write_text(
+        "# digest\n\n## Actionable\n\n- A headline.\n", encoding="utf-8"
+    )
+    conn.execute("UPDATE x_runs SET status='digested'")
+    conn.commit()
+    healthy = prepare_live_runs(
+        conn,
+        date(2026, 8, 27),
+        "midday",
+        tmp_path / "healthy",
+        [("codex", "Codex", "snap_codex")],
+        digest_dir=digests,
+        started_at=start,
+    )
+    assert "X digest unavailable" not in Path(healthy[0].shared_bundle_path).read_text(
+        encoding="utf-8"
+    )
+    conn.close()
+
+
+def test_paper_preparation_only_waives_a_missing_x_digest_when_explicitly_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "paper-degraded.db")
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES "
+        "('2026-06-10-morning', 'morning', '2026-06-10T13:45:00+00:00', 'failed')"
+    )
+    conn.commit()
+    digest_dir = tmp_path / "digests"
+    digest_dir.mkdir()
+    watchlist = tmp_path / "watchlist.md"
+    watchlist.write_text("- NVDA \N{EM DASH} approved\n", encoding="utf-8")
+    banners: list[object] = []
+
+    def fake_build(
+        conn: object, on_date: date, out_dir: str | Path, digest_dir: str | Path, **kwargs: object
+    ) -> Path:
+        banners.append(kwargs.get("digest_banner"))
+        path = Path(out_dir) / "bundle.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# bundle\n", encoding="utf-8")
+        return path
+
+    score = RegimeScore(RegimeState.GREEN, 4, {"test": Component(1.0, 4)})
+    monkeypatch.setattr("app.reason.run.refresh_ticker", lambda *args: 0)
+    monkeypatch.setattr("app.reason.run.settle", lambda conn, through_date: (0, 0))
+    monkeypatch.setattr("app.reason.run.refresh_earnings", lambda conn, ticker, today: 0)
+    monkeypatch.setattr("app.reason.run.sync_fomc", lambda conn, through: 0)
+    monkeypatch.setattr("app.reason.run.evaluate_triggers", lambda conn, tickers, on_date: {})
+    monkeypatch.setattr(
+        "app.reason.run.score_date", lambda conn, on_date: (RegimeState.GREEN, score)
+    )
+    monkeypatch.setattr("app.reason.run.build_intake", fake_build)
+
+    with pytest.raises(FileNotFoundError, match="missing same-day digest"):
+        prepare_session(
+            conn,
+            date(2026, 6, 10),
+            tmp_path / "strict",
+            digest_dir=digest_dir,
+            watchlist_path=watchlist,
+        )
+
+    result = prepare_session(
+        conn,
+        date(2026, 6, 10),
+        tmp_path / "allowed",
+        digest_dir=digest_dir,
+        watchlist_path=watchlist,
+        allow_missing_digest=True,
+    )
+
+    assert result.completed_digest_runs == []
+    assert len(banners) == 1
+    assert "X digest unavailable for 2026-06-10" in str(banners[0])
+    conn.close()
+
+
+def test_pending_headline_triggers_skip_what_the_digests_print_and_anything_two_sessions_old(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    today, stale = date(2026, 6, 10), date(2026, 6, 5)
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "printed",
+        today,
+        today,
+        {"handle": "a", "reason": "r", "url": "https://x.com/a/status/printed"},
+    )
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "unprinted",
+        today,
+        today,
+        {"handle": "b", "reason": "r", "url": "https://x.com/b/status/unprinted"},
+    )
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "old",
+        stale,
+        stale,
+        {"handle": "c", "reason": "r", "url": "https://x.com/c/status/old"},
+    )
+    insert_trigger(conn, "price_move", "NVDA", stale, stale, {"move": "large"})
+    digest_dir = tmp_path / "digests"
+    digest_dir.mkdir()
+    (digest_dir / "2026-06-10.md").write_text(
+        "# 2026-06-10\n\n## Actionable\n\n- @a | 2026-06-10 | Chips | r | "
+        "https://x.com/a/status/printed\n",
+        encoding="utf-8",
+    )
+
+    bundle = build_intake(conn, today, tmp_path / "out", digest_dir).read_text(encoding="utf-8")
+    pending = bundle.split("## Pending triggers")[1].split("## Recent daily digests")[0]
+
+    assert "unprinted" in pending
+    assert "price_move / NVDA" in pending
+    assert "status/printed" not in pending
+    assert "status/old" not in pending
+    assert "2 digest headline triggers" in pending
+    assert len(json.loads((tmp_path / "out" / "triggers.json").read_text())) == 4
+    conn.close()
+
+
+def _live_snapshot(conn: object, captured_at: datetime) -> None:
+    from tests.reason.test_live_submit import _profile
+
+    save_live_portfolio_snapshot(
+        conn,  # type: ignore[arg-type]
+        LivePortfolioSnapshot(
+            portfolio_snapshot_id="snap_codex",
+            execution_profile_id="codex",
+            broker_account_fingerprint="0" * 16,
+            captured_at=captured_at,
+            account_equity=100,
+            buying_power=100,
+        ),
+        _profile(),
+    )
+
+
+def test_live_preparation_waits_on_a_newer_digest_in_flight_and_banners_a_lost_digest_file(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "digest-state.db")
+    start = datetime(2026, 8, 27, 20, 1, tzinfo=UTC)
+    _live_snapshot(conn, start - timedelta(minutes=1))
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    (digests / "2026-08-27.md").write_text("# digest\n\n## Actionable\n\n- A.\n", encoding="utf-8")
+    conn.executemany(
+        "INSERT INTO x_runs (run_id, slot, started_at, status) VALUES (?, ?, ?, ?)",
+        [
+            ("2026-08-27-morning", "morning", "2026-08-27T13:45:00+00:00", "digested"),
+            ("2026-08-27-close", "close", (start - timedelta(minutes=10)).isoformat(), "started"),
+        ],
+    )
+    conn.commit()
+
+    def prepare(slot: str) -> str:
+        runs = prepare_live_runs(
+            conn,
+            date(2026, 8, 27),
+            slot,
+            tmp_path / slot,
+            [("codex", "Codex", "snap_codex")],
+            digest_dir=digests,
+            started_at=start,
+        )
+        return Path(runs[0].shared_bundle_path).read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="aren't complete"):
+        prepare("close")
+    conn.execute("UPDATE x_runs SET status='failed' WHERE run_id='2026-08-27-close'")
+    conn.commit()
+    (digests / "2026-08-27.md").unlink()
+
+    assert "X digest unavailable for 2026-08-27 (status: digest file missing)" in prepare("close")
+    assert (
+        _completed_digest_runs(
+            conn,
+            date(2026, 8, 27),
+            digests / "2026-08-27.md",
+            allow_missing_digest=True,
+            now=start,
+        )
+        == []
+    )
+    with pytest.raises(FileNotFoundError):
+        _completed_digest_runs(conn, date(2026, 8, 27), digests / "2026-08-27.md", now=start)
+    conn.close()
+
+
+def test_an_intake_near_the_start_of_calendar_coverage_still_renders_its_triggers(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "coverage.db")
+    day = date(2026, 1, 5)
+    insert_trigger(
+        conn,
+        "digest_headline",
+        "early",
+        day,
+        day,
+        {"handle": "a", "reason": "r", "url": "https://x.com/a/status/early"},
+    )
+
+    bundle = build_intake(conn, day, tmp_path / "out", tmp_path / "digests").read_text(
+        encoding="utf-8"
+    )
+
+    assert "status/early" in bundle
+    conn.close()
+
+
+def test_a_digest_with_only_a_synthesis_still_reaches_the_review(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "synthesis.db")
+    digests = tmp_path / "digests"
+    digests.mkdir()
+    (digests / "2026-06-10.md").write_text(
+        "# 2026-06-10\n\n## Actionable\n\n## Synthesis\n\nQuiet tape; nothing new on holdings.\n",
+        encoding="utf-8",
+    )
+
+    bundle = build_intake(conn, date(2026, 6, 10), tmp_path / "out", digests).read_text(
+        encoding="utf-8"
+    )
+
+    assert "Quiet tape; nothing new on holdings." in bundle
+    assert "No ACTIONABLE headline items." in bundle
+    conn.close()
+
+
+def test_a_resumed_digester_run_exported_after_a_later_slot_completed_is_not_superseded(
+    tmp_path: Path,
+) -> None:
+    from app.x.pipeline import render_digest
+
+    conn = connect(tmp_path / "resumed-export.db")
+    digest = tmp_path / "2026-06-10.md"
+    digest.write_text("# digest\n", encoding="utf-8")
+    conn.executemany(
+        "INSERT INTO x_runs (run_id, slot, started_at, activity_at, status) VALUES (?, ?, ?, ?, ?)",
+        [
+            (
+                "2026-06-10-morning",
+                "morning",
+                "2026-06-10T13:45:00+00:00",
+                "2026-06-10T21:45:00+00:00",
+                "exported",
+            ),
+            (
+                "2026-06-10-midday",
+                "midday",
+                "2026-06-10T17:45:00+00:00",
+                "2026-06-10T17:45:00+00:00",
+                "digested",
+            ),
+        ],
+    )
+    conn.commit()
+    now = datetime(2026, 6, 10, 22, tzinfo=UTC)
+
+    with pytest.raises(ValueError, match="aren't complete"):
+        _completed_digest_runs(conn, date(2026, 6, 10), digest, allow_missing_digest=True, now=now)
+    render_digest(conn, date(2026, 6, 10), digest)
+    assert conn.execute(
+        "SELECT status FROM x_runs WHERE run_id='2026-06-10-morning'"
+    ).fetchone() == ("exported",)
+
+    conn.execute("UPDATE x_runs SET status='routed' WHERE run_id='2026-06-10-morning'")
+    conn.commit()
+    render_digest(conn, date(2026, 6, 10), digest)
+    assert sorted(_completed_digest_runs(conn, date(2026, 6, 10), digest, now=now)) == [
+        "2026-06-10-midday",
+        "2026-06-10-morning",
+    ]
+    conn.close()

@@ -37,6 +37,7 @@ from app.storage.short_watchlist import short_call_report, short_watchlist_histo
 from app.triggers.evaluate import evaluate_triggers
 from app.triggers.store import mark_triggers
 from app.x.calendar import NEW_YORK, completed_session, completed_through, is_session, session_close
+from app.x.pipeline import STALE_RUN_AGE
 
 from .intake import build_intake
 
@@ -71,24 +72,50 @@ class PreparationResult(BaseModel):
 
 
 _DIGEST_SLOT_ORDER = {"morning": 0, "midday": 1, "afternoon": 2, "close": 3, "weekly": 4}
+# Stamped into a bundle prepared while X was down or out of credit, so the reviewing agent and
+# the audit trail both see that the day's social evidence is missing rather than empty.
+DIGEST_UNAVAILABLE = (
+    "X digest unavailable for {on_date} (status: {reason}); proceeding with holdings, exposure, "
+    "and risk review on independently fresh broker and market data."
+)
 
 
-def _completed_digest_runs(conn: sqlite3.Connection, on_date: date, digest_path: Path) -> list[str]:
-    if not digest_path.is_file():
+def _completed_digest_runs(
+    conn: sqlite3.Connection,
+    on_date: date,
+    digest_path: Path,
+    *,
+    allow_missing_digest: bool = False,
+    now: datetime | None = None,
+) -> list[str]:
+    """The same-day digester runs a review may rely on.
+
+    `allow_missing_digest` lets a live risk review go ahead on independently fresh broker and
+    market data when X produced nothing today, returning an empty list instead of raising. It
+    never waives the race guard: a digest still genuinely in flight holds the review back.
+    """
+    if not digest_path.is_file() and not allow_missing_digest:
         raise FileNotFoundError(f"missing same-day digest: {digest_path}")
-    rows = conn.execute(
-        """
-        SELECT run_id, slot, started_at, status FROM x_runs
-        WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
+    # A run is placed by when it last (re)started, not by its original start, which stays the
+    # watermark for the posts it fetched: a morning run resumed after midday's digest holds posts
+    # that digest never saw.
+    rows = [
+        (run_id, slot, active_at, "failed" if status == "started" and expired else status)
+        for run_id, slot, active_at, status, expired in conn.execute(
+            """
+        SELECT run_id, slot, COALESCE(activity_at, started_at), status,
+            julianday(COALESCE(activity_at, started_at)) <= julianday(?) AS expired
+        FROM x_runs WHERE substr(run_id, 1, 10) = ? ORDER BY started_at, run_id
         """,
-        (on_date.isoformat(),),
-    ).fetchall()
-    if not rows:
+            (((now or datetime.now(UTC)) - STALE_RUN_AGE).isoformat(), on_date.isoformat()),
+        )
+    ]
+    if not rows and not allow_missing_digest:
         raise ValueError(f"no digester run recorded for {on_date}")
     latest_digested = max(
         (
-            (started_at, _DIGEST_SLOT_ORDER.get(slot, 99))
-            for _, slot, started_at, status in rows
+            (active_at, _DIGEST_SLOT_ORDER.get(slot, 99))
+            for _, slot, active_at, status in rows
             if status == "digested"
         ),
         default=None,
@@ -98,20 +125,22 @@ def _completed_digest_runs(conn: sqlite3.Connection, on_date: date, digest_path:
     # digested run doesn't either. One still running does, so a review never races its digest.
     incomplete = [
         f"{run_id}:{status}"
-        for run_id, slot, started_at, status in rows
+        for run_id, slot, active_at, status in rows
         if status not in ("digested", "failed")
         and not (
             status == "exported"
             and latest_digested is not None
-            and (started_at, _DIGEST_SLOT_ORDER.get(slot, 99)) < latest_digested
+            and (active_at, _DIGEST_SLOT_ORDER.get(slot, 99)) < latest_digested
         )
     ]
     if incomplete:
         raise ValueError(f"digester runs aren't complete: {', '.join(incomplete)}")
     completed = [run_id for run_id, _, _, status in rows if status == "digested"]
-    if not completed:
+    if not completed and not allow_missing_digest:
         raise ValueError(f"no digester run completed for {on_date}")
-    return completed
+    # A digested run whose file is gone leaves the review nothing to read, so it is the same
+    # degraded day as one with no digest at all.
+    return completed if digest_path.is_file() else []
 
 
 def _pending_intent_dates(conn: sqlite3.Connection) -> dict[str, date]:
@@ -138,9 +167,12 @@ def prepare_session(
     *,
     digest_dir: str | Path = "data/digests",
     watchlist_path: str | Path = "docs/watchlist.md",
+    allow_missing_digest: bool = False,
 ) -> PreparationResult:
     digest_path = Path(digest_dir) / f"{on_date.isoformat()}.md"
-    completed_runs = _completed_digest_runs(conn, on_date, digest_path)
+    completed_runs = _completed_digest_runs(
+        conn, on_date, digest_path, allow_missing_digest=allow_missing_digest
+    )
 
     pending = _pending_intent_dates(conn)
     # Open short calls are tracked like holdings: their removal conditions are judged on closes,
@@ -199,7 +231,23 @@ def prepare_session(
     calendar_counts["FOMC"] = sync_fomc(conn, FOMC_COVERAGE_END)
     trigger_counts = evaluate_triggers(conn, tracked_tickers, completed_date)
     published, score = score_date(conn, completed_date)
-    bundle_path = build_intake(conn, on_date, out_dir, digest_dir)
+    bundle_path = build_intake(
+        conn,
+        on_date,
+        out_dir,
+        digest_dir,
+        digest_banner=None
+        if completed_runs
+        else DIGEST_UNAVAILABLE.format(
+            on_date=on_date.isoformat(),
+            reason="digest file missing"
+            if conn.execute(
+                "SELECT 1 FROM x_runs WHERE substr(run_id, 1, 10) = ? AND status = 'digested'",
+                (on_date.isoformat(),),
+            ).fetchone()
+            else "no digester run completed",
+        ),
+    )
     result = PreparationResult(
         session_date=on_date,
         prepared_at=datetime.now(UTC),
@@ -231,9 +279,35 @@ def prepare_live_runs(
     digest_dir: str | Path = "data/digests",
     started_at: datetime | None = None,
 ) -> list[ReasoningRun]:
-    bundle_path = build_intake(conn, on_date, out_dir, digest_dir, live=True)
-    bundle_hash = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
     start = started_at or datetime.now(UTC)
+    # Broker snapshots, prices and regime are fresh on their own, so a dead X day degrades the
+    # intake instead of cancelling the review; the banner keeps that explicit in the bundle. A
+    # digest still in flight holds preparation back, as it does a scheduled review.
+    completed = _completed_digest_runs(
+        conn,
+        on_date,
+        Path(digest_dir) / f"{on_date.isoformat()}.md",
+        allow_missing_digest=True,
+        now=start,
+    )
+    digested = conn.execute(
+        "SELECT 1 FROM x_runs WHERE substr(run_id, 1, 10) = ? AND status = 'digested'",
+        (on_date.isoformat(),),
+    ).fetchone()
+    bundle_path = build_intake(
+        conn,
+        on_date,
+        out_dir,
+        digest_dir,
+        live=True,
+        digest_banner=None
+        if completed
+        else DIGEST_UNAVAILABLE.format(
+            on_date=on_date.isoformat(),
+            reason="digest file missing" if digested else "no digester run completed",
+        ),
+    )
+    bundle_hash = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
     runs = []
     for execution_profile_id, model_label, portfolio_snapshot_id in profiles:
         snapshot = get_live_portfolio_snapshot(conn, portfolio_snapshot_id)
@@ -512,6 +586,12 @@ def main() -> None:
     prepare_parser.add_argument("--out", required=True)
     prepare_parser.add_argument("--digest-dir", default="data/digests")
     prepare_parser.add_argument("--watchlist", default="docs/watchlist.md")
+    prepare_parser.add_argument(
+        "--allow-missing-digest",
+        action="store_true",
+        help="live preparation only: go ahead with the X digest bannered as unavailable when X "
+        "produced nothing today; paper preparation must not pass this",
+    )
 
     intake_parser = subparsers.add_parser("intake")
     intake_parser.add_argument("--date")
@@ -557,6 +637,7 @@ def main() -> None:
                 args.out,
                 digest_dir=args.digest_dir,
                 watchlist_path=args.watchlist,
+                allow_missing_digest=args.allow_missing_digest,
             )
             print(result.model_dump_json())
         elif args.command == "intake":

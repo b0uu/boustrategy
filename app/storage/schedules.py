@@ -242,7 +242,12 @@ def record_due(conn: sqlite3.Connection, schedule_id: str, now: datetime) -> lis
 
 
 def validate_claim(
-    conn: sqlite3.Connection, run: RuntimeRun, now: datetime, *, retry: bool = False
+    conn: sqlite3.Connection,
+    run: RuntimeRun,
+    now: datetime,
+    *,
+    retry: bool = False,
+    enforce_grace: bool = False,
 ) -> None:
     schedules = conn.execute(
         "SELECT s.record_json FROM schedule_revisions s WHERE scope_key=? "
@@ -278,8 +283,11 @@ def validate_claim(
     if due_at(schedule, run.session_date) is None:
         raise ValueError("occurrence_not_eligible")
     due = datetime.fromisoformat(row[3])
+    # An operator retrying a claimed occurrence by hand accepts a late review, so the grace
+    # deadline only binds them when the caller asks for it; a scheduled automatic retry always
+    # does, and it is decided here inside the claim transaction rather than by the caller.
     if row[4] not in {"waiting", "claimed"} or (
-        not (retry and row[4] == "claimed")
+        not (retry and row[4] == "claimed" and not enforce_grace)
         and not due <= now <= due + timedelta(seconds=schedule.grace_seconds)
     ):
         raise ValueError("occurrence_not_eligible")

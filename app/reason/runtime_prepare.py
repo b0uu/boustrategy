@@ -10,6 +10,8 @@ from typing import Any
 from uuid import uuid4
 
 from app.paper.broker import cash_balance
+from app.reason.codex_runner import MAX_PROMPT_BYTES, RunnerFailure
+from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.schemas.live_execution import ExecutionProfile
 from app.schemas.runtime import RuntimeRun
 from app.storage.crisis import crisis_reasons, exposure_check, market_relative_move
@@ -36,15 +38,95 @@ _REQUIRED_DOCUMENTS = (
 )
 
 
+_PRIOR_CONTEXT = "# Prior authored context for current holdings"
+
+
+def fit_prompt(head: str, intake: str, tail: str) -> str:
+    """The prompt `head + intake + tail`, cut down to MAX_PROMPT_BYTES when it is over.
+
+    An over-long intake gives up its least decisive evidence first, oldest first within each
+    kind: the latest digest's context posts, then its notable posts, then headline triggers,
+    then prior decision records. Everything else (doctrine, the authoring contract, account facts,
+    exposure, regime and crisis blocks, due holdings, actionable headlines and the synthesis)
+    is kept whole, and every cut is announced where it was made.
+    """
+    if len((head + intake + tail).encode()) <= MAX_PROMPT_BYTES:
+        return head + intake + tail
+    # Bundles written on Windows carry CRLF line ends; an intake that has to be cut comes back
+    # with LF, so what it is over by is measured on that form.
+    lines = intake.splitlines()
+    over = len((head + "\n".join(lines) + tail).encode()) - MAX_PROMPT_BYTES
+    plans: list[tuple[str, list[int]]] = []
+    for name in ("Context", "Notable"):
+        picks: list[int] = []
+        for start, line in enumerate(lines):
+            if line == f"#### {name}":
+                end = start + 1
+                while end < len(lines) and lines[end].strip() and not lines[end].startswith("#"):
+                    end += 1
+                picks.extend(range(start + 1, end))
+        plans.append((f"digest {name}", picks))
+    headlines: list[int] = []
+    in_triggers = False
+    for index, line in enumerate(lines):
+        if line.startswith("## "):
+            in_triggers = line == "## Pending triggers"
+        elif in_triggers and line.startswith("- `") and "`: digest_headline / " in line:
+            headlines.append(index)
+    plans.append(("older digest_headline pending triggers", headlines))
+
+    def notice(label: str, removed: int) -> str:
+        return f"[Truncated {removed} bytes from {label} to stay within prompt budget]"
+
+    cut: set[int] = set()
+    for label, picks in plans:
+        if over <= 0:
+            break
+        dropped: list[int] = []
+        removed = 0
+        for index in picks:
+            if removed - len(notice(label, removed)) - 1 >= over:
+                break
+            dropped.append(index)
+            removed += len(lines[index].encode()) + 1
+        if dropped:
+            over -= removed - len(notice(label, removed)) - 1
+            lines[min(dropped)] = notice(label, removed)
+            cut.update(set(dropped) - {min(dropped)})
+    if over > 0 and _PRIOR_CONTEXT in lines:
+        at = next(
+            index
+            for index in range(lines.index(_PRIOR_CONTEXT) + 1, len(lines))
+            if lines[index].startswith("[")
+        )
+        records = json.loads(lines[at])
+        oldest_first = sorted(records, key=lambda record: str(record.get("created_at", "")))
+        original = len(lines[at].encode())
+        for count in range(1, len(records) + 1):
+            serialized = json.dumps(
+                [record for record in records if record not in oldest_first[:count]],
+                sort_keys=True,
+            )
+            lines[at] = (
+                serialized
+                + "\n"
+                + notice("older prior context", original - len(serialized.encode()))
+            )
+            if original - len(lines[at].encode()) >= over:
+                break
+    prompt = head + "\n".join(line for index, line in enumerate(lines) if index not in cut) + tail
+    if len(prompt.encode()) > MAX_PROMPT_BYTES:
+        raise RunnerFailure("intake_too_large")
+    return prompt
+
+
 def assemble_intake(
     conn: sqlite3.Connection,
     run: RuntimeRun,
     output_dir: Path,
     profile: ExecutionProfile | None = None,
 ) -> RuntimeRun:
-    from app.reason.codex_runner import MAX_PROMPT_BYTES
-
-    if Path(run.intake_path).stat().st_size > MAX_PROMPT_BYTES:
+    if Path(run.intake_path).stat().st_size > MAX_SOURCE_INTAKE_BYTES:
         raise ValueError("intake_too_large")
     original = Path(run.intake_path).read_bytes()
     if hashlib.sha256(original).hexdigest() != run.intake_sha256:
@@ -361,7 +443,7 @@ def assemble_intake(
             )
     sections.extend(
         [
-            "# Prior authored context for current holdings",
+            _PRIOR_CONTEXT,
             json.dumps(prior_context, sort_keys=True),
             "These are prior decision records, not a new thesis-health "
             "verdict. Reevaluate their conditions using the supplied evidence.",
@@ -402,9 +484,9 @@ def assemble_intake(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / ("intake_" + uuid4().hex + ".md")
-    payload = "\n\n".join(sections).encode("utf-8")
-    if len(payload) > MAX_PROMPT_BYTES - 4000:
-        raise ValueError("intake_too_large")
+    # The worker budgets the actual prompt, contract and account facts included, before each
+    # authoring pass; here the intake only has to fit on its own.
+    payload = fit_prompt("", "\n\n".join(sections), "").encode("utf-8")
     path.write_bytes(payload)
     prepared = run.model_copy(
         update={

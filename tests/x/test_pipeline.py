@@ -1,6 +1,8 @@
 import json
 import sqlite3
 import subprocess
+from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -8,7 +10,7 @@ import pytest
 
 from app.storage.database import connect
 from app.x.accounts import Account, upsert_account
-from app.x.client import FetchResult
+from app.x.client import FetchResult, XApiQuotaError
 from app.x.pipeline import (
     cycle,
     download_media,
@@ -23,6 +25,7 @@ from app.x.posts import (
     MediaItem,
     XPost,
     insert_new_posts,
+    reads_remaining,
     record_post_reads,
     set_post_reads,
 )
@@ -413,8 +416,7 @@ def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
         (datetime.now(UTC).isoformat(), datetime.now(UTC).isoformat()),
     )
     conn.execute(
-        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('2', ?)",
-        ((datetime.now(UTC) - timedelta(days=1)).isoformat(),),
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('2', '2026-07-19T15:00:00+00:00')"
     )
     conn.commit()
     store_note(conn, date(2026, 7, 20), "morning", "judge", "first")
@@ -672,4 +674,595 @@ def test_cycle_sweeps_unrouted_posts_across_consecutive_exported_runs(tmp_path: 
         for line in (out / "batch_001.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert exported_ids == ["afternoon_post", "midday_post"]
+    conn.close()
+
+
+def test_a_quota_refusal_mid_fetch_exports_what_was_fetched_and_warns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "quota.db")
+
+    def partial(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("1", "fetched before the cap")])
+        record_post_reads(target, 2)
+        raise XApiQuotaError(402, "UsageCapExceeded")
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", partial)
+
+    assert conn.execute("SELECT posts_fetched, posts_exported, status FROM x_runs").fetchone() == (
+        1,
+        1,
+        "exported",
+    )
+    assert "budget warning: X API returned HTTP 402" in capsys.readouterr().out
+    conn.close()
+
+
+def test_a_quota_refusal_before_any_post_records_the_run_failed_without_a_digest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "empty-quota.db")
+
+    def immediate_refusal(target: sqlite3.Connection) -> None:
+        raise XApiQuotaError(429, "TooManyRequests")
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", immediate_refusal)
+
+    assert conn.execute("SELECT posts_fetched, posts_exported, status FROM x_runs").fetchone() == (
+        0,
+        0,
+        "failed",
+    )
+    assert "budget warning: X API returned HTTP 429" in capsys.readouterr().out
+    conn.close()
+
+
+def test_cycle_resumes_a_started_run_the_task_scheduler_killed(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "stale.db")
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at) VALUES ('2026-07-20-morning', 'morning', ?)",
+        ((datetime.now(UTC) - timedelta(minutes=46)).isoformat(),),
+    )
+    conn.commit()
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
+
+    assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "exported"
+    conn.close()
+
+
+def test_cycle_still_crashes_for_a_started_run_that_is_plausibly_alive(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "fresh.db")
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at) VALUES ('2026-07-20-morning', 'morning', ?)",
+        ((datetime.now(UTC) - timedelta(minutes=20)).isoformat(),),
+    )
+    conn.commit()
+
+    with pytest.raises(RuntimeError, match="stuck"):
+        cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
+    conn.close()
+
+
+def test_digests_carry_only_recently_queued_articles(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "articles.db")
+    insert_new_posts(conn, [_post("fresh", "fresh link"), _post("week", "week link")])
+    insert_new_posts(conn, [_post("old", "old link"), _post("later", "later link")])
+    conn.executemany(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
+        [
+            ("later", "2026-07-21T15:00:00+00:00"),
+            ("fresh", "2026-07-19T15:00:00+00:00"),
+            ("week", "2026-07-15T15:00:00+00:00"),
+            ("old", "2026-07-01T15:00:00+00:00"),
+        ],
+    )
+    conn.commit()
+
+    daily = render_digest(conn, date(2026, 7, 20), tmp_path / "daily.md")
+    weekly = render_weekly(conn, date(2026, 7, 20), tmp_path / "weekly.md")
+
+    daily_queue = daily.split("## Article queue")[1].split("## Synthesis")[0]
+    weekly_queue = weekly.split("## Article queue")[1].split("## Synthesis")[0]
+    assert "status/fresh" in daily_queue
+    assert "status/week" not in daily_queue and "status/old" not in daily_queue
+    assert "status/fresh" in weekly_queue and "status/week" in weekly_queue
+    assert "status/old" not in weekly_queue
+    assert "status/later" not in daily_queue and "status/later" not in weekly_queue
+    conn.close()
+
+
+def test_cycle_expires_articles_left_pending_for_two_weeks(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "expiry.db")
+    now = datetime.now(UTC)
+    conn.executemany(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
+        [
+            ("stale", (now - timedelta(days=15)).isoformat()),
+            ("recent", (now - timedelta(days=2)).isoformat()),
+        ],
+    )
+    conn.commit()
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
+
+    assert conn.execute(
+        "SELECT post_id, status FROM x_article_queue ORDER BY post_id"
+    ).fetchall() == [("recent", "pending"), ("stale", "expired")]
+    conn.close()
+
+
+def test_a_resumed_digester_run_counts_as_in_flight_and_keeps_its_earlier_posts(
+    tmp_path: Path,
+) -> None:
+    from app.reason.run import _completed_digest_runs
+
+    conn = connect(tmp_path / "resumed.db")
+    killed_at = datetime.now(UTC) - timedelta(minutes=50)
+    insert_new_posts(conn, [_post("early", "fetched before the kill", fetched_at=killed_at)])
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at) VALUES ('2026-07-20-morning', 'morning', ?)",
+        ((killed_at - timedelta(minutes=1)).isoformat(),),
+    )
+    conn.commit()
+    seen: list[str] = []
+
+    def fetch(target: sqlite3.Connection) -> None:
+        try:
+            _completed_digest_runs(
+                target, date(2026, 7, 20), tmp_path / "2026-07-20.md", allow_missing_digest=True
+            )
+        except ValueError as error:
+            seen.append(str(error))
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", fetch)
+
+    assert seen and "aren't complete" in seen[0]
+    assert conn.execute("SELECT posts_fetched, status FROM x_runs").fetchone() == (1, "exported")
+    conn.close()
+
+
+def test_a_standalone_fetch_stops_cleanly_on_a_quota_refusal_and_keeps_what_it_fetched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from functools import partial
+
+    from app.x import run as x_run
+
+    database = tmp_path / "standalone.db"
+    with closing(connect(database)) as setup:
+        upsert_account(setup, Account(handle="core", user_id="1", tier="core"))
+        upsert_account(setup, Account(handle="scan", user_id="2", tier="scan"))
+
+    def fetch(
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
+    ) -> FetchResult:
+        if handle == "scan":
+            raise XApiQuotaError(402, "UsageCapExceeded")
+        return FetchResult([_post("kept", "fetched before the cap", handle=handle)], 1)
+
+    monkeypatch.setattr(
+        x_run, "_cmd_fetch", partial(x_run._cmd_fetch, resolve_ids=lambda _: {}, fetch_posts=fetch)
+    )
+    monkeypatch.setattr(sys, "argv", ["x", "--db", str(database), "fetch"])
+
+    x_run.main()
+
+    assert "budget warning: X API returned HTTP 402" in capsys.readouterr().out
+    with closing(connect(database)) as conn:
+        assert conn.execute("SELECT post_id FROM x_posts").fetchall() == [("kept",)]
+
+
+def test_a_cycle_started_while_another_holds_the_x_lock_exits_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from typing import cast
+
+    database = tmp_path / "race.db"
+    with closing(connect(database)) as setup:
+        setup.execute(
+            "INSERT INTO x_runs (run_id, slot, started_at) VALUES (?, 'morning', ?)",
+            ("2026-07-20-morning", (datetime.now(UTC) - timedelta(minutes=50)).isoformat()),
+        )
+        setup.commit()
+    fetches: list[str] = []
+
+    class InterleavedConnection:
+        """Starts worker B's cycle right after worker A has read the run."""
+
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self.inner = inner
+            self.interleaved = False
+
+        def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+            cursor = self.inner.execute(sql, *args)  # type: ignore[arg-type]
+            if "FROM x_runs WHERE run_id = ?" in " ".join(sql.split()) and not self.interleaved:
+                self.interleaved = True
+                rows = cursor.fetchall()
+                with closing(connect(database)) as other:
+                    cycle(
+                        other,
+                        "morning",
+                        date(2026, 7, 20),
+                        tmp_path / "b",
+                        lambda _: fetches.append("b"),
+                    )
+                return cast(sqlite3.Cursor, _Rows(rows))
+            return cursor
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self.inner, name)
+
+    class _Rows:
+        def __init__(self, rows: list[object]) -> None:
+            self.rows = rows
+
+        def fetchone(self) -> object:
+            return self.rows[0] if self.rows else None
+
+    with closing(connect(database)) as conn:
+        worker_a = cast(sqlite3.Connection, InterleavedConnection(conn))
+        cycle(worker_a, "morning", date(2026, 7, 20), tmp_path / "a", lambda _: fetches.append("a"))
+
+        assert fetches == ["a"]
+        assert "another X cycle is running" in capsys.readouterr().out
+        assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
+        assert not (tmp_path / "b").exists()
+
+
+def _stale_morning(conn: sqlite3.Connection) -> str:
+    started = (datetime.now(UTC) - timedelta(minutes=50)).isoformat()
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, activity_at) "
+        "VALUES ('2026-07-20-morning', 'morning', ?, ?)",
+        (started, started),
+    )
+    conn.commit()
+    return started
+
+
+def test_a_later_slot_cannot_start_while_a_stale_run_recovers_and_runs_after_it(
+    tmp_path: Path,
+) -> None:
+    from app.reason.run import _completed_digest_runs
+
+    database = tmp_path / "overlap.db"
+    with closing(connect(database)) as setup:
+        _stale_morning(setup)
+
+    def midday_fetch(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("mid", "midday evidence")])
+
+    def morning_fetch(target: sqlite3.Connection) -> None:
+        with closing(connect(database)) as other:
+            cycle(other, "midday", date(2026, 7, 20), tmp_path / "midday", midday_fetch)
+        insert_new_posts(target, [_post("late", "fetched while midday was refused")])
+
+    with closing(connect(database)) as conn:
+        cycle(conn, "morning", date(2026, 7, 20), tmp_path / "morning", morning_fetch)
+
+        assert conn.execute("SELECT run_id, status FROM x_runs").fetchall() == [
+            ("2026-07-20-morning", "exported")
+        ]
+        assert '"post_id": "late"' in (tmp_path / "morning" / "batch_001.jsonl").read_text(
+            encoding="utf-8"
+        )
+
+        conn.execute("UPDATE x_runs SET status='digested'")
+        conn.commit()
+        cycle(conn, "midday", date(2026, 7, 20), tmp_path / "midday", midday_fetch)
+        conn.execute("UPDATE x_runs SET status='digested' WHERE run_id='2026-07-20-midday'")
+        conn.commit()
+        digest = tmp_path / "2026-07-20.md"
+        digest.write_text("# digest\n", encoding="utf-8")
+        assert sorted(_completed_digest_runs(conn, date(2026, 7, 20), digest)) == [
+            "2026-07-20-midday",
+            "2026-07-20-morning",
+        ]
+
+
+def test_the_x_lock_frees_when_its_holder_is_killed_and_blocks_writers_while_held(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from app.x.pipeline import x_lock_path
+
+    database = tmp_path / "lock.db"
+    with closing(connect(database)) as setup:
+        setup.execute(
+            "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('stale', ?)",
+            ((datetime.now(UTC) - timedelta(days=20)).isoformat(),),
+        )
+        setup.commit()
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; from pathlib import Path; "
+            "from app.broker.valuation import exclusive\n"
+            "with exclusive(Path(sys.argv[1])) as held:\n"
+            "    print(held, flush=True); time.sleep(120)",
+            str(x_lock_path(database)),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "True"
+        with closing(connect(database)) as conn:
+            cycle(conn, "morning", date(2026, 7, 20), tmp_path / "held", lambda _: None)
+            assert "another X cycle is running" in capsys.readouterr().out
+            assert conn.execute("SELECT COUNT(*) FROM x_runs").fetchone()[0] == 0
+            assert conn.execute("SELECT status FROM x_article_queue").fetchone() == ("pending",)
+    finally:
+        holder.kill()
+        holder.wait()
+        assert holder.stdout is not None
+        holder.stdout.close()
+
+    with closing(connect(database)) as conn:
+        cycle(conn, "morning", date(2026, 7, 20), tmp_path / "freed", lambda _: None)
+        assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
+
+
+def test_recovery_leaves_another_run_s_batches_in_a_shared_directory_alone(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "shared.db")
+    _stale_morning(conn)
+    conn.execute(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('old', ?)",
+        ((datetime.now(UTC) - timedelta(days=20)).isoformat(),),
+    )
+    conn.commit()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "batch_001.jsonl").write_text('{"post_id": "owner"}\n', encoding="utf-8")
+    (shared / ".x-run").write_text("2026-07-19-close", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="another run"):
+        cycle(conn, "morning", date(2026, 7, 20), shared, lambda _: None)
+
+    assert (shared / "batch_001.jsonl").read_text(encoding="utf-8") == '{"post_id": "owner"}\n'
+    assert conn.execute("SELECT status FROM x_runs").fetchone() == ("started",)
+    assert conn.execute("SELECT status FROM x_article_queue").fetchone() == ("pending",)
+    conn.close()
+
+
+def test_a_run_of_the_same_name_from_another_database_leaves_a_shared_export_alone(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+
+    def fetch_one(post_id: str) -> Callable[[sqlite3.Connection], None]:
+        def fetch(target: sqlite3.Connection) -> None:
+            insert_new_posts(target, [_post(post_id, f"post {post_id}")])
+
+        return fetch
+
+    with closing(connect(tmp_path / "first.db")) as first:
+        cycle(first, "morning", date(2026, 7, 20), shared, fetch_one("db1"))
+    with closing(connect(tmp_path / "second.db")) as second:
+        _stale_morning(second)
+        with pytest.raises(ValueError, match="another run"):
+            cycle(second, "morning", date(2026, 7, 20), shared, fetch_one("db2"))
+
+    assert '"post_id": "db1"' in (shared / "batch_001.jsonl").read_text(encoding="utf-8")
+
+
+def test_a_stale_run_is_not_resumed_once_a_later_slot_has_routed_its_own_articles(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "intervening.db")
+    _stale_morning(conn)
+
+    def midday_fetch(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("link", "https://example.com/a")])
+
+    cycle(conn, "midday", date(2026, 7, 20), tmp_path / "midday", midday_fetch)
+    fetches: list[str] = []
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "morning", lambda _: fetches.append("x"))
+
+    assert fetches == []
+    assert conn.execute(
+        "SELECT status FROM x_runs WHERE run_id='2026-07-20-morning'"
+    ).fetchone() == ("failed",)
+    conn.close()
+
+
+def test_a_resumed_run_refused_by_x_before_any_new_post_is_failed_not_exported(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "resumed-quota.db")
+    _stale_morning(conn)
+    insert_new_posts(conn, [_post("routed", "already decided")])
+    conn.execute(
+        "INSERT INTO x_route_decisions (post_id, run_id, route, predictor, decided_at) "
+        "VALUES ('routed', '2026-07-20-morning', 'skip', 'judge', ?)",
+        (datetime.now(UTC).isoformat(),),
+    )
+    conn.commit()
+
+    def refused(target: sqlite3.Connection) -> None:
+        raise XApiQuotaError(402, "UsageCapExceeded")
+
+    cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", refused)
+
+    assert conn.execute("SELECT posts_fetched, status FROM x_runs").fetchone() == (0, "failed")
+    conn.close()
+
+
+def test_a_stale_run_interrupted_mid_export_recovers_into_its_own_directory(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "interrupted.db")
+    _stale_morning(conn)
+    out = tmp_path / "2026-07-20-morning"
+    out.mkdir()
+    (out / ".x-run").write_text(
+        f"2026-07-20-morning\n{(tmp_path / 'interrupted.db').resolve()}", encoding="utf-8"
+    )
+    (out / "batch_001.jsonl").write_text('{"post_id": "partial"}\n', encoding="utf-8")
+
+    def recovery_fetch(target: sqlite3.Connection) -> None:
+        insert_new_posts(target, [_post("fresh", "fetched on recovery")])
+
+    cycle(conn, "morning", date(2026, 7, 20), out, recovery_fetch)
+
+    assert conn.execute("SELECT status FROM x_runs").fetchone() == ("exported",)
+    exported = (out / "batch_001.jsonl").read_text(encoding="utf-8")
+    assert '"post_id": "fresh"' in exported and "partial" not in exported
+    conn.close()
+
+
+def test_a_standalone_fetch_stands_aside_without_writing_while_an_x_cycle_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from functools import partial
+
+    from app.broker.valuation import exclusive
+    from app.x import run as x_run
+    from app.x.pipeline import x_lock_path
+
+    database = tmp_path / "standalone-lock.db"
+    with closing(connect(database)) as setup:
+        upsert_account(setup, Account(handle="core", user_id="1", tier="core"))
+    fetched: list[str] = []
+
+    def fetch(
+        user_id: str,
+        handle: str,
+        since_id: str | None,
+        start_time: datetime | None,
+        exclude_replies: bool = False,
+    ) -> FetchResult:
+        fetched.append(handle)
+        return FetchResult([_post("p", "post", handle=handle)], 1)
+
+    monkeypatch.setattr(
+        x_run, "_cmd_fetch", partial(x_run._cmd_fetch, resolve_ids=lambda _: {}, fetch_posts=fetch)
+    )
+    monkeypatch.setattr(sys, "argv", ["x", "--db", str(database), "fetch"])
+
+    with exclusive(x_lock_path(database)) as held:
+        assert held
+        x_run.main()
+
+    assert fetched == []
+    assert "another X cycle is running" in capsys.readouterr().out
+
+
+def _routed_headline(conn: sqlite3.Connection, run_id: str, post_id: str, tmp_path: Path) -> None:
+    insert_new_posts(conn, [_post(post_id, f"headline {post_id}")])
+    if conn.execute("SELECT 1 FROM x_runs WHERE run_id=?", (run_id,)).fetchone() is None:
+        _run(conn, run_id)
+    route_predictions(
+        conn,
+        run_id,
+        "judge",
+        _prediction_file(
+            tmp_path / f"{post_id}.jsonl",
+            [
+                {
+                    "post_id": post_id,
+                    "prediction": "significant",
+                    "rank": "headline",
+                    "reason": "new",
+                    "tickers": ["NVDA"],
+                }
+            ],
+        ),
+    )
+
+
+def test_a_route_or_render_during_another_render_waits_and_never_publishes_an_older_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.x import pipeline
+
+    database = tmp_path / "publish.db"
+    digest = tmp_path / "2026-07-20.md"
+    with closing(connect(database)) as setup:
+        _routed_headline(setup, "2026-07-20-morning", "101", tmp_path)
+        insert_new_posts(setup, [_post("102", "headline 102")])
+        _run(setup, "2026-07-20-midday")
+    monkeypatch.setattr(pipeline, "X_LOCK_WAIT_SECONDS", 0.2)
+    reads = reads_remaining
+    interleaved: list[str] = []
+
+    def midday_publishes_mid_render(conn: sqlite3.Connection, month: str | None = None) -> int:
+        if not interleaved:
+            interleaved.append("midday")
+            with closing(connect(database)) as other:
+                with pytest.raises(RuntimeError, match="X lock"):
+                    _routed_headline(other, "2026-07-20-midday", "102", tmp_path)
+                with pytest.raises(RuntimeError, match="X lock"):
+                    render_digest(other, date(2026, 7, 20), digest)
+        return reads(conn) if month is None else reads(conn, month)
+
+    monkeypatch.setattr("app.x.pipeline.reads_remaining", midday_publishes_mid_render)
+    with closing(connect(database)) as conn:
+        render_digest(conn, date(2026, 7, 20), digest)
+        monkeypatch.setattr("app.x.pipeline.reads_remaining", reads)
+
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "digested",
+            "2026-07-20-midday": "exported",
+        }
+        _routed_headline(conn, "2026-07-20-midday", "102", tmp_path)
+        render_digest(conn, date(2026, 7, 20), digest)
+
+    text = digest.read_text(encoding="utf-8")
+    assert "status/101" in text and "status/102" in text
+
+
+def test_a_render_marks_digested_only_the_runs_whose_evidence_it_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "exact.db"
+    digest = tmp_path / "2026-07-20.md"
+    with closing(connect(database)) as setup:
+        _routed_headline(setup, "2026-07-20-morning", "101", tmp_path)
+        _run(setup, "2026-07-20-midday")
+    import os
+
+    replace = os.replace
+
+    def routed_behind_the_lock(source: str, target: str) -> None:
+        replace(source, target)
+        with closing(connect(database)) as other:
+            other.execute("UPDATE x_runs SET status='routed' WHERE run_id='2026-07-20-midday'")
+            other.commit()
+
+    monkeypatch.setattr("app.x.pipeline.os.replace", routed_behind_the_lock)
+    with closing(connect(database)) as conn:
+        render_digest(conn, date(2026, 7, 20), digest)
+
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "digested",
+            "2026-07-20-midday": "routed",
+        }
+
+
+def test_verify_re_renders_a_digested_run_whose_evidence_the_digest_file_lacks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "verify.db")
+    _routed_headline(conn, "2026-07-20-morning", "101", tmp_path)
+    render_digest(conn, date(2026, 7, 20), tmp_path / "2026-07-20.md")
+    (tmp_path / "2026-07-20.md").write_text("# X digest: 2026-07-20\n", encoding="utf-8")
+
+    _cmd_verify(conn, "morning", date(2026, 7, 20), str(tmp_path))
+
+    assert "status/101" in (tmp_path / "2026-07-20.md").read_text(encoding="utf-8")
+    assert "re-rendered" in capsys.readouterr().out
     conn.close()

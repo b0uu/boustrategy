@@ -26,7 +26,7 @@ from app.reason.codex_runner import (
     run_codex,
 )
 from app.reason.run import LIVE_SNAPSHOT_MAX_AGE, STALE_SELL_MAX_AGE, submit_decision
-from app.reason.runtime_prepare import live_readiness
+from app.reason.runtime_prepare import fit_prompt, live_readiness
 from app.schemas.decision_record import Decision, InvestmentDecisionRecord
 from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
 from app.schemas.order_intent import ExecutionMode
@@ -912,6 +912,8 @@ def execute_attempt(
     log_root: Path,
     profile: ExecutionProfile | None = None,
     retry: bool = False,
+    enforce_grace: bool = False,
+    automatic_retry: bool = False,
     runner: Callable[..., AuthoredOutput] = run_codex,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     timeout_seconds: float = 1800,
@@ -923,7 +925,16 @@ def execute_attempt(
         hunt_minimum if hunt_minimum is not None else HUNT_MINIMUM if runner is run_codex else 0
     )
     started = time.monotonic()
-    attempt = claim(conn, run_id, model, clock(), retry=retry)
+    attempt = claim(
+        conn,
+        run_id,
+        model,
+        clock(),
+        retry=retry,
+        enforce_grace=enforce_grace,
+        automatic_retry=automatic_retry,
+        clock=clock,
+    )
     run = get_run(conn, run_id)
     try:
         crisis = run.mode == "live" and bool(
@@ -1001,7 +1012,7 @@ def execute_attempt(
                 "\nThe account refresh failed, so account facts may be up to 30 minutes old. Only "
                 "SELL and TRIM records will be submitted from this review."
             )
-        prompt = (
+        head = (
             _AUTHORING_CONTRACT
             + "\nDecision namespace: "
             + namespace
@@ -1013,15 +1024,14 @@ def execute_attempt(
             + "\nPrepared reasoning run: "
             + (run.reasoning_run_id or "null")
             + "\nINTAKE\n"
-            + intake.decode("utf-8")
         )
-        if starting_facts:
-            prompt += (
-                "\nCurrent account facts supersede older portfolio observations:\n"
-                + json.dumps(starting_facts)
-            )
-        if len(prompt.encode()) > MAX_PROMPT_BYTES:
-            raise RunnerFailure("intake_too_large")
+        facts = (
+            "\nCurrent account facts supersede older portfolio observations:\n"
+            + json.dumps(starting_facts)
+            if starting_facts
+            else ""
+        )
+        prompt = fit_prompt(head, intake.decode("utf-8"), facts)
         heartbeat(conn, attempt.attempt_id, attempt.fence, clock(), stage="authoring")
         attempt_log = log_root / attempt.attempt_id
 
@@ -1060,10 +1070,13 @@ def execute_attempt(
                 "rather than replacing it."
             )
             previous = "\nYOUR PREVIOUS ANSWER:\n" + result.model_dump_json()
-            if len((prompt + correction + previous).encode()) > MAX_PROMPT_BYTES:
-                previous = ""
+            amended = prompt + correction + previous
+            # The previous answer goes first; past that the intake itself is cut to make room
+            # for the correction, so a second pass is never lost to the prompt limit.
+            if len(amended.encode()) > MAX_PROMPT_BYTES:
+                amended = fit_prompt(head, intake.decode("utf-8"), facts + correction)
             first_result, first_shortfall, first_gaps = result, shortfall, gaps
-            result = author(prompt + correction + previous, second_log, remaining)
+            result = author(amended, second_log, remaining)
             retry_activity = research_activity(second_log)
             # The retry amends the first answer, so pages either session opened count toward it.
             activity = {key: activity[key] + retry_activity[key] for key in activity}
@@ -1512,7 +1525,7 @@ def execute_attempt(
             "runner_canceled": ("canceled", "operator_canceled"),
             "runner_failed": ("failed", "runner_failed"),
             "subprocess_pipe_cleanup_failed": ("failed", "subprocess_pipe_cleanup_failed"),
-            "log_write_failed": ("failed", "runner_failed"),
+            "log_write_failed": ("failed", "log_write_failed"),
             "output_too_large": ("failed", "invalid_output"),
             "insufficient_research": ("failed", "insufficient_research"),
             "invalid_output": ("failed", "invalid_output"),

@@ -8,12 +8,22 @@ from app.events.store import upcoming_events
 from app.paper.broker import cash_balance
 from app.paper.context import _latest_close, portfolio_context
 from app.prices.cache import get_daily_prices
+from app.reason.codex_runner import MAX_PROMPT_BYTES
 from app.storage.short_watchlist import short_removal_status, short_watchlist_history
 from app.storage.watchlist import open_watchlist_entries
-from app.x.calendar import completed_through
+from app.x.calendar import (
+    COVERAGE_START,
+    CalendarCoverageError,
+    completed_through,
+    previous_session,
+)
 
 _DAILY_DIGEST = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 _RULES_BANNER = "RULES NOT YET SIGNED OFF"
+# A source intake may run past the prompt limit: its digest posts, headline triggers and prior
+# records are cut to fit when the authoring prompt is assembled. Past this bound it is read as
+# broken input rather than trimmed.
+MAX_SOURCE_INTAKE_BYTES = 2 * MAX_PROMPT_BYTES
 
 
 def _digest_sections(path: Path, sections: tuple[str, ...]) -> list[str]:
@@ -41,6 +51,7 @@ def build_intake(
     *,
     rules_signed_off: bool = True,
     live: bool = False,
+    digest_banner: str | None = None,
 ) -> Path:
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -142,6 +153,8 @@ def build_intake(
     )
 
     lines = ["# Reasoning intake bundle", "", f"As of: {on_date.isoformat()}", ""]
+    if digest_banner:
+        lines.extend([f"> **{digest_banner}**", ""])
     lines.extend(["## Regime", ""])
     if not rules_signed_off:
         lines.extend([f"> **{_RULES_BANNER}**", ""])
@@ -156,32 +169,57 @@ def build_intake(
                 f"- Components: `{json.dumps(json.loads(regime[4]), sort_keys=True)}`",
             ]
         )
-    lines.extend(["", "## Pending triggers", ""])
-    lines.extend(
-        f"- `{item['trigger_id']}`: {item['trigger_type']} / {item['subject']} / "
-        f"{json.dumps(item['details'], sort_keys=True)}"
-        for item in triggers
-    )
-    if not triggers:
-        lines.append("None.")
-    lines.extend(["", "## Recent daily digests", ""])
     # The latest day comes whole, notable and context posts and the digester's synthesis
     # included, since a review can build or reject a thesis on any of them. Earlier days keep
     # only their headlines.
+    digest_lines: list[str] = []
     for index, path in enumerate(digest_paths):
-        lines.append(f"### `{path.as_posix()}`")
+        digest_lines.append(f"### `{path.as_posix()}`")
         sections = _digest_sections(
             path,
             ("Actionable", "Notable", "Context", "Synthesis") if index == 0 else ("Actionable",),
         )
-        lines.extend(
-            sections
-            if any(line.startswith(("- ", "* ")) for line in sections)
-            else ["- No ACTIONABLE headline items."]
-        )
-        lines.append("")
+        if not any(line.startswith(("- ", "* ")) for line in sections):
+            # A day without posts can still carry the digester's synthesis.
+            written = any(line and not line.startswith("#### ") for line in sections)
+            sections = ["- No ACTIONABLE headline items.", *(sections if written else [])]
+        digest_lines.extend(sections)
+        digest_lines.append("")
     if not digest_paths:
+        digest_lines.append("None.")
+    # A headline trigger repeats a post the digests below already print, and one from before
+    # the last two sessions is no longer news; both stay pending, just out of the prompt.
+    printed = "\n".join(digest_lines)
+    # The calendar starts on COVERAGE_START, so in its first sessions "two sessions back" is
+    # everything it covers.
+    try:
+        recent_from = previous_session(previous_session(on_date)).isoformat()
+    except CalendarCoverageError:
+        recent_from = COVERAGE_START.isoformat()
+    shown = [
+        item
+        for item in triggers
+        if item["trigger_type"] != "digest_headline"
+        or (
+            item["fired_at"][:10] >= recent_from
+            and not (item["details"].get("url") and item["details"]["url"] in printed)
+        )
+    ]
+    lines.extend(["", "## Pending triggers", ""])
+    lines.extend(
+        f"- `{item['trigger_id']}`: {item['trigger_type']} / {item['subject']} / "
+        f"{json.dumps(item['details'], sort_keys=True)}"
+        for item in shown
+    )
+    if not triggers:
         lines.append("None.")
+    if len(shown) < len(triggers):
+        lines.append(
+            f"Left out: {len(triggers) - len(shown)} digest headline triggers already printed in "
+            "the digests below or older than two sessions."
+        )
+    lines.extend(["", "## Recent daily digests", ""])
+    lines.extend(digest_lines)
     # Nothing resolves queued articles, so the queue only grows; a review sees those queued over
     # the days its digests cover, as older links are no longer news.
     since = digest_paths[-1].stem if digest_paths else on_date.isoformat()
@@ -301,7 +339,7 @@ def build_intake(
     )
     bundle_path = output / ("shared_bundle.md" if live else "bundle.md")
     bundle_text = "\n".join(lines).rstrip() + "\n"
-    if len(bundle_text.encode("utf-8")) > 512_000:
+    if len(bundle_text.encode("utf-8")) > MAX_SOURCE_INTAKE_BYTES:
         raise ValueError("intake_too_large")
     bundle_path.write_text(bundle_text, encoding="utf-8")
     return bundle_path
