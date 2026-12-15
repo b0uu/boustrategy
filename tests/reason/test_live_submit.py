@@ -370,7 +370,6 @@ def test_complete_live_real_parser_does_not_require_date_and_closes_connection(
         opened[0].execute("SELECT 1")
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_second_buy_sees_the_first_as_pending_without_breaking_the_snapshot_binding() -> None:
     conn = connect(":memory:")
     _prepare_live_boundary(conn, captured_at=SUBMITTED_AT - timedelta(minutes=1))

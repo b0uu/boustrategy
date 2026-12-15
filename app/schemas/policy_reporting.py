@@ -27,6 +27,19 @@ class PortfolioInputs(PolicyModel):
     # Open watchlist tickers mapped to the entry bound of their latest statement. None means the
     # caller supplied no watchlist facts; a None value means that entry carries no upper bound.
     watchlist_entries: dict[str, float | None] | None = None
+    # Capacity already spoken for but not yet in the bound snapshot, kept apart from the observed
+    # facts above so the snapshot binding still checks those exactly. Other tickers with a
+    # same-session buy order still open that the snapshot doesn't hold yet:
+    pending_buy_tickers: list[str] = Field(default_factory=list)
+    # Of the snapshot's holdings, those an open buy among them is paired to sell outright: each
+    # earlier swap's slot is already on its way out.
+    pending_freed_holdings: int = Field(default=0, ge=0)
+    # The weight those open buys and adds will add, by primary theme:
+    pending_primary_theme_weights: dict[str, float] = Field(default_factory=dict)
+    # The weight a same-review swap sale frees, by the theme of the holding it sells:
+    swap_sold_theme_weights: dict[str, float] = Field(default_factory=dict)
+    # Tickers the snapshot holds; None means the caller supplied no holdings list.
+    held_tickers: list[str] | None = None
 
 
 class PolicyInputIdentity(PolicyModel):

@@ -1273,9 +1273,9 @@ def execute_attempt(
             for decision in result.decisions
             if decision.decision in {Decision.SELL, Decision.TRIM}
         }
-        # A swap's buy goes before its sale: a sale whose buy policy rejects would sell for
-        # nothing, so it's submitted only once one of the buys it funds is accepted, unless the
-        # holding must go anyway. Other sales go first, as exits shouldn't wait on anything.
+        # A swap's buy goes just before its sale: a sale whose buy policy rejects would sell for
+        # nothing, so it's submitted only once the buy it funds is accepted, unless the holding
+        # must go anyway. Other sales go first, as exits shouldn't wait on anything.
         funding = {
             decision.ticker: sales[swaps[decision.ticker]]
             for decision in result.decisions
@@ -1296,14 +1296,16 @@ def execute_attempt(
             )
             for draft in sorted(
                 result.decisions,
+                # Each funded buy is followed by its own sale, so a later buy in the review sees
+                # that sale's order and the slot it frees.
                 key=lambda decision: (
-                    0
+                    (0, "", 0)
                     if decision.ticker in sales and decision not in paired_sales
-                    else 1
+                    else (1, decision.ticker, 0)
                     if decision.ticker in funding
-                    else 2
+                    else (1, next(buy for buy, sale in funding.items() if sale == decision), 1)
                     if decision in paired_sales
-                    else 3
+                    else (2, "", 0)
                 ),
             )
         ]

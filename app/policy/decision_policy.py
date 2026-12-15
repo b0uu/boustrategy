@@ -26,6 +26,7 @@ from app.x.calendar import NEW_YORK
 PortfolioContext = PortfolioInputs
 
 _EXPOSURE_INCREASING = {Decision.BUY, Decision.ADD}
+_EMERGENT_THEME = "emergent_theme"
 
 
 class PolicyResult(BaseModel):
@@ -183,20 +184,32 @@ def evaluate_decision_policy(
         missing=portfolio is None,
     )
     holdings = (
-        portfolio.holdings_count - portfolio.holding_freed_by_same_review_sale
+        portfolio.holdings_count
+        + len(set(portfolio.pending_buy_tickers) - {record.ticker})
+        - portfolio.pending_freed_holdings
+        - portfolio.holding_freed_by_same_review_sale
         if portfolio
         else None
     )
+    unheld_add = (
+        record.decision == Decision.ADD
+        and portfolio is not None
+        and portfolio.held_tickers is not None
+        and record.ticker not in portfolio.held_tickers
+    )
     check(
         "max_holdings_reached",
-        applicable=record.decision == Decision.BUY,
+        applicable=record.decision == Decision.BUY or unheld_add,
         observed=holdings,
         passed=holdings is not None and holdings < MAX_HOLDINGS,
         missing=portfolio is None,
     )
     # Context maps the complete other-position theme weights; absent themes have zero exposure.
+    theme = record.primary_theme_id or ""
     theme_weight = (
-        portfolio.primary_theme_weights.get(record.primary_theme_id or "", 0.0)
+        portfolio.primary_theme_weights.get(theme, 0.0)
+        + portfolio.pending_primary_theme_weights.get(theme, 0.0)
+        - portfolio.swap_sold_theme_weights.get(theme, 0.0)
         + record.final_target_weight
         if portfolio
         else None
@@ -232,9 +245,10 @@ def evaluate_decision_policy(
     )
     check(
         "buy_or_add_in_crisis_requires_extraordinary_opportunity",
-        applicable=increasing and bool(portfolio and portfolio.crisis_mode),
+        applicable=increasing and (portfolio is None or portfolio.crisis_mode),
         observed=record.extraordinary_opportunity,
         passed=record.extraordinary_opportunity,
+        missing=portfolio is None,
     )
     fully_priced = record.realization_price_low
     has_upside = (
@@ -259,6 +273,13 @@ def evaluate_decision_policy(
         applicable=conditions is not None,
         observed=horizon,
         passed=horizon is not None and horizon <= MAX_SHORT_REVIEW_DAYS,
+    )
+    unvetted = [theme for theme in record.theme_ids if theme == _EMERGENT_THEME]
+    check(
+        "emergent_theme_not_vetted",
+        applicable=increasing,
+        observed=len(unvetted),
+        passed=not unvetted,
     )
     reasons = [item.rule_id for item in checks if item.result == "failed"]
     return PolicyResult(approved=not reasons, reasons=reasons, checks=checks)

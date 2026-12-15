@@ -1,7 +1,5 @@
 from datetime import UTC, datetime
 
-import pytest
-
 from app.policy.decision_policy import PortfolioContext, evaluate_decision_policy
 from app.schemas.decision_record import InvestmentDecisionRecord, RegimeState
 from tests.fixtures.decision_records import decision_record_with, valid_decision_record
@@ -563,7 +561,6 @@ def test_a_buy_in_crisis_mode_needs_the_extraordinary_flag():
     assert "buy_or_add_in_crisis_requires_extraordinary_opportunity" not in extraordinary.reasons
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_buys_already_pending_today_take_holding_slots():
     record = valid_decision_record()
 
@@ -578,7 +575,6 @@ def test_buys_already_pending_today_take_holding_slots():
     assert own_pending.approved
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_add_of_a_ticker_not_held_is_a_new_holding():
     record = decision_record_with(decision="ADD")
     others = [f"T{index}" for index in range(10)]
@@ -594,7 +590,6 @@ def test_an_add_of_a_ticker_not_held_is_a_new_holding():
     assert held.approved
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_theme_weight_counts_pending_buys_and_nets_out_a_same_theme_swap_sale():
     record = valid_decision_record()
     observed = {"ai_semiconductors": 0.40}
@@ -619,7 +614,6 @@ def test_theme_weight_counts_pending_buys_and_nets_out_a_same_theme_swap_sale():
     assert swapped.approved
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_unvetted_emergent_theme_cannot_raise_exposure_but_never_blocks_an_exit():
     buy = decision_record_with(theme_ids=["emergent_theme"], primary_theme_id="emergent_theme")
     tagged = decision_record_with(theme_ids=["ai_semiconductors", "emergent_theme"])
@@ -640,7 +634,6 @@ def test_an_unvetted_emergent_theme_cannot_raise_exposure_but_never_blocks_an_ex
     assert exit_result.approved
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_the_crisis_rule_reports_a_missing_portfolio_instead_of_skipping():
     result = evaluate_decision_policy(valid_decision_record())
 
@@ -677,7 +670,6 @@ def test_every_catalogued_rule_is_evaluated_and_every_evaluated_rule_is_catalogu
     assert {check.rule_id for check in result.checks} == set(RULES) == set(RULE_LABELS)
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_second_swap_at_the_holding_limit_counts_the_slot_the_first_swaps_sale_frees():
     record = valid_decision_record()
     # Ten held; AMD is pending, paired with an outright sale of a held line; this BUY's own sale
