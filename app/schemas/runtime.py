@@ -227,3 +227,5 @@ class RuntimeAttempt(RuntimeModel):
     # `stage` is overwritten with 'finished' on every terminal status, so the stage the attempt
     # was actually in when it failed is kept here; NULL on attempts that never failed.
     failed_stage: Literal["starting", "authoring", "validating", "submitting"] | None = None
+    # The effort the attempt asked the model for; NULL on attempts recorded before it was kept.
+    reasoning_effort: str | None = None

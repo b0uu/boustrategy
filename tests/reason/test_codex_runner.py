@@ -5,7 +5,13 @@ from time import perf_counter
 
 import pytest
 
-from app.reason.codex_runner import RunnerFailure, run_codex, strict_output_schema, validate_output
+from app.reason.codex_runner import (
+    RunnerFailure,
+    observed_model_from_events,
+    run_codex,
+    strict_output_schema,
+    validate_output,
+)
 
 
 def test_strict_schema_has_required_closed_objects_and_nullable_optional_fields() -> None:
@@ -75,6 +81,54 @@ def test_real_local_fake_process_exits_and_releases_inherited_pipes(
 def test_runner_rejects_an_unknown_reasoning_effort(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="reasoning effort"):
         run_codex("intake", model="m", log_dir=tmp_path, reasoning_effort="maximal")
+
+
+@pytest.mark.parametrize(
+    "effort", ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+)
+def test_runner_passes_every_effort_the_cli_supports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effort: str
+) -> None:
+    launched: list[list[str]] = []
+
+    def refuse(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        launched.append(argv)
+        raise OSError("launch refused in test")
+
+    monkeypatch.setattr("app.reason.codex_runner.subprocess.Popen", refuse)
+
+    with pytest.raises(OSError, match="launch refused"):
+        run_codex("intake", model="m", log_dir=tmp_path, reasoning_effort=effort)
+
+    argv = launched[0]
+    assert argv[argv.index(f"model_reasoning_effort={effort}") - 1] == "-c"
+
+
+def test_observed_model_comes_only_from_a_model_the_event_log_reports(tmp_path: Path) -> None:
+    reported, silent, malformed = tmp_path / "reported", tmp_path / "silent", tmp_path / "bad"
+    for folder in (reported, silent, malformed):
+        folder.mkdir()
+    (reported / "events.jsonl").write_text(
+        '{"type":"thread.started","thread_id":"t"}\n'
+        '{"type":"turn.started","model":"reported-model"}\n'
+        '{"type":"item.completed","model":"item-model","item":{"type":"agent_message"}}\n'
+        '{"type":"turn.completed","usage":{"output_tokens":3}}\n',
+        encoding="utf-8",
+    )
+    (silent / "events.jsonl").write_text(
+        '{"type":"thread.started","thread_id":"t"}\n'
+        '{"type":"turn.completed","usage":{"output_tokens":3}}\n',
+        encoding="utf-8",
+    )
+    (malformed / "events.jsonl").write_text(
+        '{broken\n[]\n{"type":"turn.started","model":""}\n{"type":"response","model":7}\n',
+        encoding="utf-8",
+    )
+
+    assert observed_model_from_events(reported) == "reported-model"
+    assert observed_model_from_events(silent) is None
+    assert observed_model_from_events(malformed) is None
+    assert observed_model_from_events(tmp_path / "missing") is None
 
 
 def test_runner_timeout_and_cancel_stop_real_local_process(

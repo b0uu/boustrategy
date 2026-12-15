@@ -11,6 +11,7 @@ $LogFile = Join-Path $LogDir "event-review-$(Get-Date -Format 'yyyy-MM-dd').log"
 $DiscordWebhookUrl = ""
 $CodexHome = Join-Path $HOME ".codex-boustrategy"
 $ReviewModel = "gpt-5.6-sol"
+$ReviewReasoningEffort = "xhigh"
 $CollectorModel = "gpt-5.6-luna"
 $Profile = "codex"
 if (Test-Path -LiteralPath $LocalConfigFile) {
@@ -18,6 +19,7 @@ if (Test-Path -LiteralPath $LocalConfigFile) {
     if ($LocalConfig.DiscordWebhookUrl) { $DiscordWebhookUrl = [string]$LocalConfig.DiscordWebhookUrl }
     if ($LocalConfig.CodexHome) { $CodexHome = [string]$LocalConfig.CodexHome }
     if ($LocalConfig.ReviewModel) { $ReviewModel = [string]$LocalConfig.ReviewModel }
+    if ($LocalConfig.ReviewReasoningEffort) { $ReviewReasoningEffort = [string]$LocalConfig.ReviewReasoningEffort }
     if ($LocalConfig.CollectorModel) { $CollectorModel = [string]$LocalConfig.CollectorModel }
     if ($LocalConfig.LiveProfile) { $Profile = [string]$LocalConfig.LiveProfile }
 }
@@ -26,7 +28,7 @@ Set-Location $RepoRoot
 $env:CODEX_HOME = $CodexHome
 $Output = @(
     & python -m app.reason.events --profile $Profile --model $ReviewModel `
-        --collector-model $CollectorModel 2>&1
+        --reasoning-effort $ReviewReasoningEffort --collector-model $CollectorModel 2>&1
 )
 $ExitCode = $LASTEXITCODE
 "=== $(Get-Date -Format 'HH:mm:ss') exit=$ExitCode ===" | Out-File -FilePath $LogFile -Append -Encoding utf8

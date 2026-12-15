@@ -115,7 +115,8 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> RuntimeRun:
 
 def get_attempt(conn: sqlite3.Connection, attempt_id: str) -> RuntimeAttempt:
     row = conn.execute(
-        "SELECT * FROM runtime_attempts WHERE attempt_id=?", (attempt_id,)
+        "SELECT " + ", ".join(_ATTEMPT_FIELDS) + " FROM runtime_attempts WHERE attempt_id=?",
+        (attempt_id,),
     ).fetchone()
     if row is None:
         raise ValueError("runtime attempt not found")
@@ -195,6 +196,7 @@ def claim(
     automatic_retry: bool = False,
     clock: Callable[[], datetime] | None = None,
     lease_seconds: int = 120,
+    reasoning_effort: str | None = None,
 ) -> RuntimeAttempt:
     if not model.strip() or not 10 <= lease_seconds <= 3600:
         raise ValueError("claim requires model and a lease between 10 and 3600 seconds")
@@ -258,9 +260,14 @@ def claim(
             model=model,
             started_at=now,
             heartbeat_at=now,
+            reasoning_effort=reasoning_effort,
         )
         conn.execute(
-            "INSERT INTO runtime_attempts VALUES (" + ",".join("?" for _ in _ATTEMPT_FIELDS) + ")",
+            "INSERT INTO runtime_attempts ("
+            + ", ".join(_ATTEMPT_FIELDS)
+            + ") VALUES ("
+            + ",".join("?" for _ in _ATTEMPT_FIELDS)
+            + ")",
             tuple(attempt.model_dump(mode="json").values()),
         )
         conn.execute(
@@ -314,6 +321,7 @@ def finish(
     reason: str | None = None,
     public_summary: str | None = None,
     commit: bool = True,
+    observed_model: str | None = None,
 ) -> RuntimeAttempt:
     if not commit and not conn.in_transaction:
         raise ValueError("an uncommitted finish needs the caller's transaction")
@@ -379,13 +387,15 @@ def finish(
                 complete_reasoning_run(conn, completed, commit=False)
         conn.execute(
             "UPDATE runtime_attempts SET status=?, stage='finished', failed_stage=?, "
-            "finished_at=?, reason=?, public_summary=? WHERE attempt_id=?",
+            "finished_at=?, reason=?, public_summary=?, "
+            "observed_model=? WHERE attempt_id=?",
             (
                 status,
                 None if status in {"completed", "no_action"} else attempt.stage,
                 now.isoformat(),
                 reason,
                 public_summary,
+                observed_model,
                 attempt_id,
             ),
         )

@@ -20,12 +20,14 @@ $LogFile = Join-Path $LogDir "poller-$Schedule-$Day.log"
 $DiscordWebhookUrl = ""
 $CodexHome = Join-Path $HOME ".codex-boustrategy"
 $ReviewModel = "gpt-5.6-sol"
+$ReviewReasoningEffort = "xhigh"
 $CollectorModel = "gpt-5.6-luna"
 if (Test-Path -LiteralPath $LocalConfigFile) {
     $LocalConfig = Import-PowerShellDataFile -LiteralPath $LocalConfigFile
     if ($LocalConfig.DiscordWebhookUrl) { $DiscordWebhookUrl = [string]$LocalConfig.DiscordWebhookUrl }
     if ($LocalConfig.CodexHome) { $CodexHome = [string]$LocalConfig.CodexHome }
     if ($LocalConfig.ReviewModel) { $ReviewModel = [string]$LocalConfig.ReviewModel }
+    if ($LocalConfig.ReviewReasoningEffort) { $ReviewReasoningEffort = [string]$LocalConfig.ReviewReasoningEffort }
     if ($LocalConfig.CollectorModel) { $CollectorModel = [string]$LocalConfig.CollectorModel }
 }
 
@@ -50,7 +52,7 @@ $SessionDate = & python -c "from datetime import datetime; from zoneinfo import 
 $Receipt = "data/reason_runs/$SessionDate/preparation.json"
 
 $Timestamp = Get-Date -Format "HH:mm:ss"
-"=== $Timestamp tick schedule=$Schedule model=$ReviewModel collector=$CollectorModel ===" | Out-File -FilePath $LogFile -Append -Encoding utf8
+"=== $Timestamp tick schedule=$Schedule model=$ReviewModel effort=$ReviewReasoningEffort collector=$CollectorModel ===" | Out-File -FilePath $LogFile -Append -Encoding utf8
 
 # A paper schedule consumes the preparation receipt; a live schedule consumes the
 # PREPARED live reasoning run and refreshes the broker snapshot through the collector.
@@ -60,6 +62,7 @@ $Output = @(
     & python -m app.reason.runtime --db data/boustrategy.db --live-profiles ops/live.local.json scheduled `
         --schedule $Schedule `
         --model $ReviewModel `
+        --reasoning-effort $ReviewReasoningEffort `
         --collector-model $CollectorModel `
         --digest-dir data/digests `
         --out data/runtime-intakes `

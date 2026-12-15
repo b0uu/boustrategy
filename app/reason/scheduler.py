@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from app.reason.codex_runner import REASONING_EFFORT
 from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.reason.run import _completed_digest_runs
 from app.reason.runtime_prepare import assemble_intake
@@ -71,6 +72,7 @@ def execute_due(
     runner: Any = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     snapshot_collector: Callable[[], object] | None = None,
+    reasoning_effort: str = REASONING_EFFORT,
 ) -> list[dict[str, Any]]:
     schedule = latest_schedule(conn, schedule_id)
     if schedule is None:
@@ -226,6 +228,7 @@ def execute_due(
                 snapshot_collector=snapshot_collector,
                 automatic_retry=occurrence in retries,
                 enforce_grace=True,
+                reasoning_effort=reasoning_effort,
                 **options,
             )
         except ValueError as error:

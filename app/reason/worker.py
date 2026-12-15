@@ -21,7 +21,10 @@ from app.prices.cache import get_daily_prices
 from app.public.explanations import narrative_projection
 from app.reason.codex_runner import (
     MAX_PROMPT_BYTES,
+    REASONING_EFFORT,
+    VALID_REASONING_EFFORTS,
     RunnerFailure,
+    observed_model_from_events,
     research_activity,
     run_codex,
 )
@@ -919,7 +922,10 @@ def execute_attempt(
     timeout_seconds: float = 1800,
     snapshot_collector: Callable[[], object] | None = None,
     hunt_minimum: int | None = None,
+    reasoning_effort: str = REASONING_EFFORT,
 ) -> RuntimeAttempt:
+    if reasoning_effort not in VALID_REASONING_EFFORTS:
+        raise ValueError("unsupported reasoning effort")
     # Real authoring always enforces the hunt; an injected test runner opts in explicitly.
     required = (
         hunt_minimum if hunt_minimum is not None else HUNT_MINIMUM if runner is run_codex else 0
@@ -934,6 +940,7 @@ def execute_attempt(
         enforce_grace=enforce_grace,
         automatic_retry=automatic_retry,
         clock=clock,
+        reasoning_effort=reasoning_effort,
     )
     run = get_run(conn, run_id)
     try:
@@ -1043,6 +1050,7 @@ def execute_attempt(
                 timeout_seconds=budget,
                 pulse=lambda: heartbeat(conn, attempt.attempt_id, attempt.fence, clock()),
                 cancelled=lambda: get_attempt(conn, attempt.attempt_id).status != "running",
+                reasoning_effort=reasoning_effort,
             )
 
         result = author(prompt, attempt_log, timeout_seconds)
@@ -1486,6 +1494,7 @@ def execute_attempt(
                 status="completed" if count else "no_action",
                 public_summary=result.public_summary,
                 commit=False,
+                observed_model=observed_model_from_events(attempt_log),
             )
     except LeaseLost:
         with immediate(conn):
@@ -1539,5 +1548,11 @@ def execute_attempt(
         }
         status, reason = reasons.get(code, ("blocked", "submission_blocked"))
         return finish(
-            conn, attempt.attempt_id, attempt.fence, clock(), status=status, reason=reason
+            conn,
+            attempt.attempt_id,
+            attempt.fence,
+            clock(),
+            status=status,
+            reason=reason,
+            observed_model=observed_model_from_events(diagnostic),
         )

@@ -375,6 +375,38 @@ def test_a_transient_runner_failure_before_submitting_auto_retries_once_inside_g
     conn.close()
 
 
+def test_a_scheduled_attempt_authors_and_records_at_the_requested_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "effort.db")
+    _, receipt_path = _scheduled_paper(conn, tmp_path, "effort-close")
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
+    efforts: list[object] = []
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        efforts.append(kwargs["reasoning_effort"])
+        return AuthoredOutput(public_summary="No action after review.")
+
+    outcomes = scheduler.execute_due(
+        conn,
+        "effort-close",
+        "model",
+        NOW,
+        output_dir=tmp_path / "effort-intakes",
+        log_root=tmp_path / "effort-logs",
+        digest_dir=tmp_path,
+        paper_intake=receipt_path,
+        runner=author,
+        clock=lambda: NOW,
+        reasoning_effort="medium",
+    )
+
+    assert [item["status"] for item in outcomes] == ["no_action"]
+    assert efforts == ["medium"]
+    assert conn.execute("SELECT reasoning_effort FROM runtime_attempts").fetchall() == [("medium",)]
+    conn.close()
+
+
 @pytest.mark.parametrize(
     "blocker",
     [

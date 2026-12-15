@@ -972,3 +972,145 @@ def test_a_crlf_intake_that_fits_once_its_line_ends_are_normalized_loses_nothing
     assert len(fitted.encode()) <= MAX_PROMPT_BYTES
     assert "Truncated" not in fitted
     assert "- context 0 " in fitted
+
+
+def test_an_attempt_records_the_effort_it_requested_and_only_a_model_the_cli_reported(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    reported_run = paper_run(conn, tmp_path, run_id="reported")
+    silent_run = paper_run(conn, tmp_path, run_id="silent")
+    efforts: list[object] = []
+
+    def reporting(prompt: str, **kwargs: object) -> AuthoredOutput:
+        efforts.append(kwargs["reasoning_effort"])
+        log_dir = kwargs["log_dir"]
+        assert isinstance(log_dir, Path)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "events.jsonl").write_text(
+            '{"type":"turn.started","model":"reported-model"}\n', encoding="utf-8"
+        )
+        return AuthoredOutput(public_summary="No action after review.")
+
+    def silent(prompt: str, **kwargs: object) -> AuthoredOutput:
+        efforts.append(kwargs["reasoning_effort"])
+        raise RunnerFailure("runner_failed")
+
+    reported = execute_attempt(
+        conn,
+        reported_run.run_id,
+        "requested-model",
+        log_root=tmp_path / "logs",
+        runner=reporting,
+        clock=lambda: NOW,
+        reasoning_effort="high",
+    )
+    unreported = execute_attempt(
+        conn,
+        silent_run.run_id,
+        "requested-model",
+        log_root=tmp_path / "logs",
+        runner=silent,
+        clock=lambda: NOW,
+    )
+
+    assert efforts == ["high", "xhigh"]
+    assert (reported.status, reported.reasoning_effort, reported.observed_model) == (
+        "no_action",
+        "high",
+        "reported-model",
+    )
+    assert (unreported.status, unreported.reasoning_effort, unreported.observed_model) == (
+        "failed",
+        "xhigh",
+        None,
+    )
+    assert conn.execute(
+        "SELECT run_id, model, reasoning_effort, observed_model FROM runtime_attempts "
+        "ORDER BY run_id"
+    ).fetchall() == [
+        ("reported", "requested-model", "high", "reported-model"),
+        ("silent", "requested-model", "xhigh", None),
+    ]
+    conn.close()
+
+
+def test_an_unsupported_effort_is_refused_before_any_attempt_is_claimed(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+
+    with pytest.raises(ValueError, match="reasoning effort"):
+        execute_attempt(
+            conn,
+            run.run_id,
+            "model",
+            log_root=tmp_path / "logs",
+            runner=lambda prompt, **kwargs: AuthoredOutput(public_summary="Unreached."),
+            clock=lambda: NOW,
+            reasoning_effort="maximal",
+        )
+
+    assert conn.execute("SELECT COUNT(*) FROM runtime_attempts").fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.parametrize("command", ["start", "retry"])
+def test_the_runtime_cli_forwards_the_requested_effort_to_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from app.reason import runtime
+
+    database = tmp_path / "source.db"
+    conn = connect(database)
+    paper_run(conn, tmp_path)
+    conn.close()
+    forwarded: list[object] = []
+
+    def capture(conn: sqlite3.Connection, run_id: str, model: str, **kwargs: object) -> object:
+        forwarded.append(kwargs["reasoning_effort"])
+        return AuthoredOutput(public_summary="Stand-in printed by the CLI.")
+
+    monkeypatch.setattr(runtime, "execute_attempt", capture)
+    base = ["runtime", "--db", str(database), command, "--run", "research", "--model", "m"]
+    monkeypatch.setattr("sys.argv", base)
+    runtime.main()
+    monkeypatch.setattr("sys.argv", [*base, "--reasoning-effort", "medium"])
+    runtime.main()
+
+    assert forwarded == ["xhigh", "medium"]
+
+
+def test_the_scheduled_cli_forwards_the_requested_effort_to_the_scheduler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.reason import runtime, scheduler
+
+    database = tmp_path / "source.db"
+    conn = connect(database)
+    save_schedule(
+        conn,
+        ScheduleRevision(
+            schedule_id="close",
+            revision=1,
+            mode="paper",
+            account_id="paper",
+            schedule_mode="scheduled",
+            enabled=True,
+            configured_at=NOW - timedelta(hours=2),
+        ),
+    )
+    conn.close()
+    forwarded: list[object] = []
+
+    def capture(*args: object, **kwargs: object) -> list[object]:
+        forwarded.append(kwargs["reasoning_effort"])
+        return []
+
+    monkeypatch.setattr(scheduler, "execute_due", capture)
+    base = ["runtime", "--db", str(database), "scheduled", "--schedule", "close", "--model", "m"]
+    monkeypatch.setattr("sys.argv", base)
+    runtime.main()
+    monkeypatch.setattr("sys.argv", [*base, "--reasoning-effort", "persistent"])
+    runtime.main()
+
+    assert forwarded == ["xhigh", "persistent"]

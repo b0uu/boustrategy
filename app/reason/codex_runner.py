@@ -21,6 +21,9 @@ MAX_PROMPT_BYTES = 512_000
 MAX_STREAM_BYTES = 8_000_000
 MAX_RESULT_BYTES = 1_000_000
 REASONING_EFFORT = "xhigh"
+VALID_REASONING_EFFORTS = frozenset(
+    {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
 
 
 class RunnerFailure(ValueError):
@@ -69,6 +72,35 @@ def research_activity(log_dir: Path) -> dict[str, int]:
             activity["reasoning_tokens"] += int(usage.get("reasoning_output_tokens") or 0)
             activity["output_tokens"] += int(usage.get("output_tokens") or 0)
     return activity
+
+
+def observed_model_from_events(log_dir: Path) -> str | None:
+    """The model the CLI itself reported in a session's event log, or None.
+
+    Codex doesn't always name the serving model, and the requested model is no evidence of
+    which one answered, so an absent report stays None rather than echoing the request.
+    """
+    try:
+        lines = (log_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    observed = None
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in {
+            "thread.started",
+            "turn.started",
+            "turn.completed",
+            "response",
+        }:
+            continue
+        model = event.get("model")
+        if isinstance(model, str) and model.strip():
+            observed = model
+    return observed
 
 
 def strict_output_schema() -> dict[str, Any]:
@@ -153,7 +185,7 @@ def run_codex(
         raise RunnerFailure("intake_too_large")
     if not model.strip() or timeout_seconds <= 0:
         raise ValueError("runner requires explicit model and positive timeout")
-    if reasoning_effort not in {"low", "medium", "high", "xhigh"}:
+    if reasoning_effort not in VALID_REASONING_EFFORTS:
         raise ValueError("unsupported reasoning effort")
     log_dir.mkdir(parents=True, exist_ok=True)
     exceeded = threading.Event()
