@@ -732,6 +732,82 @@ def test_backfill_prices_fills_every_historical_ticker_and_the_regime_indexes_fr
     assert set(refreshed.values()) == {(date(2026, 5, 1), date(2026, 6, 10))}
 
 
+def test_backfill_prices_refuses_a_since_after_the_last_completed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect(tmp_path / "test.db").close()
+    refreshed: list[str] = []
+
+    def fake_refresh(conn: object, ticker: str, start: date, end: date) -> int:
+        refreshed.append(ticker)
+        return 1
+
+    monkeypatch.setattr("app.reason.run.refresh_ticker", fake_refresh)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 8, 14)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "app.reason.run",
+            "backfill-prices",
+            "--db",
+            str(tmp_path / "test.db"),
+            "--since",
+            "2026-09-01",
+            "--date",
+            "2026-08-15",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exited:
+        main()
+
+    assert exited.value.code == 2
+    assert refreshed == []
+    assert "--since 2026-09-01 is after the last completed session 2026-08-14" in (
+        capsys.readouterr().err
+    )
+
+
+def test_backfill_prices_accepts_a_since_on_the_last_completed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect(tmp_path / "test.db").close()
+    refreshed: dict[str, tuple[date, date]] = {}
+
+    def fake_refresh(conn: object, ticker: str, start: date, end: date) -> int:
+        refreshed[ticker] = (start, end)
+        return 1
+
+    monkeypatch.setattr("app.reason.run.refresh_ticker", fake_refresh)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 8, 14)
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "app.reason.run",
+            "backfill-prices",
+            "--db",
+            str(tmp_path / "test.db"),
+            "--since",
+            "2026-08-14",
+            "--date",
+            "2026-08-15",
+        ],
+    )
+
+    main()
+
+    assert json.loads(capsys.readouterr().out)["unavailable"] == []
+    assert refreshed == {
+        ticker: (date(2026, 8, 14), date(2026, 8, 15)) for ticker in ("QQQ", "SMH", "SPY")
+    }
+
+
 @pytest.mark.parametrize(
     ("kind", "expected_status", "consumed"),
     [

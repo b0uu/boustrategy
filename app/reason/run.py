@@ -727,7 +727,10 @@ def main() -> None:
             print(json.dumps({"runs": [run.model_dump(mode="json") for run in runs]}))
         elif args.command == "backfill-prices":
             since = date.fromisoformat(args.since)
-            end = completed_through(on_date, datetime.now(UTC)) + timedelta(days=1)
+            completed = completed_through(on_date, datetime.now(UTC))
+            if since > completed:
+                parser.error(f"--since {since} is after the last completed session {completed}")
+            end = completed + timedelta(days=1)
             backfilled: dict[str, int] = {}
             unavailable: list[str] = []
             # Every ticker is re-read from --since, not from its latest bar, so a gap between an
