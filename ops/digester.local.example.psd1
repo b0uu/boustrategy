@@ -13,12 +13,16 @@
     DigestModel = "gpt-5.6-luna"
     DigestReasoningEffort = "low"
 
-    # One-off investment reviews. The runtime sets their reasoning effort
-    # itself (REASONING_EFFORT in app/reason/codex_runner.py), because user
-    # config is ignored during authoring.
+    # One-off investment reviews. User config is ignored during authoring, so
+    # the review wrappers pass the effort explicitly; without
+    # ReviewReasoningEffort they use REASONING_EFFORT in
+    # app/reason/codex_runner.py.
     ReviewModel = "gpt-5.6-sol"
+    # ReviewReasoningEffort = "xhigh"
 
-    # Broker sessions: cheap account/quote reads, careful execution.
+    # Broker sessions: cheap account/quote reads, careful execution. Both always
+    # run at low reasoning effort, stated on the command line, so a config.toml
+    # edit can't slow an order past its quote's expiry.
     CollectorModel = "gpt-5.6-luna"
     ExecutionModel = "gpt-5.6-sol"
     LiveProfile = "codex"

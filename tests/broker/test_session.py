@@ -185,3 +185,40 @@ def test_session_failures_are_named(tmp_path: Path) -> None:
         run_broker_session(
             "x", schema=Reply, model="m", codex_home=tmp_path, sandbox="danger-full-access"
         )
+
+
+def test_every_session_states_its_reasoning_effort_instead_of_inheriting_codex_config(
+    tmp_path: Path,
+) -> None:
+    default_seen: dict[str, Any] = {}
+    override_seen: dict[str, Any] = {}
+
+    run_broker_session(
+        "collect",
+        schema=Reply,
+        model="gpt-5.6-luna",
+        codex_home=tmp_path / "home",
+        run=_fake_run(json.dumps({"answer": "ok"}), seen=default_seen),
+    )
+    run_broker_session(
+        "collect",
+        schema=Reply,
+        model="gpt-5.6-luna",
+        codex_home=tmp_path / "home",
+        run=_fake_run(json.dumps({"answer": "ok"}), seen=override_seen),
+        reasoning_effort="persistent",
+    )
+
+    default_argv, override_argv = default_seen["argv"], override_seen["argv"]
+    assert default_argv[default_argv.index("model_reasoning_effort=low") - 1] == "-c"
+    assert override_argv[override_argv.index("model_reasoning_effort=persistent") - 1] == "-c"
+    assert not any(part == "model_reasoning_effort=low" for part in override_argv)
+    with pytest.raises(ValueError, match="reasoning effort"):
+        run_broker_session(
+            "collect",
+            schema=Reply,
+            model="gpt-5.6-luna",
+            codex_home=tmp_path / "home",
+            run=_fake_run(json.dumps({"answer": "ok"}), seen={}),
+            reasoning_effort="maximal",
+        )

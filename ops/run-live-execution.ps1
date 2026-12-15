@@ -15,12 +15,14 @@ $LogFile = Join-Path $LogDir "execute-$Timestamp.log"
 $DiscordWebhookUrl = ""
 $CodexHome = Join-Path $HOME ".codex-boustrategy"
 $ExecutionModel = "gpt-5.6-sol"
+$CollectorModel = "gpt-5.6-luna"
 $Profile = "codex"
 if (Test-Path -LiteralPath $LocalConfigFile) {
     $LocalConfig = Import-PowerShellDataFile -LiteralPath $LocalConfigFile
     if ($LocalConfig.DiscordWebhookUrl) { $DiscordWebhookUrl = [string]$LocalConfig.DiscordWebhookUrl }
     if ($LocalConfig.CodexHome) { $CodexHome = [string]$LocalConfig.CodexHome }
     if ($LocalConfig.ExecutionModel) { $ExecutionModel = [string]$LocalConfig.ExecutionModel }
+    if ($LocalConfig.CollectorModel) { $CollectorModel = [string]$LocalConfig.CollectorModel }
     if ($LocalConfig.LiveProfile) { $Profile = [string]$LocalConfig.LiveProfile }
 }
 
@@ -41,12 +43,12 @@ function Send-DiscordNotification {
 }
 
 Set-Location $RepoRoot
-"=== $Timestamp execute profile=$Profile model=$ExecutionModel ===" | Out-File -FilePath $LogFile -Encoding utf8
+"=== $Timestamp execute profile=$Profile model=$ExecutionModel collector=$CollectorModel ===" | Out-File -FilePath $LogFile -Encoding utf8
 
 $env:CODEX_HOME = $CodexHome
 $Output = @(
     & python -m app.broker.executor --profile $Profile --model $ExecutionModel --codex-home $CodexHome `
-        --logs data/logs/broker --max-intents 2 2>&1
+        --collector-model $CollectorModel --logs data/logs/broker --max-intents 2 2>&1
 )
 $ExitCode = $LASTEXITCODE
 $Output | Out-File -FilePath $LogFile -Append -Encoding utf8
