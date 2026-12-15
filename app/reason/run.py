@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
@@ -15,7 +16,7 @@ from app.events.fetch import FOMC_COVERAGE_END, EarningsUnavailable
 from app.events.store import parse_watchlist, refresh_earnings, sync_fomc
 from app.paper.broker import settle
 from app.paper.context import portfolio_context, position_tickers
-from app.prices.cache import refresh_ticker
+from app.prices.cache import PricesUnavailable, latest_bar_date, refresh_ticker
 from app.reason.live_context import live_portfolio_context
 from app.regime.run import score_date
 from app.schemas.decision_record import RegimeState
@@ -50,6 +51,8 @@ LIVE_SNAPSHOT_MAX_AGE = timedelta(minutes=5)
 # In crisis mode a review whose account refresh failed may still sell on a snapshot this old;
 # the executor reads a fresh quote per order, so nothing trades on the stale prices.
 STALE_SELL_MAX_AGE = timedelta(minutes=30)
+# U.S. equity and ETF symbols the daily-bar feed can serve.
+_PRICED_TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
 
 
 class PreparationResult(BaseModel):
@@ -62,6 +65,7 @@ class PreparationResult(BaseModel):
     refreshed_price_bars: dict[str, int]
     refreshed_calendar_events: dict[str, int]
     earnings_unavailable: list[str] = []
+    counterfactual_prices_unavailable: list[str] = []
     fills_created: int
     intents_awaiting_price: int
     trigger_counts: dict[str, int]
@@ -160,6 +164,25 @@ def _pending_intent_dates(conn: sqlite3.Connection) -> dict[str, date]:
     return pending
 
 
+def _historical_price_tickers(conn: sqlite3.Connection) -> set[str]:
+    """Every ticker BouStrategy has held live, decided on, or weighed in a review's hunt."""
+    tickers = [
+        position["ticker"]
+        for (snapshot_json,) in conn.execute("SELECT snapshot_json FROM live_portfolio_snapshots")
+        for position in json.loads(snapshot_json)["positions"]
+    ]
+    tickers += [
+        ticker for (ticker,) in conn.execute("SELECT DISTINCT ticker FROM decision_records")
+    ]
+    tickers += [
+        candidate["ticker"]
+        for (ledger_json,) in conn.execute("SELECT ledger_json FROM review_ledgers")
+        for candidate in json.loads(ledger_json)["candidates"]
+    ]
+    normalized = {ticker.strip().upper() for ticker in tickers}
+    return {ticker for ticker in normalized if _PRICED_TICKER.fullmatch(ticker)}
+
+
 def prepare_session(
     conn: sqlite3.Connection,
     on_date: date,
@@ -217,6 +240,20 @@ def prepare_session(
     refreshed: dict[str, int] = {}
     for ticker, start in sorted(refresh_starts.items()):
         refreshed[ticker] = refresh_ticker(conn, ticker, start, completed_date + timedelta(days=1))
+    # Names no longer held or never bought keep their daily bars so exits, passes and de-risking
+    # sales can be judged against what the price did next. They feed no earnings or triggers,
+    # and a delisted or renamed one must never cost the session its review.
+    counterfactual_unavailable: list[str] = []
+    for ticker in sorted(_historical_price_tickers(conn) - set(refresh_starts)):
+        latest = latest_bar_date(conn, ticker)
+        # The five-day overlap re-reads bars a recent split or dividend adjustment may have moved.
+        start = default_start if latest is None else latest - timedelta(days=5)
+        try:
+            refreshed[ticker] = refresh_ticker(
+                conn, ticker, start, completed_date + timedelta(days=1)
+            )
+        except PricesUnavailable:
+            counterfactual_unavailable.append(ticker)
 
     fills, awaiting = settle(conn, through_date=completed_date)
     # One ticker's earnings feed breaking must not cost the session its review: the calendar is
@@ -256,6 +293,7 @@ def prepare_session(
         refreshed_price_bars=refreshed,
         refreshed_calendar_events=calendar_counts,
         earnings_unavailable=earnings_unavailable,
+        counterfactual_prices_unavailable=counterfactual_unavailable,
         fills_created=fills,
         intents_awaiting_price=awaiting,
         trigger_counts=trigger_counts,
@@ -622,6 +660,12 @@ def main() -> None:
     submit_parser.add_argument("--reasoning-run")
     submit_parser.add_argument("--portfolio-snapshot")
 
+    backfill_parser = subparsers.add_parser("backfill-prices")
+    # Accepted after the subcommand too, so the one-shot backfill reads as one command line.
+    backfill_parser.add_argument("--db", default=argparse.SUPPRESS)
+    backfill_parser.add_argument("--since", default="2026-09-01")
+    backfill_parser.add_argument("--date")
+
     args = parser.parse_args()
     conn = connect(args.db)
     try:
@@ -677,6 +721,19 @@ def main() -> None:
                 digest_dir=args.digest_dir,
             )
             print(json.dumps({"runs": [run.model_dump(mode="json") for run in runs]}))
+        elif args.command == "backfill-prices":
+            since = date.fromisoformat(args.since)
+            end = completed_through(on_date, datetime.now(UTC)) + timedelta(days=1)
+            backfilled: dict[str, int] = {}
+            unavailable: list[str] = []
+            # Every ticker is re-read from --since, not from its latest bar, so a gap between an
+            # exit and today is filled whole.
+            for ticker in sorted(_historical_price_tickers(conn) | {"SPY", "QQQ", "SMH"}):
+                try:
+                    backfilled[ticker] = refresh_ticker(conn, ticker, since, end)
+                except PricesUnavailable:
+                    unavailable.append(ticker)
+            print(json.dumps({"refreshed_price_bars": backfilled, "unavailable": unavailable}))
         elif args.command == "complete-live":
             run = ReasoningRun.model_validate_json(
                 Path(args.input_path).read_text(encoding="utf-8")

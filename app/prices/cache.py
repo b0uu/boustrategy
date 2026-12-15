@@ -5,6 +5,10 @@ from datetime import date
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 
+class PricesUnavailable(RuntimeError):
+    """One ticker's daily bars could not be fetched from the feed."""
+
+
 class PriceBar(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -106,4 +110,10 @@ def refresh_ticker(
         from app.prices.yfinance_source import fetch_daily_bars
 
         fetch = fetch_daily_bars
-    return upsert_daily_prices(conn, fetch(ticker, start, end))
+    # The feed fails in many shapes (network errors, rate limits, malformed or delisted
+    # history), so every fetch failure reads the same to callers; storage errors still propagate.
+    try:
+        bars = fetch(ticker, start, end)
+    except Exception as error:
+        raise PricesUnavailable(f"daily bars unavailable for {ticker}") from error
+    return upsert_daily_prices(conn, bars)

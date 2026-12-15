@@ -4,6 +4,7 @@ import pytest
 
 from app.prices.cache import (
     PriceBar,
+    PricesUnavailable,
     get_daily_prices,
     latest_bar_date,
     refresh_ticker,
@@ -114,6 +115,20 @@ def test_refresh_ticker_uses_injected_fetcher():
 
     assert written == 2
     assert get_daily_prices(conn, "QQQ") == expected
+    conn.close()
+
+
+def test_a_feed_failure_surfaces_as_prices_unavailable_for_that_ticker():
+    conn = connect(":memory:")
+
+    def failing_fetch(ticker: str, fetch_start: date, fetch_end: date) -> list[PriceBar]:
+        raise ConnectionError("feed down")
+
+    with pytest.raises(PricesUnavailable, match="COHR") as raised:
+        refresh_ticker(conn, "COHR", date(2026, 6, 1), date(2026, 6, 30), fetch=failing_fetch)
+
+    assert isinstance(raised.value.__cause__, ConnectionError)
+    assert get_daily_prices(conn, "COHR") == []
     conn.close()
 
 
