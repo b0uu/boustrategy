@@ -1,6 +1,7 @@
 """Run a fenced authoring attempt and submit its output through trusted boundaries."""
 
 import hashlib
+import inspect
 import json
 import sqlite3
 import subprocess
@@ -926,6 +927,16 @@ def execute_attempt(
 ) -> RuntimeAttempt:
     if reasoning_effort not in VALID_REASONING_EFFORTS:
         raise ValueError("unsupported reasoning effort")
+    # An injected runner written before efforts were configurable can't take one; it's decided
+    # here, before claiming, so the attempt records no effort it never asked for.
+    effort_option = (
+        {"reasoning_effort": reasoning_effort}
+        if any(
+            parameter.name == "reasoning_effort" or parameter.kind is parameter.VAR_KEYWORD
+            for parameter in inspect.signature(runner).parameters.values()
+        )
+        else {}
+    )
     # Real authoring always enforces the hunt; an injected test runner opts in explicitly.
     required = (
         hunt_minimum if hunt_minimum is not None else HUNT_MINIMUM if runner is run_codex else 0
@@ -940,7 +951,7 @@ def execute_attempt(
         enforce_grace=enforce_grace,
         automatic_retry=automatic_retry,
         clock=clock,
-        reasoning_effort=reasoning_effort,
+        reasoning_effort=effort_option.get("reasoning_effort"),
     )
     run = get_run(conn, run_id)
     # The log of the authoring session whose answer is being used, or that was running when the
@@ -1053,7 +1064,7 @@ def execute_attempt(
                 timeout_seconds=budget,
                 pulse=lambda: heartbeat(conn, attempt.attempt_id, attempt.fence, clock()),
                 cancelled=lambda: get_attempt(conn, attempt.attempt_id).status != "running",
-                reasoning_effort=reasoning_effort,
+                **effort_option,
             )
 
         result = author(prompt, attempt_log, timeout_seconds)

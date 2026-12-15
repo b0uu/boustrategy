@@ -1148,3 +1148,29 @@ def test_a_failed_attempt_with_a_malformed_event_log_still_finishes_as_it_failed
     )
     assert conn.execute("SELECT attempt_id FROM runtime_leases").fetchall() == [(None,)]
     conn.close()
+
+
+def test_a_runner_written_before_reasoning_effort_still_authors_and_records_no_effort(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+
+    def legacy(
+        prompt: str,
+        *,
+        model: str,
+        log_dir: Path,
+        timeout_seconds: float,
+        pulse: object,
+        cancelled: object,
+    ) -> AuthoredOutput:
+        return AuthoredOutput(public_summary="No action after review.")
+
+    attempt = execute_attempt(
+        conn, run.run_id, "model", log_root=tmp_path / "logs", runner=legacy, clock=lambda: NOW
+    )
+
+    assert (attempt.status, attempt.reasoning_effort) == ("no_action", None)
+    assert conn.execute("SELECT attempt_id FROM runtime_leases").fetchall() == [(None,)]
+    conn.close()
