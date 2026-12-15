@@ -580,6 +580,55 @@ def test_prepare_keeps_pricing_exited_and_passed_tickers_without_triggering_them
     conn.close()
 
 
+def test_prepare_skips_historical_tickers_whose_bars_reach_the_completed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    watchlist = _seed_exited_and_passed_tickers(conn, tmp_path)
+    upsert_daily_prices(conn, [price_bar("PLTR", date(2026, 6, 9))])
+    refreshed: dict[str, tuple[date, date]] = {}
+
+    def fake_refresh(conn: object, ticker: str, start: date, end: date) -> int:
+        refreshed[ticker] = (start, end)
+        return 1
+
+    def fake_build(
+        conn: object, on_date: date, out_dir: str | Path, digest_dir: str | Path, **kwargs: object
+    ) -> Path:
+        path = Path(out_dir) / "bundle.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# bundle\n", encoding="utf-8")
+        return path
+
+    score = RegimeScore(RegimeState.GREEN, 4, {"test": Component(1.0, 4)})
+    monkeypatch.setattr("app.reason.run.refresh_ticker", fake_refresh)
+    monkeypatch.setattr("app.reason.run.settle", lambda conn, through_date: (0, 0))
+    monkeypatch.setattr("app.reason.run.refresh_earnings", lambda conn, ticker, today: 0)
+    monkeypatch.setattr("app.reason.run.sync_fomc", lambda conn, through: 0)
+    monkeypatch.setattr("app.reason.run.evaluate_triggers", lambda conn, tickers, on_date: {})
+    monkeypatch.setattr(
+        "app.reason.run.score_date", lambda conn, on_date: (RegimeState.GREEN, score)
+    )
+    monkeypatch.setattr("app.reason.run.build_intake", fake_build)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 6, 9)
+    )
+
+    result = prepare_session(
+        conn,
+        date(2026, 6, 10),
+        tmp_path / "out",
+        digest_dir=tmp_path / "digests",
+        watchlist_path=watchlist,
+    )
+
+    assert "PLTR" not in refreshed
+    assert "PLTR" not in result.refreshed_price_bars
+    assert result.counterfactual_prices_unavailable == []
+    assert refreshed["COHR"] == (date(2026, 5, 27), date(2026, 6, 10))
+    conn.close()
+
+
 def test_a_failing_counterfactual_ticker_is_recorded_while_a_failing_tracked_ticker_aborts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

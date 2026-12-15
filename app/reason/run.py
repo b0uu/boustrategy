@@ -246,6 +246,10 @@ def prepare_session(
     counterfactual_unavailable: list[str] = []
     for ticker in sorted(_historical_price_tickers(conn) - set(refresh_starts)):
         latest = latest_bar_date(conn, ticker)
+        # Every preparation runs inside the short window before its review, so a name already
+        # priced through the completed session is not refetched by the later preparations that day.
+        if latest is not None and latest >= completed_date:
+            continue
         # The five-day overlap re-reads bars a recent split or dividend adjustment may have moved.
         start = default_start if latest is None else latest - timedelta(days=5)
         try:
