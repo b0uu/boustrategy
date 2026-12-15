@@ -246,6 +246,10 @@ def prepare_session(
     counterfactual_unavailable: list[str] = []
     for ticker in sorted(_historical_price_tickers(conn) - set(refresh_starts)):
         latest = latest_bar_date(conn, ticker)
+        # Every preparation runs inside the short window before its review, so a name already
+        # priced through the completed session is not refetched by the later preparations that day.
+        if latest is not None and latest >= completed_date:
+            continue
         # The five-day overlap re-reads bars a recent split or dividend adjustment may have moved.
         start = default_start if latest is None else latest - timedelta(days=5)
         try:
@@ -723,7 +727,10 @@ def main() -> None:
             print(json.dumps({"runs": [run.model_dump(mode="json") for run in runs]}))
         elif args.command == "backfill-prices":
             since = date.fromisoformat(args.since)
-            end = completed_through(on_date, datetime.now(UTC)) + timedelta(days=1)
+            last_session = completed_through(on_date, datetime.now(UTC))
+            if since > last_session:
+                parser.error(f"--since {since} is after the last completed session {last_session}")
+            end = last_session + timedelta(days=1)
             backfilled: dict[str, int] = {}
             unavailable: list[str] = []
             # Every ticker is re-read from --since, not from its latest bar, so a gap between an

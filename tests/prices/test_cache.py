@@ -132,6 +132,43 @@ def test_a_feed_failure_surfaces_as_prices_unavailable_for_that_ticker():
     conn.close()
 
 
+def test_an_empty_feed_answer_for_a_window_with_a_session_is_prices_unavailable():
+    conn = connect(":memory:")
+
+    def empty_fetch(ticker: str, fetch_start: date, fetch_end: date) -> list[PriceBar]:
+        return []
+
+    with pytest.raises(PricesUnavailable, match="COHR"):
+        refresh_ticker(conn, "COHR", date(2026, 6, 1), date(2026, 6, 30), fetch=empty_fetch)
+
+    assert get_daily_prices(conn, "COHR") == []
+    conn.close()
+
+
+def test_an_empty_feed_answer_for_a_window_without_a_session_stores_nothing():
+    conn = connect(":memory:")
+
+    def empty_fetch(ticker: str, fetch_start: date, fetch_end: date) -> list[PriceBar]:
+        return []
+
+    written = refresh_ticker(conn, "QQQ", date(2026, 6, 6), date(2026, 6, 8), fetch=empty_fetch)
+
+    assert written == 0
+    conn.close()
+
+
+def test_an_empty_answer_for_a_window_older_than_calendar_coverage_still_raises():
+    conn = connect(":memory:")
+
+    def empty_fetch(ticker: str, fetch_start: date, fetch_end: date) -> list[PriceBar]:
+        return []
+
+    with pytest.raises(PricesUnavailable, match="SPY"):
+        refresh_ticker(conn, "SPY", date(2024, 1, 1), date(2026, 6, 10), fetch=empty_fetch)
+
+    conn.close()
+
+
 def test_bars_for_different_tickers_do_not_collide():
     conn = connect(":memory:")
     qqq = price_bar(ticker="QQQ")
