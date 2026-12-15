@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from app.broker.session import SESSION_TIMEOUT_SECONDS, BrokerSessionFailure
 from app.broker.valuation import session_window
 from app.paper.context import position_tickers
+from app.policy.catalog import MAX_HOLDINGS
 from app.prices.cache import get_daily_prices
 from app.public.explanations import narrative_projection
 from app.reason.codex_runner import (
@@ -42,6 +43,7 @@ from app.schemas.runtime import (
     RuntimeAttempt,
     RuntimeRun,
 )
+from app.state.pipeline import DecisionStatus
 from app.storage.crisis import crisis_reasons, exposure_check, market_relative_move
 from app.storage.holding_reviews import (
     MIN_INITIAL_POSITION,
@@ -115,7 +117,9 @@ isn't the one with the lowest reward_to_risk in the intake, say why in ranking_d
 review that holding in thesis_reviews as if buying it today at today's price, on the same footing as
 the candidate. The verdict is swap, a SELL or TRIM of the holding and a BUY of the candidate
 sized so the sale funds it, or keep_incumbent. Keeping the holding is a complete answer; no trade
-is ever forced.
+is ever forced. The same holds when the account already holds the most positions it may: then
+the swap must sell the holding outright, a SELL to a final_target_weight of 0, as a trim frees
+no slot.
 Every BUY or ADD record, and every thesis review, states where the thesis ends over the next
 twelve months, as the thesis chain's range step describes: realization_price_low, the price at
 which its expected outcome is fully priced in; realization_price_high, the price at which the
@@ -216,9 +220,15 @@ PROTECTIVE_REASONS = frozenset(
 )
 _MIN_RETRY_SECONDS = 120
 _PRICED_ACTIONS = {"BUY", "ADD", "TRIM", "SELL"}
+_APPROVED_STATUSES = {
+    DecisionStatus.POLICY_APPROVED.value,
+    DecisionStatus.ORDER_INTENT_CREATED.value,
+}
 # Short calls are scored from the prices they were declared and removed at, so both carry one.
 _PRICED_CALLS = _PRICED_ACTIONS | {"SHORT_WATCHLIST", "SHORT_WATCHLIST_REMOVE"}
-_NARRATED_CALLS = _PRICED_ACTIONS | {"SHORT_WATCHLIST"}
+# A sale or trim is never held up over its public story: an exit can't wait on prose.
+_NARRATED_CALLS = {"BUY", "ADD", "SHORT_WATCHLIST"}
+_PRICED_EXITS = {"TRIM", "SELL", "SHORT_WATCHLIST_REMOVE"}
 
 
 _PUBLIC_STAGES = {
@@ -264,22 +274,40 @@ def hunt_shortfall(
     """Explain why an output doesn't show the required hunt, or return None when it does.
 
     Holdings are reviewed on their own schedule, so only candidates not already held count
-    toward the hunt.
+    toward the hunt. A review exempt from hunting (``minimum <= 0``) skips only the hunt's own
+    checks. Exits are held to their own bar here, since one the worker can't submit can't be
+    set aside without leaving the holding unanswered; ``unsubmittable_calls`` covers the rest.
     """
-    if minimum <= 0:
-        return None
     problems: list[str] = []
+    exits = [item for item in result.decisions if item.decision in {Decision.SELL, Decision.TRIM}]
     if not trading_open:
-        for decision in result.decisions:
-            if decision.decision in _PRICED_ACTIONS:
-                problems.append(
-                    f"{decision.decision} {decision.ticker} was authored while the market is "
-                    "closed; orders come only from in-session reviews, so record it as "
-                    "WATCHLIST with its entry bounds for the next one"
-                )
+        problems.extend(
+            f"{decision.decision} {decision.ticker} was authored while the market is closed; "
+            "orders come only from in-session reviews"
+            for decision in exits
+        )
+    # Each record is judged and set aside on its own, so two can't share a decision ID.
+    identities = [item.decision_id for item in result.decisions]
+    problems.extend(
+        f"decision_id {decision_id} is used by more than one record; give each its own"
+        for decision_id in sorted({item for item in identities if identities.count(item) > 1})
+    )
+    reviewed = [review.episode_id for review in result.thesis_reviews]
+    problems.extend(
+        f"episode {episode_id} has more than one thesis review; give it one"
+        for episode_id in sorted({item for item in reviewed if reviewed.count(item) > 1})
+    )
+    # Two actionable records for one ticker leave its final target ambiguous.
+    actionable = [item.ticker for item in result.decisions if item.decision in _PRICED_ACTIONS]
+    problems.extend(
+        f"{ticker} has more than one BUY, ADD, TRIM or SELL record; give it one, at its final "
+        "target weight"
+        for ticker in sorted({ticker for ticker in actionable if actionable.count(ticker) > 1})
+    )
     candidates = result.candidates_considered
+    hunting = minimum > 0
     distinct = {candidate.ticker for candidate in candidates if candidate.ticker not in held}
-    if len(distinct) < minimum:
+    if hunting and len(distinct) < minimum:
         problems.append(
             f"{len(distinct)} distinct candidates you don't already hold were researched; at "
             f"least {minimum} are required"
@@ -289,20 +317,50 @@ def hunt_shortfall(
         for candidate in candidates
         if not any(url.startswith(("https://", "http://")) for url in candidate.sources_opened)
     )
-    if unsourced:
+    if hunting and unsourced:
         problems.append("no opened source URL recorded for " + ", ".join(unsourced))
     outcomes = {candidate.ticker: candidate.outcome for candidate in candidates}
     for decision in result.decisions:
-        if outcomes.get(decision.ticker) != decision.decision:
+        if hunting and outcomes.get(decision.ticker) != decision.decision:
             problems.append(
                 f"{decision.decision} {decision.ticker} is not recorded in candidates_considered"
             )
-        if decision.decision in _PRICED_CALLS and decision.reference_price is None:
+        if (
+            decision in exits or decision.decision == Decision.SHORT_WATCHLIST_REMOVE
+        ) and decision.reference_price is None:
             problems.append(
                 f"{decision.decision} {decision.ticker} has no reference_price and "
                 "reference_price_at read from an opened quote page"
             )
-        if decision.decision in {Decision.BUY, Decision.ADD}:
+    if hunting and activity.get("opens", 0) < minimum:
+        problems.append(
+            f"{activity.get('opens', 0)} pages were opened; open primary sources for each "
+            "candidate instead of relying on search snippets"
+        )
+    return "; ".join(problems) or None
+
+
+def unsubmittable_calls(result: AuthoredOutput, *, trading_open: bool = True) -> dict[str, str]:
+    """Each BUY, ADD or short call the worker can't submit as written, by decision ID, and why.
+
+    Such a call is set aside on its own rather than costing the review its exits: it needs an
+    open market (a short call doesn't), a price read from a quote page, a range for a buy, and
+    a public story.
+    """
+    problems: dict[str, list[str]] = {}
+    for decision in result.decisions:
+        found = problems.setdefault(decision.decision_id, [])
+        increasing = decision.decision in {Decision.BUY, Decision.ADD}
+        if increasing and not trading_open:
+            found.append(
+                "was authored while the market is closed; orders come only from in-session "
+                "reviews, so record it as WATCHLIST with its entry bounds for the next one"
+            )
+        if decision.decision in _PRICED_CALLS - _PRICED_EXITS and decision.reference_price is None:
+            found.append(
+                "has no reference_price and reference_price_at read from an opened quote page"
+            )
+        if increasing:
             if (
                 None
                 in (
@@ -312,30 +370,29 @@ def hunt_shortfall(
                 )
                 or not (decision.range_basis or "").strip()
             ):
-                problems.append(
-                    f"{decision.decision} {decision.ticker} needs realization_price_low, "
-                    "realization_price_high and invalidation_price derived from its thesis, "
-                    "with the arithmetic in range_basis"
+                found.append(
+                    "needs realization_price_low, realization_price_high and invalidation_price "
+                    "derived from its thesis, with the arithmetic in range_basis"
                 )
             elif (
                 decision.entry_price_max is not None
                 and decision.realization_price_low is not None
                 and decision.entry_price_max >= decision.realization_price_low
             ):
-                problems.append(
-                    f"{decision.decision} {decision.ticker}'s entry_price_max must sit below its "
-                    "realization_price_low; above it, nothing is left to earn"
+                found.append(
+                    "has an entry_price_max at or above its realization_price_low; above it, "
+                    "nothing is left to earn"
                 )
         if decision.decision in _NARRATED_CALLS:
             gap = public_narrative_gap(decision)
             if gap:
-                problems.append(f"{decision.decision} {decision.ticker} {gap}")
-    if activity.get("opens", 0) < minimum:
-        problems.append(
-            f"{activity.get('opens', 0)} pages were opened; open primary sources for each "
-            "candidate instead of relying on search snippets"
-        )
-    return "; ".join(problems) or None
+                found.append(gap)
+    return {
+        decision.decision_id: f"{decision.decision} {decision.ticker} "
+        + "; ".join(problems[decision.decision_id])
+        for decision in result.decisions
+        if problems[decision.decision_id]
+    }
 
 
 def unanswered_short_calls(
@@ -400,9 +457,12 @@ def unanswered_short_calls(
 def review_sources_gap(
     result: AuthoredOutput, activity: dict[str, int], minimum: int
 ) -> str | None:
-    """Say so when too few pages were opened for the reviews to rest on sources read now."""
-    needed = minimum + len(result.thesis_reviews)
-    if minimum <= 0 or activity.get("opens", 0) >= needed:
+    """Say so when too few pages were opened for the reviews to rest on sources read now.
+
+    A review exempt from hunting still owes each thesis review a page of its own.
+    """
+    needed = max(0, minimum) + len(result.thesis_reviews)
+    if not result.thesis_reviews or activity.get("opens", 0) >= needed:
         return None
     return (
         f"{activity.get('opens', 0)} pages were opened, but each thesis review needs a source "
@@ -482,6 +542,18 @@ def _starting_snapshot(conn: sqlite3.Connection, run: RuntimeRun) -> LivePortfol
     return snapshot
 
 
+def _latest_snapshot(
+    conn: sqlite3.Connection, run: RuntimeRun, at: datetime
+) -> LivePortfolioSnapshot | None:
+    row = conn.execute(
+        "SELECT portfolio_snapshot_id FROM live_portfolio_snapshots WHERE "
+        "execution_profile_id=? AND julianday(captured_at)<=julianday(?) "
+        "ORDER BY julianday(captured_at) DESC LIMIT 1",
+        (run.execution_profile_id, at.isoformat()),
+    ).fetchone()
+    return get_live_portfolio_snapshot(conn, row[0]) if row else None
+
+
 def _review_gap(review: AuthoredThesisReview) -> str | None:
     if not review.summary:
         return "its review needs a summary"
@@ -503,6 +575,69 @@ def _review_gap(review: AuthoredThesisReview) -> str | None:
     return None
 
 
+def unsupported_ranges(
+    conn: sqlite3.Connection,
+    run: RuntimeRun,
+    result: AuthoredOutput,
+    snapshot: LivePortfolioSnapshot,
+) -> dict[str, tuple[dict[str, Any], list[str]]]:
+    """Each thesis review whose range change won't stand, by episode: the range it would
+    replace, and why.
+
+    Raising the realization range or lowering the invalidation price needs range_change_evidence
+    naming the new fact, and a looser range blamed on the market needs the holding to have moved
+    roughly with it. Only the numbers can make a move the market's. The same verdict decides
+    whether a breach of the old range still stands and which range a saved review keeps.
+    """
+    episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+    found: dict[str, tuple[dict[str, Any], list[str]]] = {}
+    for review in result.thesis_reviews:
+        low, high, floor = (
+            review.realization_price_low,
+            review.realization_price_high,
+            review.invalidation_price,
+        )
+        episode = episodes.get(review.ticker)
+        if low is None or high is None or floor is None or episode is None:
+            continue
+        stated = thesis_prices(
+            conn,
+            run.account_id,
+            run.execution_profile_id,
+            review.ticker,
+            episode["episode_id"],
+            run.prepared_at,
+        )
+        if stated is None or not (
+            low > stated["realization_price_low"]
+            or high > stated["realization_price_high"]
+            or (stated["invalidation_price"] is not None and floor < stated["invalidation_price"])
+        ):
+            continue
+        reasons = []
+        if review.move_attribution == "market":
+            relative = market_relative_move(conn, snapshot, review.ticker, run.prepared_at)
+            excess = relative["excess_move_percent"]
+            if excess is None or abs(excess) > MARKET_EXCESS_TOLERANCE:
+                reasons.append(
+                    f"{review.ticker} moved "
+                    + (
+                        f"{excess:+.1f} points beyond what its beta to QQQ explains"
+                        if excess is not None
+                        else "without data to show the market explains it"
+                    )
+                    + ", so the move is the thesis's own; don't loosen its range on the market"
+                )
+        if not (review.range_change_evidence or "").strip():
+            reasons.append(
+                f"{review.ticker}'s review raises its realization range or lowers its "
+                "invalidation price without range_change_evidence naming the new fact"
+            )
+        if reasons:
+            found[review.episode_id] = (stated, reasons)
+    return found
+
+
 def unreviewed_holdings(
     conn: sqlite3.Connection,
     run: RuntimeRun,
@@ -510,17 +645,22 @@ def unreviewed_holdings(
     *,
     trading_open: bool = True,
     crisis: bool = False,
+    snapshot: LivePortfolioSnapshot | None = None,
+    mandatory_only: bool = False,
 ) -> str | None:
     """Say which holdings this review left unanswered, if any.
 
     Every due holding needs a real thesis review, and every X headline listed for a holding a
     triage verdict; a thesis-changing verdict makes that holding's review required. A holding
     judged invalidated must be sold or trimmed in the first review that can trade, whether it
-    was judged so now or earlier; a later intact verdict doesn't lift that.
+    was judged so now or earlier; a later intact verdict doesn't lift that. ``mandatory_only``
+    keeps only the answers the mandate can't wait on: a holding 40% under cost or past either
+    end of its range, and an exit owed to an invalidated thesis.
     """
     if run.mode != "live":
         return None
-    snapshot = _starting_snapshot(conn, run)
+    snapshot = snapshot or _starting_snapshot(conn, run)
+    mandatory: list[str] = []
     episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
     open_episodes = {episode["episode_id"] for episode in episodes.values()}
     exits = {
@@ -560,25 +700,31 @@ def unreviewed_holdings(
             gap = "this review has none" if review is None else _review_gap(review)
             if gap:
                 problems.append(f"{label}; {gap}")
+                if (PROTECTIVE_REASONS | {"above_realization_range"}) & set(holding["reasons"]):
+                    mandatory.append(problems[-1])
         if (
             "invalidated_without_exit" in holding["reasons"]
             and trading_open
             and holding["ticker"] not in exits
         ):
-            problems.append(
+            mandatory.append(
                 f"holding {holding['ticker']} was judged invalidated and hasn't been sold or "
                 "trimmed; record a SELL or TRIM"
             )
-    problems.extend(
+    mandatory.extend(
         f"{review.ticker} is judged invalidated in this review; record a SELL or TRIM for it"
         for review in result.thesis_reviews
-        if review.state == "invalidated" and trading_open and review.ticker not in exits
+        if review.state == "invalidated"
+        and review.episode_id in open_episodes
+        and trading_open
+        and review.ticker not in exits
     )
     prices = {
         position.ticker: float(position.price)
         for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
         if position.price is not None
     }
+    unsupported_changes = unsupported_ranges(conn, run, result, snapshot)
     for review in result.thesis_reviews:
         low, high, floor = (
             review.realization_price_low,
@@ -588,14 +734,6 @@ def unreviewed_holdings(
         episode = episodes.get(review.ticker)
         if low is None or high is None or floor is None or episode is None:
             continue
-        stated = thesis_prices(
-            conn,
-            run.account_id,
-            run.execution_profile_id,
-            review.ticker,
-            episode["episode_id"],
-            run.prepared_at,
-        )
         price_reasons = {
             reason
             for holding in due
@@ -608,45 +746,45 @@ def unreviewed_holdings(
                 f"{review.ticker}'s review answers {', '.join(sorted(price_reasons))}; say in "
                 "move_attribution whether the move was the market's, the thesis's, or both"
             )
-        loosened = stated is not None and (
-            low > stated["realization_price_low"]
-            or high > stated["realization_price_high"]
-            or (stated["invalidation_price"] is not None and floor < stated["invalidation_price"])
-        )
-        # Only the numbers can make a move the market's: a looser invalidation price blamed on
-        # the market needs the holding to have moved roughly with it.
-        if loosened and review.move_attribution == "market":
-            relative = market_relative_move(conn, snapshot, review.ticker, run.prepared_at)
-            excess = relative["excess_move_percent"]
-            if excess is None or abs(excess) > MARKET_EXCESS_TOLERANCE:
-                problems.append(
-                    f"{review.ticker} moved "
-                    + (
-                        f"{excess:+.1f} points beyond what its beta to QQQ explains"
-                        if excess is not None
-                        else "without data to show the market explains it"
-                    )
-                    + ", so the move is the thesis's own; don't loosen its range on the market"
-                )
-        if loosened and not (review.range_change_evidence or "").strip():
-            problems.append(
-                f"{review.ticker}'s review raises its realization range or lowers its "
-                "invalidation price without range_change_evidence naming the new fact"
-            )
+        unsupported = unsupported_changes.get(review.episode_id)
+        if unsupported:
+            problems.extend(unsupported[1])
         price = prices.get(review.ticker)
+        # The unsupported range isn't kept, so a breach of the stated one still stands.
+        if (
+            unsupported
+            and (stated := unsupported[0]) is not None
+            and trading_open
+            and price is not None
+            and review.ticker not in exits
+            and (
+                price >= stated["realization_price_high"]
+                or (
+                    stated["invalidation_price"] is not None
+                    and price <= stated["invalidation_price"]
+                )
+            )
+        ):
+            mandatory.append(
+                f"{review.ticker} trades at {price:.2f}, past the range it was bought or last "
+                "reviewed on; a range moved without range_change_evidence doesn't answer that, "
+                "so exit or trim it, or name the new fact"
+            )
         if trading_open and price is not None and review.ticker not in exits:
             if price >= high:
-                problems.append(
+                mandatory.append(
                     f"{review.ticker} trades at {price:.2f}, at or above its overpriced bound "
                     f"{high:.2f}; trim or sell it, or raise the range with range_change_evidence"
                 )
             if price <= floor:
-                problems.append(
+                mandatory.append(
                     f"{review.ticker} trades at {price:.2f}, at or below its invalidation price "
                     f"{floor:.2f}; exit or trim, or set a new invalidation price with "
                     "range_change_evidence"
                 )
-    return "; ".join(problems) or None
+    if mandatory_only:
+        return "; ".join(mandatory) or None
+    return "; ".join([*problems, *(item for item in mandatory if item not in problems)]) or None
 
 
 def unanswered_challengers(
@@ -656,20 +794,28 @@ def unanswered_challengers(
     *,
     trading_open: bool = True,
     crisis: bool = False,
+    snapshot: LivePortfolioSnapshot | None = None,
 ) -> str | None:
-    """Say what the challenger reviews lack, when cash can't fund a candidate that clears the bar.
+    """Say what the challenger reviews lack, when cash or a holding slot can't take a candidate.
 
-    Each such candidate is tested against a named holding, which is reviewed as a fresh buy in the
-    same output. A swap needs both legs, with the sale freeing enough for the buy. A candidate the
-    review kept out can't also be bought. A closed market can't trade either leg, so nothing arms.
+    Each candidate that clears the bar while cash can't fund it, or while the book holds the most
+    positions it may, is tested against a named holding, which is reviewed as a fresh buy in the
+    same output. A swap needs both legs, with the sale freeing enough for the buy and, at the
+    holding limit, the whole slot. One sale funds one swap. A candidate the review kept out can't
+    also be bought. Challenges the review raised on its own are held to the same standard. A
+    closed market can't trade either leg, so nothing arms.
     """
     # No rotation during a panic: swapping one falling stock for another isn't de-risking.
     if run.mode != "live" or not trading_open or crisis:
         return None
-    snapshot = _starting_snapshot(conn, run)
-    if snapshot.buying_power >= MIN_INITIAL_POSITION * snapshot.account_equity:
+    snapshot = snapshot or _starting_snapshot(conn, run)
+    held = {
+        position.ticker: position for position in snapshot.positions if position.market_value > 0
+    }
+    short_of_cash = snapshot.buying_power < MIN_INITIAL_POSITION * snapshot.account_equity
+    book_full = len(held) >= MAX_HOLDINGS
+    if not (short_of_cash or book_full or result.challenger_reviews):
         return None
-    held = {position.ticker: position for position in snapshot.positions}
     episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
     reviews = {review.episode_id: review for review in result.thesis_reviews}
     challengers = {challenger.candidate: challenger for challenger in result.challenger_reviews}
@@ -694,13 +840,25 @@ def unanswered_challengers(
         # A line the broker still lists at no value isn't a holding to rank.
         if held[ticker].market_value > 0
     }
-    # The numbers anchor the choice of weakest; the review may depart from them only openly.
-    lowest = (
-        min(ratios, key=lambda ticker: ratios[ticker] or 0.0)
-        if ratios and None not in ratios.values()
-        else None
+    # The numbers anchor the choice of weakest; the review may depart from them only openly. A
+    # holding without a stated range has no ratio, which doesn't excuse the others.
+    ranked = {ticker: ratio for ticker, ratio in ratios.items() if ratio is not None}
+    lowest = min(ranked, key=lambda ticker: ranked[ticker]) if ranked else None
+    problems: list[str] = []
+    named = [authored.candidate for authored in result.challenger_reviews]
+    problems.extend(
+        f"{candidate} is challenged more than once; test it against one holding"
+        for candidate in sorted({item for item in named if named.count(item) > 1})
     )
-    problems = []
+    funders: dict[str, list[str]] = {}
+    for authored in result.challenger_reviews:
+        if authored.verdict == "swap":
+            funders.setdefault(authored.incumbent, []).append(authored.candidate)
+    problems.extend(
+        f"{incumbent} can fund only one swap, but {' and '.join(sorted(candidates))} both name it"
+        for incumbent, candidates in sorted(funders.items())
+        if len(candidates) > 1
+    )
     # A WATCHLIST whose own entry bound sits above the price the review read says buy by its
     # own rule; only cash stands in the way, so it faces a holding like a declared candidate.
     buyable_watchlist = {
@@ -712,8 +870,21 @@ def unanswered_challengers(
         and decision.reference_price <= decision.entry_price_max
     }
     declared = {item.ticker for item in result.candidates_considered if item.clears_entry_bar}
-    for candidate in sorted((declared | buyable_watchlist) - held.keys()):
+    owed = declared | buyable_watchlist if short_of_cash or book_full else set()
+    # Every challenge the review authored is checked, including one naming a holding: only the
+    # candidates the worker itself owes a challenge skip what's already held.
+    for candidate in sorted((owed - held.keys()) | challengers.keys()):
         challenger = challengers.get(candidate)
+        if challenger is not None and challenger.incumbent == candidate:
+            problems.append(
+                f"{candidate} can't challenge itself; name the holding it would replace"
+            )
+            continue
+        if challenger is not None and candidate in held:
+            problems.append(
+                f"the challenger review of {candidate} swaps for it, but {candidate} is already "
+                "held; a swap buys a new holding, so an ADD of it needs no challenger"
+            )
         if challenger is None:
             problems.append(
                 f"{candidate} clears the entry bar"
@@ -722,8 +893,12 @@ def unanswered_challengers(
                     if candidate in declared
                     else " (its WATCHLIST entry bound is above the price you read)"
                 )
-                + " but cash can't fund it; test it against your weakest holding in "
-                "challenger_reviews"
+                + (
+                    f" but the portfolio already holds {MAX_HOLDINGS} positions"
+                    if book_full
+                    else " but cash can't fund it"
+                )
+                + "; test it against your weakest holding in challenger_reviews"
             )
             continue
         incumbent = held.get(challenger.incumbent)
@@ -777,6 +952,11 @@ def unanswered_challengers(
                 f"swapping {challenger.incumbent} for {candidate} needs a SELL or TRIM of "
                 f"{challenger.incumbent} and a BUY of {candidate}"
             )
+        elif book_full and not (sale.decision == Decision.SELL and sale.final_target_weight == 0):
+            problems.append(
+                f"at {MAX_HOLDINGS} holdings the swap must free a whole slot: it must sell "
+                f"{challenger.incumbent} outright with a SELL, not a TRIM"
+            )
         else:
             freed = (
                 incumbent.market_value / snapshot.account_equity
@@ -793,6 +973,94 @@ def unanswered_challengers(
     return "; ".join(problems) or None
 
 
+def unfunded_purchases(
+    conn: sqlite3.Connection,
+    run: RuntimeRun,
+    result: AuthoredOutput,
+    *,
+    snapshot: LivePortfolioSnapshot | None = None,
+) -> str | None:
+    """Say so when the review's purchases need more cash than the account can spare.
+
+    Every purchase, a swap's or not, needs its target less what the account already holds of
+    it, less what its own paired sale frees; a sale's surplus never pays for another purchase,
+    as nothing makes the two depend on each other. Today's open purchases, not yet filled,
+    failed or canceled, reserve their cash the same way, and a holding already funding one of
+    them can't fund another swap until it resolves.
+    """
+    if run.mode != "live":
+        return None
+    snapshot = snapshot or _starting_snapshot(conn, run)
+    weights = {
+        position.ticker: position.market_value / snapshot.account_equity
+        for position in snapshot.positions
+    }
+    reserved = 0.0
+    committed: set[str] = set()
+    for ticker, target, sold, sale_target in conn.execute(
+        "SELECT o.ticker, json_extract(d.record_json, '$.final_target_weight'), sd.ticker, "
+        "json_extract(sd.record_json, '$.final_target_weight') FROM order_intents o "
+        "JOIN decision_records d ON d.decision_id=o.decision_id "
+        "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
+        "LEFT JOIN decision_records sd ON sd.decision_id=s.sell_decision_id "
+        "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='BUY' "
+        "AND julianday(o.created_at)>=julianday(?) AND NOT EXISTS (SELECT 1 FROM "
+        "broker_execution_events e WHERE e.order_intent_id=o.order_intent_id "
+        "AND e.status IN ('FILLED', 'FAILED', 'CANCELED'))",
+        (
+            run.execution_profile_id,
+            datetime.combine(
+                snapshot.captured_at.astimezone(NEW_YORK).date(), datetime.min.time(), NEW_YORK
+            ).isoformat(),
+        ),
+    ):
+        proceeds = (
+            max(0.0, weights.get(sold, 0.0) - (sale_target or 0.0)) if sold is not None else 0.0
+        )
+        reserved += max(0.0, target - weights.get(ticker, 0.0) - proceeds)
+        if sold is not None:
+            committed.add(sold)
+    sales = {
+        item.ticker: item
+        for item in result.decisions
+        if item.decision in {Decision.SELL, Decision.TRIM}
+    }
+    funders = {
+        challenger.candidate: challenger.incumbent
+        for challenger in result.challenger_reviews
+        if challenger.verdict == "swap" and challenger.incumbent in sales
+    }
+    problems = [
+        f"{incumbent} already funds an open swap from earlier today; it can't fund {candidate} "
+        "as well until that one fills or fails"
+        for candidate, incumbent in sorted(funders.items())
+        if incumbent in committed
+    ]
+    needed = sum(
+        max(
+            0.0,
+            item.final_target_weight
+            - weights.get(item.ticker, 0.0)
+            - (
+                weights.get(funders[item.ticker], 0.0)
+                - sales[funders[item.ticker]].final_target_weight
+                if item.ticker in funders
+                else 0.0
+            ),
+        )
+        for item in result.decisions
+        if item.decision in {Decision.BUY, Decision.ADD}
+    )
+    free = snapshot.buying_power / snapshot.account_equity - reserved
+    # Half a percentage point absorbs rounding in weights the agent states by hand.
+    if needed > free + 0.005:
+        problems.append(
+            f"its purchases need {needed:.1%} of the account in cash beyond what their own "
+            f"sales free, but only {max(0.0, free):.1%} is free after today's open purchases"
+        )
+    return "; ".join(problems) or None
+
+
 def unanswered_exposure(
     conn: sqlite3.Connection,
     run: RuntimeRun,
@@ -800,15 +1068,18 @@ def unanswered_exposure(
     *,
     trading_open: bool = True,
     now: datetime,
+    snapshot: LivePortfolioSnapshot | None = None,
 ) -> str | None:
     """Say so when the review owed an exposure decision and didn't give a real one.
 
     It's owed above the regime's band, and by Friday's pre-close review before the weekend.
-    Reducing needs at least one SELL or TRIM; holding needs only the reason.
+    Reducing needs SELL or TRIM records that take out more than the review's buys put in;
+    holding needs only the reason.
     """
     if run.mode != "live" or not trading_open:
         return None
-    exposure = exposure_check(conn, _starting_snapshot(conn, run), run.prepared_at)
+    snapshot = snapshot or _starting_snapshot(conn, run)
+    exposure = exposure_check(conn, snapshot, run.prepared_at)
     weekend = run.slot == "preclose" and now.astimezone(NEW_YORK).weekday() == 4
     if not exposure["over_exposed"] and not weekend:
         return None
@@ -826,6 +1097,20 @@ def unanswered_exposure(
         item.decision in {Decision.SELL, Decision.TRIM} for item in result.decisions
     ):
         return f"{why}; exposure_decision says reduce but records no SELL or TRIM"
+    weights = {
+        position.ticker: position.market_value / snapshot.account_equity
+        for position in snapshot.positions
+    }
+    change = sum(
+        item.final_target_weight - weights.get(item.ticker, 0.0)
+        for item in result.decisions
+        if item.decision in {Decision.SELL, Decision.TRIM, Decision.BUY, Decision.ADD}
+    )
+    if decision.action == "reduce" and change >= 0:
+        return (
+            f"{why}; exposure_decision says reduce but it sells less than it buys, "
+            f"leaving exposure {change:+.1%} where it was"
+        )
     return None
 
 
@@ -870,35 +1155,81 @@ def _review_shortfall(
     trading_open: bool,
     clock: Callable[[], datetime],
     crisis: bool = False,
+    snapshot: LivePortfolioSnapshot | None = None,
 ) -> tuple[str | None, dict[str, str]]:
     """What the trusted worker demands of a review, as (required, holdings gaps).
 
-    The hunt and due short calls are required outright. Holdings gaps come back apart, each
-    under the public cause the dashboard gives for it: a review with one is still accepted,
-    without its new buys.
+    The hunt, due short calls and the mandate's own answers (an exit owed to an invalidated
+    thesis or a breached range, a review owed to a protective trigger) are required outright,
+    whatever else the review does. Holdings gaps come back apart, each under the public cause
+    the dashboard gives for it: a review with one is still accepted, without its new buys.
+    Reviews short of a page each can't move a range, so the stated one decides every breach.
     """
     held = frozenset(
-        [position.ticker for position in _starting_snapshot(conn, run).positions]
+        [position.ticker for position in (snapshot or _starting_snapshot(conn, run)).positions]
         if run.mode == "live"
         else position_tickers(conn)
     )
+    standing = (
+        result
+        if activity.get("opens", 0) >= len(result.thesis_reviews)
+        else result.model_copy(
+            update={
+                "thesis_reviews": [
+                    review.model_copy(
+                        update={
+                            "realization_price_low": None,
+                            "realization_price_high": None,
+                            "invalidation_price": None,
+                            "range_basis": None,
+                        }
+                    )
+                    for review in result.thesis_reviews
+                ]
+            }
+        )
+    )
+    # A closed market defers an exit to the next review that can trade, but only a saved
+    # invalidation is still there for it to find.
+    unsaved_invalidations = [
+        review.ticker
+        for review in result.thesis_reviews
+        if review.state == "invalidated" and standing is not result
+    ]
     parts = [
         hunt_shortfall(result, activity, required, trading_open=trading_open, held=held),
         unanswered_short_calls(conn, run, clock().astimezone(NEW_YORK).date(), result),
         uncollected_x_citations(conn, result),
+        unreviewed_holdings(
+            conn,
+            run,
+            standing,
+            trading_open=trading_open,
+            crisis=crisis,
+            snapshot=snapshot,
+            mandatory_only=True,
+        ),
+        f"the invalidation of {', '.join(sorted(unsaved_invalidations))} can't be saved without "
+        "a page opened for each review, and while the market is closed nothing else carries it "
+        "to the next review"
+        if unsaved_invalidations and not trading_open and run.mode == "live"
+        else None,
     ]
     holdings = {
         "its holding reviews cited more sources than it opened": review_sources_gap(
             result, activity, required
         ),
         "it left a holding's review unanswered": unreviewed_holdings(
-            conn, run, result, trading_open=trading_open, crisis=crisis
+            conn, run, standing, trading_open=trading_open, crisis=crisis, snapshot=snapshot
         ),
         "it left a challenger to a holding unanswered": unanswered_challengers(
-            conn, run, result, trading_open=trading_open, crisis=crisis
+            conn, run, result, trading_open=trading_open, crisis=crisis, snapshot=snapshot
         ),
         "it left the portfolio's exposure unanswered": unanswered_exposure(
-            conn, run, result, trading_open=trading_open, now=clock()
+            conn, run, result, trading_open=trading_open, now=clock(), snapshot=snapshot
+        ),
+        "its purchases need more cash than the account can spare": unfunded_purchases(
+            conn, run, result, snapshot=snapshot
         ),
         "it left a held-back buy undecided": undecided_held_back_buys(conn, run, result),
     }
@@ -1000,6 +1331,23 @@ def execute_attempt(
             if run.mode == "live"
             else None
         )
+        # The review is judged on the account as it stands once refreshed, and only a holding's
+        # current episode, under its own ticker, can be reviewed or challenged.
+        reviewed = (
+            (_latest_snapshot(conn, run, clock()) or _starting_snapshot(conn, run))
+            if run.mode == "live"
+            else None
+        )
+        current_episodes = (
+            {
+                ticker: episode["episode_id"]
+                for ticker, episode in live_holding_episodes(
+                    conn, run.account_id, reviewed.captured_at
+                ).items()
+            }
+            if reviewed is not None
+            else None
+        )
         path = Path(run.intake_path)
         if not path.is_file():
             raise RunnerFailure("intake_missing")
@@ -1061,7 +1409,7 @@ def execute_attempt(
         attempt_log = log_root / attempt.attempt_id
 
         def author(text: str, log_dir: Path, budget: float) -> AuthoredOutput:
-            return runner(
+            output: AuthoredOutput = runner(
                 text,
                 model=model,
                 log_dir=log_dir,
@@ -1070,11 +1418,25 @@ def execute_attempt(
                 cancelled=lambda: get_attempt(conn, attempt.attempt_id).status != "running",
                 **effort_option,
             )
+            if current_episodes is None:
+                return output
+            # A review naming another ticker's or a closed episode is dropped: it creates no
+            # obligation and protects no sale. A challenge naming one is a gap the challenger
+            # check reports.
+            return output.model_copy(
+                update={
+                    "thesis_reviews": [
+                        review
+                        for review in output.thesis_reviews
+                        if current_episodes.get(review.ticker) == review.episode_id
+                    ]
+                }
+            )
 
         result = author(prompt, attempt_log, timeout_seconds)
         activity = research_activity(attempt_log)
         shortfall, gaps = _review_shortfall(
-            conn, run, result, activity, required, trading_open, clock, crisis
+            conn, run, result, activity, required, trading_open, clock, crisis, reviewed
         )
         passes: list[dict[str, Any]] = [
             {"activity": activity, "shortfall": shortfall, "review_gap": "; ".join(gaps.values())}
@@ -1108,7 +1470,7 @@ def execute_attempt(
             # The retry amends the first answer, so pages either session opened count toward it.
             activity = {key: activity[key] + retry_activity[key] for key in activity}
             shortfall, gaps = _review_shortfall(
-                conn, run, result, activity, required, trading_open, clock, crisis
+                conn, run, result, activity, required, trading_open, clock, crisis, reviewed
             )
             passes.append(
                 {

@@ -410,7 +410,6 @@ CASH_SHORT: dict[str, tuple[float, float, float]] = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_reduce_answer_must_sell_more_than_it_buys(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -435,7 +434,6 @@ def test_a_reduce_answer_must_sell_more_than_it_buys(tmp_path: Path) -> None:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_review_without_buys_that_ignores_a_breached_invalidation_price_does_not_complete(
     tmp_path: Path,
 ) -> None:
@@ -469,7 +467,6 @@ def test_a_review_without_buys_that_ignores_a_breached_invalidation_price_does_n
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_the_review_is_judged_against_the_refreshed_account(tmp_path: Path) -> None:
     from tests.storage.test_holding_reviews import snapshot_at
 
@@ -617,7 +614,6 @@ def test_a_buy_it_cannot_submit_is_set_aside_without_costing_the_reviews_exits(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("with_buy", [False, True])
 @pytest.mark.parametrize(
     ("attribution", "evidence"),
@@ -729,7 +725,6 @@ def test_thesis_reviews_without_their_own_opened_pages_are_not_saved(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_without_a_collector_the_review_is_judged_on_the_newest_snapshot(tmp_path: Path) -> None:
     from tests.storage.test_holding_reviews import snapshot_at
 
@@ -863,7 +858,6 @@ def test_a_floor_lowered_on_a_rejected_market_story_keeps_the_old_statement_and_
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_sale_two_swaps_name_never_runs_alone_once_both_buys_are_held(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -893,7 +887,6 @@ def test_a_sale_two_swaps_name_never_runs_alone_once_both_buys_are_held(tmp_path
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_candidate_challenged_twice_releases_neither_sale(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -920,7 +913,6 @@ def test_a_candidate_challenged_twice_releases_neither_sale(tmp_path: Path) -> N
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_set_aside_buy_cannot_stand_in_for_an_exit_the_review_owes(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED, slot="preclose")
@@ -1312,9 +1304,8 @@ def test_a_statement_recorded_after_preparation_binds_the_review(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_two_swaps_that_each_fit_alone_cannot_spend_the_same_cash_twice(tmp_path: Path) -> None:
-    from app.reason.worker import unfunded_purchases  # type: ignore[attr-defined]
+    from app.reason.worker import unfunded_purchases
 
     conn = connect(tmp_path / "boustrategy.db")
     # $100 of equity with $4 in cash; each swap's $8 buy is funded by a $4 sale.
@@ -1365,9 +1356,8 @@ def test_two_swaps_that_each_fit_alone_cannot_spend_the_same_cash_twice(tmp_path
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_holding_already_funding_an_open_swap_cant_fund_another(tmp_path: Path) -> None:
-    from app.reason.worker import unfunded_purchases  # type: ignore[attr-defined]
+    from app.reason.worker import unfunded_purchases
 
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -1423,7 +1413,6 @@ def test_a_holding_already_funding_an_open_swap_cant_fund_another(tmp_path: Path
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_stale_crisis_review_still_owes_its_exits(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)
@@ -1745,9 +1734,8 @@ def test_a_funding_holding_that_loses_value_while_the_review_is_written_authoriz
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_swap_and_an_ordinary_purchase_share_the_same_cash(tmp_path: Path) -> None:
-    from app.reason.worker import unfunded_purchases  # type: ignore[attr-defined]
+    from app.reason.worker import unfunded_purchases
 
     conn = connect(tmp_path / "boustrategy.db")
     # $100 of equity with $8 in cash and a $4 MU holding.
@@ -1777,9 +1765,8 @@ def test_a_swap_and_an_ordinary_purchase_share_the_same_cash(tmp_path: Path) -> 
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_one_sales_surplus_never_pays_for_another_purchase(tmp_path: Path) -> None:
-    from app.reason.worker import unfunded_purchases  # type: ignore[attr-defined]
+    from app.reason.worker import unfunded_purchases
 
     conn = connect(tmp_path / "boustrategy.db")
     # $4 in cash; MU is worth $4 and TSM $16.
@@ -1888,7 +1875,6 @@ def test_a_sale_dropped_when_policy_rejects_its_buy_reads_as_hold(tmp_path: Path
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("with_buy", [False, True])
 def test_a_review_without_its_own_opened_pages_cant_answer_a_breach(
     tmp_path: Path, with_buy: bool
@@ -1935,7 +1921,6 @@ def test_a_review_without_its_own_opened_pages_cant_answer_a_breach(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_two_reviews_of_one_episode_are_sent_back_and_the_attempt_ends(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)
@@ -1966,8 +1951,10 @@ def test_two_reviews_of_one_episode_are_sent_back_and_the_attempt_ends(tmp_path:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
-@pytest.mark.parametrize("rejected_exit", [False, True])
+@pytest.mark.parametrize(
+    "rejected_exit",
+    [False, pytest.param(True, marks=pytest.mark.xfail(strict=True, reason="049b"))],
+)
 def test_an_invalidation_without_its_own_opened_pages_still_owes_its_exit(
     tmp_path: Path, rejected_exit: bool
 ) -> None:
@@ -2008,7 +1995,6 @@ def test_an_invalidation_without_its_own_opened_pages_still_owes_its_exit(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_invalidation_of_a_closed_episode_releases_no_sale(tmp_path: Path) -> None:
     from tests.storage.test_holding_reviews import snapshot_at
 
@@ -2216,10 +2202,7 @@ def _dispositions(conn: sqlite3.Connection) -> list[tuple[str, str, str | None]]
     )
 
 
-@pytest.mark.parametrize(
-    "named_episode",
-    [None, "MU", pytest.param("NVDA", marks=pytest.mark.xfail(strict=True, reason="049b"))],
-)
+@pytest.mark.parametrize("named_episode", [None, "MU", "NVDA"])
 def test_an_invalidation_naming_another_holdings_episode_protects_no_sale(
     tmp_path: Path, named_episode: str | None
 ) -> None:
@@ -2297,7 +2280,6 @@ def test_an_invalidation_naming_another_holdings_episode_protects_no_sale(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize(
     "obligation",
     [
@@ -2509,7 +2491,6 @@ def test_a_price_free_invalidation_recorded_while_the_review_is_written_binds_it
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("duplicate", ["decision_id", "actionable_ticker"])
 def test_a_duplicated_record_is_sent_back_and_ends_the_attempt_without_an_order(
     tmp_path: Path, duplicate: str
@@ -2610,7 +2591,6 @@ def _cash_author(
     return author
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize(
     ("holdings", "decisions", "swaps"),
     [

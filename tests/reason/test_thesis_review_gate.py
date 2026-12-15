@@ -1249,7 +1249,6 @@ TEN_HOLDINGS: dict[str, tuple[float, float, float]] = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_full_book_needs_a_challenger_even_with_cash_and_frees_its_slot_with_a_full_sale(
     tmp_path: Path,
 ) -> None:
@@ -1305,7 +1304,6 @@ def test_a_full_book_needs_a_challenger_even_with_cash_and_frees_its_slot_with_a
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_one_funding_sale_cannot_fund_two_swap_buys(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -1340,7 +1338,6 @@ def test_one_funding_sale_cannot_fund_two_swap_buys(tmp_path: Path) -> None:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_the_weakest_holding_is_named_among_those_with_a_ratio(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED).model_copy(
@@ -1373,7 +1370,6 @@ def test_the_weakest_holding_is_named_among_those_with_a_ratio(tmp_path: Path) -
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_authored_challenger_is_checked_even_when_cash_could_fund_the_candidate(
     tmp_path: Path,
 ) -> None:
@@ -1505,7 +1501,6 @@ def test_completion_that_cannot_be_recorded_releases_no_live_order(tmp_path: Pat
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_authored_challenger_naming_a_held_candidate_is_checked_not_skipped(
     tmp_path: Path,
 ) -> None:
@@ -1905,7 +1900,6 @@ def _full_book_author(
     return author
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_partial_sale_frees_no_slot_at_the_holding_limit(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, TEN_HOLDINGS)
@@ -1987,7 +1981,6 @@ def test_one_pending_entrant_frees_no_slot_for_an_unrelated_purchase(tmp_path: P
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_holding_an_open_swap_already_sells_cannot_fund_another_at_the_holding_limit(
     tmp_path: Path,
 ) -> None:

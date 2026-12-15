@@ -4,8 +4,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-
 from app.reason.codex_runner import RunnerFailure, research_activity, run_codex
 from app.reason.worker import (
     HUNT_MINIMUM,
@@ -13,6 +11,7 @@ from app.reason.worker import (
     hunt_shortfall,
     public_narrative_gap,
     review_sources_gap,
+    unsubmittable_calls,
 )
 from app.schemas.decision_record import InvestmentDecisionRecord
 from app.schemas.public_authoring import PublicNarrative
@@ -345,49 +344,46 @@ def test_no_retry_when_the_time_budget_is_spent(tmp_path: Path, monkeypatch: Any
 
 
 def test_an_actionable_decision_must_carry_the_price_the_review_read() -> None:
-    record = InvestmentDecisionRecord.model_validate(valid_decision_record_data())
-    ledger = [candidate(record.ticker, str(record.decision)), candidate("TSM"), candidate("MSFT")]
-    unpriced = AuthoredOutput(
-        decisions=[record], candidates_considered=ledger, public_summary="One buy."
+    record = InvestmentDecisionRecord.model_validate(submittable_decision_record_data())
+    unpriced_buy = record.model_copy(update={"reference_price": None, "reference_price_at": None})
+    unpriced_sale = unpriced_buy.model_copy(
+        update={"decision": "SELL", "proposed_target_weight": 0.0, "final_target_weight": 0.0}
     )
 
-    shortfall = hunt_shortfall(unpriced, {"opens": 3}, 3)
-    assert shortfall is not None and "has no reference_price" in shortfall
-
-    priced = unpriced.model_copy(
-        update={
-            "decisions": [
-                record.model_copy(
-                    update={
-                        "reference_price": 200.0,
-                        "reference_price_at": datetime(2026, 9, 11, 19, 0, tzinfo=UTC),
-                        "public_narrative": PublicNarrative.model_validate(public_story()),
-                    }
-                )
-            ]
-        }
+    buy = unsubmittable_calls(AuthoredOutput(decisions=[unpriced_buy], public_summary="Buy."))
+    sale = hunt_shortfall(
+        AuthoredOutput(decisions=[unpriced_sale], public_summary="Sale."), {"opens": 0}, 0
     )
-    assert hunt_shortfall(priced, {"opens": 3}, 3) is None
+    priced = unsubmittable_calls(AuthoredOutput(decisions=[record], public_summary="Buy."))
+
+    assert "has no reference_price" in buy[record.decision_id]
+    assert sale is not None and "SELL NVDA has no reference_price" in sale
+    assert priced == {}
 
 
 def test_a_review_while_the_market_is_closed_puts_ideas_on_the_watchlist() -> None:
-    record = InvestmentDecisionRecord.model_validate(valid_decision_record_data()).model_copy(
-        update={
-            "reference_price": 200.0,
-            "reference_price_at": datetime(2026, 9, 11, 22, 15, tzinfo=UTC),
-            "public_narrative": PublicNarrative.model_validate(public_story()),
-        }
+    record = InvestmentDecisionRecord.model_validate(submittable_decision_record_data())
+    buy = AuthoredOutput(decisions=[record], public_summary="Buy.")
+    watch = AuthoredOutput(
+        decisions=[
+            record.model_copy(
+                update={
+                    "decision": "WATCHLIST",
+                    "proposed_target_weight": 0.0,
+                    "final_target_weight": 0.0,
+                }
+            )
+        ],
+        public_summary="Watchlist.",
     )
-    ledger = [candidate(record.ticker, str(record.decision)), candidate("TSM"), candidate("MSFT")]
-    buy = AuthoredOutput(decisions=[record], candidates_considered=ledger, public_summary="Buy.")
 
-    closed = hunt_shortfall(buy, {"opens": 3}, 3, trading_open=False)
-    assert closed is not None and "while the market is closed" in closed and "WATCHLIST" in closed
-    assert hunt_shortfall(buy, {"opens": 3}, 3, trading_open=True) is None
+    closed = unsubmittable_calls(buy, trading_open=False)
+    open_market = unsubmittable_calls(buy, trading_open=True)
+    watched = unsubmittable_calls(watch, trading_open=False)
 
-    watch = [candidate(record.ticker, "WATCHLIST"), candidate("TSM"), candidate("MSFT")]
-    researched = AuthoredOutput(candidates_considered=watch, public_summary="Watchlist.")
-    assert hunt_shortfall(researched, {"opens": 3}, 3, trading_open=False) is None
+    assert "while the market is closed" in closed[record.decision_id]
+    assert "WATCHLIST" in closed[record.decision_id]
+    assert open_market == {} and watched == {}
 
 
 def test_a_short_call_carries_its_price_and_story_and_may_be_made_while_closed() -> None:
@@ -406,29 +402,22 @@ def test_a_short_call_carries_its_price_and_story_and_may_be_made_while_closed()
             },
         }
     )
-    ledger = [candidate(record.ticker, "SHORT_WATCHLIST"), candidate("TSM"), candidate("MSFT")]
-    unpriced = AuthoredOutput(
-        decisions=[record], candidates_considered=ledger, public_summary="One short idea."
-    )
-
-    shortfall = hunt_shortfall(unpriced, {"opens": 3}, 3)
-    assert shortfall is not None and "has no reference_price" in shortfall
-    assert "public_narrative" in shortfall
-
-    priced = unpriced.model_copy(
+    priced = record.model_copy(
         update={
-            "decisions": [
-                record.model_copy(
-                    update={
-                        "reference_price": 200.0,
-                        "reference_price_at": datetime(2026, 9, 11, 22, 15, tzinfo=UTC),
-                        "public_narrative": PublicNarrative.model_validate(public_story()),
-                    }
-                )
-            ]
+            "reference_price": 200.0,
+            "reference_price_at": datetime(2026, 9, 11, 22, 15, tzinfo=UTC),
+            "public_narrative": PublicNarrative.model_validate(public_story()),
         }
     )
-    assert hunt_shortfall(priced, {"opens": 3}, 3, trading_open=False) is None
+
+    unpriced = unsubmittable_calls(AuthoredOutput(decisions=[record], public_summary="Short."))
+    closed = unsubmittable_calls(
+        AuthoredOutput(decisions=[priced], public_summary="Short."), trading_open=False
+    )
+
+    assert "has no reference_price" in unpriced[record.decision_id]
+    assert "public_narrative" in unpriced[record.decision_id]
+    assert closed == {}
 
 
 def test_a_short_removal_records_its_price_without_a_public_story() -> None:
@@ -540,24 +529,20 @@ def test_a_decision_that_used_x_must_link_its_posts() -> None:
 
 
 def test_a_buy_shows_its_range_arithmetic_and_an_entry_bound_below_fully_priced() -> None:
-    def shortfall(**overrides: object) -> str:
+    def problems(**overrides: object) -> str:
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), **overrides}
+            {**submittable_decision_record_data(), **overrides}
         )
-        output = AuthoredOutput(
-            decisions=[record],
-            candidates_considered=[candidate("NVDA", "BUY")],
-            public_summary="Buy.",
-        )
-        return hunt_shortfall(output, {"opens": 3}, HUNT_MINIMUM) or ""
+        output = AuthoredOutput(decisions=[record], public_summary="Buy.")
+        return unsubmittable_calls(output).get(record.decision_id, "")
 
-    unexplained = shortfall(range_basis=None)
-    chasing = shortfall(entry_price_max=265.0)
-    sound = shortfall()
+    unexplained = problems(range_basis=None)
+    chasing = problems(entry_price_max=265.0)
+    sound = problems()
 
     assert "with the arithmetic in range_basis" in unexplained
-    assert "entry_price_max must sit below its realization_price_low" in chasing
-    assert "range_basis" not in sound and "entry_price_max must" not in sound
+    assert "entry_price_max at or above its realization_price_low" in chasing
+    assert sound == ""
 
 
 def report_model(folder: Path, model: str) -> None:
@@ -657,10 +642,7 @@ def test_a_failed_correction_records_only_what_the_correcting_session_reported(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_review_exempt_from_the_hunt_still_needs_a_market_a_price_a_range_and_a_story() -> None:
-    from app.reason.worker import unsubmittable_calls  # type: ignore[attr-defined]
-
     record = InvestmentDecisionRecord.model_validate(submittable_decision_record_data())
 
     def problems(trading_open: bool = True, **changes: object) -> str:
@@ -669,7 +651,7 @@ def test_a_review_exempt_from_the_hunt_still_needs_a_market_a_price_a_range_and_
         )
         exempt = hunt_shortfall(output, {"opens": 0}, 0, trading_open=trading_open)
         assert exempt is None
-        return unsubmittable_calls(output, trading_open=trading_open).get(record.decision_id, "")  # type: ignore[no-any-return]
+        return unsubmittable_calls(output, trading_open=trading_open).get(record.decision_id, "")
 
     sound = problems()
     closed = problems(trading_open=False)
@@ -684,7 +666,6 @@ def test_a_review_exempt_from_the_hunt_still_needs_a_market_a_price_a_range_and_
     assert "public_narrative" in untold
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_exit_is_never_held_up_over_its_public_story() -> None:
     sale = InvestmentDecisionRecord.model_validate(
         {
@@ -711,7 +692,6 @@ def test_an_exit_is_never_held_up_over_its_public_story() -> None:
     assert hunting is None
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_review_exempt_from_the_hunt_still_opens_a_page_per_thesis_review() -> None:
     reviews = [
         AuthoredThesisReview(
@@ -762,7 +742,6 @@ def test_a_find_in_page_is_not_a_page_opened(tmp_path: Path) -> None:
     assert (activity["opens"], activity["searches"]) == (3, 1)
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_one_ticker_gets_one_actionable_record() -> None:
     trim = InvestmentDecisionRecord.model_validate(
         {
@@ -783,7 +762,6 @@ def test_one_ticker_gets_one_actionable_record() -> None:
     assert shortfall and "MU has more than one BUY, ADD, TRIM or SELL record" in shortfall
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_two_records_cannot_share_a_decision_id() -> None:
     sale = InvestmentDecisionRecord.model_validate(
         {
