@@ -1248,7 +1248,6 @@ def test_a_holding_whose_quantity_changes_while_the_review_is_written_authorizes
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("source", ["operator_statement", "filled_add"])
 def test_a_statement_recorded_after_preparation_binds_the_review(
     tmp_path: Path, source: str

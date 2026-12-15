@@ -1409,6 +1409,13 @@ def execute_attempt(
         captured = (
             _authorization_facts(conn, run, reviewed, clock()) if reviewed is not None else None
         )
+        # Statements recorded after preparation but before the refreshed account bind the
+        # review too, so it is judged as of that account.
+        judged = (
+            run.model_copy(update={"prepared_at": max(run.prepared_at, reviewed.captured_at)})
+            if reviewed is not None
+            else run
+        )
         path = Path(run.intake_path)
         if not path.is_file():
             raise RunnerFailure("intake_missing")
@@ -1497,7 +1504,7 @@ def execute_attempt(
         result = author(prompt, attempt_log, timeout_seconds)
         activity = research_activity(attempt_log)
         shortfall, gaps = _review_shortfall(
-            conn, run, result, activity, required, trading_open, clock, crisis, reviewed
+            conn, judged, result, activity, required, trading_open, clock, crisis, reviewed
         )
         passes: list[dict[str, Any]] = [
             {"activity": activity, "shortfall": shortfall, "review_gap": "; ".join(gaps.values())}
@@ -1531,7 +1538,7 @@ def execute_attempt(
             # The retry amends the first answer, so pages either session opened count toward it.
             activity = {key: activity[key] + retry_activity[key] for key in activity}
             shortfall, gaps = _review_shortfall(
-                conn, run, result, activity, required, trading_open, clock, crisis, reviewed
+                conn, judged, result, activity, required, trading_open, clock, crisis, reviewed
             )
             passes.append(
                 {
@@ -1765,7 +1772,7 @@ def execute_attempt(
                 if bound is None or _authorization_facts(conn, run, bound, now) != captured:
                     raise ValueError("snapshot_stale")
                 bound_shortfall, bound_gaps = _review_shortfall(
-                    conn, run, authored, activity, required, trading_open, clock, crisis, bound
+                    conn, judged, authored, activity, required, trading_open, clock, crisis, bound
                 )
                 if bound_shortfall is not None or frozenset(bound_gaps) != authored_gaps:
                     raise ValueError("snapshot_stale")
