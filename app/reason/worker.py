@@ -943,6 +943,9 @@ def execute_attempt(
         reasoning_effort=reasoning_effort,
     )
     run = get_run(conn, run_id)
+    # The log of the authoring session whose answer is being used, or that was running when the
+    # attempt failed: the model it reports is the one the attempt is attributed to.
+    answer_log = log_root / attempt.attempt_id
     try:
         crisis = run.mode == "live" and bool(
             crisis_reasons(conn, _starting_snapshot(conn, run), clock())
@@ -1084,6 +1087,7 @@ def execute_attempt(
             if len(amended.encode()) > MAX_PROMPT_BYTES:
                 amended = fit_prompt(head, intake.decode("utf-8"), facts + correction)
             first_result, first_shortfall, first_gaps = result, shortfall, gaps
+            answer_log = second_log
             result = author(amended, second_log, remaining)
             retry_activity = research_activity(second_log)
             # The retry amends the first answer, so pages either session opened count toward it.
@@ -1102,6 +1106,7 @@ def execute_attempt(
                 # The retry made things worse: the first answer met every required check, so it
                 # stands, with only its holdings gap, which partial acceptance handles below.
                 result, shortfall, gaps = first_result, None, first_gaps
+                answer_log = attempt_log
                 passes.append({"kept_first_pass": True})
         _record_research(attempt_log, passes, result)
         if shortfall:
@@ -1494,7 +1499,7 @@ def execute_attempt(
                 status="completed" if count else "no_action",
                 public_summary=result.public_summary,
                 commit=False,
-                observed_model=observed_model_from_events(attempt_log),
+                observed_model=observed_model_from_events(answer_log),
             )
     except LeaseLost:
         with immediate(conn):
@@ -1554,5 +1559,5 @@ def execute_attempt(
             clock(),
             status=status,
             reason=reason,
-            observed_model=observed_model_from_events(diagnostic),
+            observed_model=observed_model_from_events(answer_log),
         )

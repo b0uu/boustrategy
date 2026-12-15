@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from app.reason.codex_runner import research_activity, run_codex
+from app.reason.codex_runner import RunnerFailure, research_activity, run_codex
 from app.reason.worker import (
     HUNT_MINIMUM,
     execute_attempt,
@@ -553,3 +553,100 @@ def test_a_buy_shows_its_range_arithmetic_and_an_entry_bound_below_fully_priced(
     assert "with the arithmetic in range_basis" in unexplained
     assert "entry_price_max must sit below its realization_price_low" in chasing
     assert "range_basis" not in sound and "entry_price_max must" not in sound
+
+
+def report_model(folder: Path, model: str) -> None:
+    with (folder / "events.jsonl").open("a", encoding="utf-8") as log:
+        log.write("\n" + json.dumps({"type": "turn.started", "model": model}) + "\n")
+
+
+def test_a_corrected_review_records_the_model_that_wrote_the_accepted_answer(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+    calls = 0
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        nonlocal calls
+        calls += 1
+        log_dir: Path = kwargs["log_dir"]
+        if calls == 1:
+            events(log_dir, searches=1)
+            report_model(log_dir, "first-model")
+            return AuthoredOutput(public_summary="No action.")
+        events(log_dir, searches=4, opens=6)
+        report_model(log_dir, "second-model")
+        return HUNTED
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "m",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: NOW,
+        hunt_minimum=3,
+    )
+
+    assert (attempt.status, attempt.observed_model, calls) == ("no_action", "second-model", 2)
+    conn.close()
+
+
+def test_a_failed_correction_records_only_what_the_correcting_session_reported(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    reported = paper_run(conn, tmp_path, run_id="reported")
+    silent = paper_run(conn, tmp_path, run_id="silent")
+    calls = 0
+
+    def stubborn(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        nonlocal calls
+        calls += 1
+        log_dir: Path = kwargs["log_dir"]
+        events(log_dir, searches=1)
+        report_model(log_dir, "first-model" if calls % 2 else "second-model")
+        return AuthoredOutput(public_summary="No action.")
+
+    def crashing(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        nonlocal calls
+        calls += 1
+        log_dir: Path = kwargs["log_dir"]
+        if calls % 2:
+            events(log_dir, searches=1)
+            report_model(log_dir, "first-model")
+            return AuthoredOutput(public_summary="No action.")
+        raise RunnerFailure("runner_failed")
+
+    insufficient = execute_attempt(
+        conn,
+        reported.run_id,
+        "m",
+        log_root=tmp_path / "logs",
+        runner=stubborn,
+        clock=lambda: NOW,
+        hunt_minimum=3,
+    )
+    crashed = execute_attempt(
+        conn,
+        silent.run_id,
+        "m",
+        log_root=tmp_path / "logs",
+        runner=crashing,
+        clock=lambda: NOW,
+        hunt_minimum=3,
+    )
+
+    assert (insufficient.status, insufficient.reason, insufficient.observed_model) == (
+        "failed",
+        "insufficient_research",
+        "second-model",
+    )
+    assert (crashed.status, crashed.reason, crashed.observed_model) == (
+        "failed",
+        "runner_failed",
+        None,
+    )
+    assert calls == 4
+    conn.close()
