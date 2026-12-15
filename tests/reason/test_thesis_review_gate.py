@@ -1544,7 +1544,6 @@ def test_an_authored_challenger_naming_a_held_candidate_is_checked_not_skipped(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_full_book_intake_explains_the_slot_limit_and_the_outright_sale(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, TEN_HOLDINGS)

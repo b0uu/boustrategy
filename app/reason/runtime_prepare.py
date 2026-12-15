@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.paper.broker import cash_balance
+from app.policy.catalog import MAX_HOLDINGS
 from app.reason.codex_runner import MAX_PROMPT_BYTES, RunnerFailure
 from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.schemas.live_execution import ExecutionProfile
@@ -231,6 +232,16 @@ def assemble_intake(
             if snapshot.buying_power < minimum
             else None
         )
+        held = sum(1 for position in snapshot.positions if position.market_value > 0)
+        book_full = (
+            f"The account holds {held} positions, the most it may hold ({MAX_HOLDINGS}), so a "
+            "new holding needs a free slot whatever the cash. Test every candidate that clears "
+            "the entry bar against your weakest holding in challenger_reviews. A swap must sell "
+            "that holding outright, a SELL to a final_target_weight of 0; a TRIM or a SELL that "
+            "keeps part of it frees no slot."
+            if held >= MAX_HOLDINGS
+            else None
+        )
     else:
         facts = {
             "mode": "paper",
@@ -377,6 +388,8 @@ def assemble_intake(
     )
     if run.mode == "live" and cash_shortfall:
         sections.extend(["# Cash can't fund a new position", cash_shortfall])
+    if run.mode == "live" and book_full:
+        sections.extend(["# The portfolio holds the most positions it may", book_full])
     if run.mode == "live":
         sections.extend(
             [
