@@ -1026,8 +1026,7 @@ def unanswered_challengers(
                 - sale.final_target_weight
                 + snapshot.buying_power / snapshot.account_equity
             )
-            # Half a percentage point absorbs rounding in weights the agent states by hand.
-            if buy.final_target_weight > freed + 0.005:
+            if buy.final_target_weight > freed:
                 problems.append(
                     f"the BUY of {candidate} at {buy.final_target_weight:.1%} needs more than "
                     f"the {freed:.1%} that selling {challenger.incumbent} to "
@@ -1115,8 +1114,7 @@ def unfunded_purchases(
         if item.decision in {Decision.BUY, Decision.ADD}
     )
     free = snapshot.buying_power / snapshot.account_equity - reserved
-    # Half a percentage point absorbs rounding in weights the agent states by hand.
-    if needed > free + 0.005:
+    if needed > free:
         problems.append(
             f"its purchases need {needed:.1%} of the account in cash beyond what their own "
             f"sales free, but only {max(0.0, free):.1%} is free after today's open purchases"
