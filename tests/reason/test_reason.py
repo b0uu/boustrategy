@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import sys
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
@@ -7,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.policy.decision_policy import PortfolioContext
+from app.prices.cache import PricesUnavailable, upsert_daily_prices
 from app.reason.intake import build_intake
 from app.reason.run import (
     _completed_digest_runs,
@@ -18,7 +20,7 @@ from app.reason.run import (
 )
 from app.regime.rules import Component, RegimeScore
 from app.schemas.decision_record import RegimeState
-from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
+from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot, LivePosition
 from app.schemas.order_intent import ExecutionMode
 from app.state.pipeline import DecisionStatus, ProcessOutcome
 from app.storage.database import connect
@@ -26,6 +28,7 @@ from app.storage.records import save_live_portfolio_snapshot
 from app.triggers.store import insert_trigger
 from tests.fixtures.decision_records import valid_decision_record_data
 from tests.paper.test_paper import _intent
+from tests.prices.test_cache import price_bar
 
 
 def test_pending_intent_refresh_starts_on_new_york_session_date(tmp_path: Path) -> None:
@@ -462,6 +465,176 @@ def test_prepare_refreshes_pending_intents_and_writes_receipt(
     assert result.completed_digest_runs == ["2026-06-10-morning"]
     receipt = json.loads((tmp_path / "out" / "preparation.json").read_text(encoding="utf-8"))
     assert receipt["bundle_path"].endswith("bundle.md")
+    conn.close()
+
+
+def _seed_exited_and_passed_tickers(conn: sqlite3.Connection, tmp_path: Path) -> Path:
+    from tests.reason.test_live_submit import _profile
+
+    conn.execute(
+        "INSERT INTO x_runs (run_id, slot, started_at, finished_at, status) VALUES "
+        "('2026-06-10-morning', 'morning', '2026-06-10', '2026-06-10', 'digested')"
+    )
+    for snapshot_id, captured_at, tickers in (
+        ("snap_before_exit", datetime(2026, 6, 1, 15, tzinfo=UTC), ["COHR", "NVDA"]),
+        ("snap_after_exit", datetime(2026, 6, 8, 15, tzinfo=UTC), ["NVDA"]),
+    ):
+        save_live_portfolio_snapshot(
+            conn,
+            LivePortfolioSnapshot(
+                portfolio_snapshot_id=snapshot_id,
+                execution_profile_id="codex",
+                broker_account_fingerprint="0" * 16,
+                captured_at=captured_at,
+                account_equity=100,
+                buying_power=50,
+                positions=[LivePosition(ticker=ticker, market_value=25) for ticker in tickers],
+            ),
+            _profile(),
+        )
+    conn.execute(
+        "INSERT INTO decision_records (decision_id, created_at, ticker, decision, record_json) "
+        "VALUES ('dec_avgo', '2026-05-01T14:00:00+00:00', 'AVGO', 'PASS', '{}')"
+    )
+    conn.execute(
+        "INSERT INTO review_ledgers VALUES (?, ?, ?)",
+        (
+            "attempt_hunt",
+            json.dumps(
+                {
+                    "candidates": [
+                        {"ticker": "PLTR", "outcome": "PASS"},
+                        {"ticker": "MRVL", "outcome": "WATCHLIST"},
+                    ]
+                }
+            ),
+            "2026-06-05T15:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    upsert_daily_prices(conn, [price_bar("COHR", date(2026, 6, 1))])
+    digest_dir = tmp_path / "digests"
+    digest_dir.mkdir()
+    (digest_dir / "2026-06-10.md").write_text("# digest\n", encoding="utf-8")
+    watchlist = tmp_path / "watchlist.md"
+    watchlist.write_text("- NVDA \N{EM DASH} approved\n", encoding="utf-8")
+    return watchlist
+
+
+def test_prepare_keeps_pricing_exited_and_passed_tickers_without_triggering_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    watchlist = _seed_exited_and_passed_tickers(conn, tmp_path)
+    refreshed: dict[str, tuple[date, date]] = {}
+    earnings_tickers: list[str] = []
+    trigger_tickers: list[str] = []
+
+    def fake_refresh(conn: object, ticker: str, start: date, end: date) -> int:
+        refreshed[ticker] = (start, end)
+        return 1
+
+    def fake_earnings(conn: object, ticker: str, today: date) -> int:
+        earnings_tickers.append(ticker)
+        return 0
+
+    def fake_triggers(conn: object, tickers: list[str], on_date: date) -> dict[str, int]:
+        trigger_tickers.extend(tickers)
+        return {}
+
+    def fake_build(
+        conn: object, on_date: date, out_dir: str | Path, digest_dir: str | Path, **kwargs: object
+    ) -> Path:
+        path = Path(out_dir) / "bundle.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# bundle\n", encoding="utf-8")
+        return path
+
+    score = RegimeScore(RegimeState.GREEN, 4, {"test": Component(1.0, 4)})
+    monkeypatch.setattr("app.reason.run.refresh_ticker", fake_refresh)
+    monkeypatch.setattr("app.reason.run.settle", lambda conn, through_date: (0, 0))
+    monkeypatch.setattr("app.reason.run.refresh_earnings", fake_earnings)
+    monkeypatch.setattr("app.reason.run.sync_fomc", lambda conn, through: 0)
+    monkeypatch.setattr("app.reason.run.evaluate_triggers", fake_triggers)
+    monkeypatch.setattr(
+        "app.reason.run.score_date", lambda conn, on_date: (RegimeState.GREEN, score)
+    )
+    monkeypatch.setattr("app.reason.run.build_intake", fake_build)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 6, 9)
+    )
+
+    result = prepare_session(
+        conn,
+        date(2026, 6, 10),
+        tmp_path / "out",
+        digest_dir=tmp_path / "digests",
+        watchlist_path=watchlist,
+    )
+
+    assert set(refreshed) == {"AVGO", "COHR", "MRVL", "NVDA", "PLTR", "QQQ", "SMH", "SPY"}
+    assert refreshed["COHR"] == (date(2026, 5, 27), date(2026, 6, 10))
+    assert refreshed["PLTR"] == refreshed["AVGO"] == (date(2026, 3, 2), date(2026, 6, 10))
+    assert earnings_tickers == trigger_tickers == ["NVDA"]
+    assert result.counterfactual_prices_unavailable == []
+    conn.close()
+
+
+def test_a_failing_counterfactual_ticker_is_recorded_while_a_failing_tracked_ticker_aborts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "test.db")
+    watchlist = _seed_exited_and_passed_tickers(conn, tmp_path)
+    failing = {"COHR"}
+
+    def fake_refresh(conn: object, ticker: str, start: date, end: date) -> int:
+        if ticker in failing:
+            raise PricesUnavailable(f"daily bars unavailable for {ticker}")
+        return 1
+
+    def fake_build(
+        conn: object, on_date: date, out_dir: str | Path, digest_dir: str | Path, **kwargs: object
+    ) -> Path:
+        path = Path(out_dir) / "bundle.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# bundle\n", encoding="utf-8")
+        return path
+
+    score = RegimeScore(RegimeState.GREEN, 4, {"test": Component(1.0, 4)})
+    monkeypatch.setattr("app.reason.run.refresh_ticker", fake_refresh)
+    monkeypatch.setattr("app.reason.run.settle", lambda conn, through_date: (0, 0))
+    monkeypatch.setattr("app.reason.run.refresh_earnings", lambda conn, ticker, today: 0)
+    monkeypatch.setattr("app.reason.run.sync_fomc", lambda conn, through: 0)
+    monkeypatch.setattr("app.reason.run.evaluate_triggers", lambda conn, tickers, on_date: {})
+    monkeypatch.setattr(
+        "app.reason.run.score_date", lambda conn, on_date: (RegimeState.GREEN, score)
+    )
+    monkeypatch.setattr("app.reason.run.build_intake", fake_build)
+    monkeypatch.setattr(
+        "app.reason.run.completed_through", lambda day, observed_at: date(2026, 6, 9)
+    )
+
+    result = prepare_session(
+        conn,
+        date(2026, 6, 10),
+        tmp_path / "out",
+        digest_dir=tmp_path / "digests",
+        watchlist_path=watchlist,
+    )
+    failing.add("NVDA")
+
+    assert result.counterfactual_prices_unavailable == ["COHR"]
+    assert "COHR" not in result.refreshed_price_bars
+    receipt = json.loads((tmp_path / "out" / "preparation.json").read_text(encoding="utf-8"))
+    assert receipt["counterfactual_prices_unavailable"] == ["COHR"]
+    with pytest.raises(PricesUnavailable, match="NVDA"):
+        prepare_session(
+            conn,
+            date(2026, 6, 10),
+            tmp_path / "again",
+            digest_dir=tmp_path / "digests",
+            watchlist_path=watchlist,
+        )
     conn.close()
 
 
