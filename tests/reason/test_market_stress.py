@@ -754,7 +754,6 @@ def test_without_a_collector_the_review_is_judged_on_the_newest_snapshot(tmp_pat
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_final_refresh_that_changes_the_holdings_authorizes_no_trade(tmp_path: Path) -> None:
     from tests.storage.test_holding_reviews import snapshot_at
 
@@ -1028,7 +1027,6 @@ def test_the_ledger_and_holdbacks_follow_the_calls_actually_kept(tmp_path: Path)
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_holding_that_appears_while_the_review_is_written_authorizes_no_trade(
     tmp_path: Path,
 ) -> None:
@@ -1184,7 +1182,6 @@ def test_buys_that_a_stale_crisis_review_cant_submit_wait_on_the_watchlist(tmp_p
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_holding_whose_quantity_changes_while_the_review_is_written_authorizes_no_trade(
     tmp_path: Path,
 ) -> None:
@@ -1512,7 +1509,6 @@ def test_the_ledger_shows_a_suppressed_funding_sale_as_a_kept_holding(tmp_path: 
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_crisis_that_begins_while_the_review_is_written_authorizes_no_swap(
     tmp_path: Path,
 ) -> None:
@@ -1639,21 +1635,19 @@ def test_a_rejected_rotation_cant_leave_a_reduce_answer_with_only_a_purchase(
     [
         # Round 8: same shares, NVDA $88 -> $90 and MU $4 -> $2. MU's floor is far below, but its
         # sale and the $4 of cash now cover $6, not the $8 AMD buy.
-        pytest.param(
+        (
             "funding_short",
             {"NVDA": 225.0, "MU": 2.0},
             1.0,
             0.08,
-            marks=pytest.mark.xfail(strict=True, reason="049b"),
         ),
         # MU slips under the floor the review just stated: its sale becomes a required exit,
         # although the $6 AMD buy is still affordable.
-        pytest.param(
+        (
             "floor_crossed",
             {"NVDA": 221.5, "MU": 3.4},
             3.5,
             0.06,
-            marks=pytest.mark.xfail(strict=True, reason="049b"),
         ),
         # An ordinary move that changes neither the funding nor any obligation.
         ("affordable_move", {"NVDA": 220.25, "MU": 3.9}, 1.0, 0.06),
@@ -2051,7 +2045,6 @@ def test_an_invalidation_of_a_closed_episode_releases_no_sale(tmp_path: Path) ->
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("source", ["operator_statement", "filled_add"])
 @pytest.mark.parametrize("stated_after_seconds", [20, 40])
 def test_a_statement_recorded_while_the_review_is_written_binds_it(
@@ -2423,7 +2416,6 @@ def test_a_purchase_policy_rejected_keeps_its_rejection_when_a_holdings_gap_hold
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("stated_after_seconds", [20, 40])
 def test_a_price_free_invalidation_recorded_while_the_review_is_written_binds_it(
     tmp_path: Path, stated_after_seconds: int

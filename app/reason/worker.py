@@ -554,6 +554,64 @@ def _latest_snapshot(
     return get_live_portfolio_snapshot(conn, row[0]) if row else None
 
 
+def _authorization_facts(
+    conn: sqlite3.Connection, run: RuntimeRun, snapshot: LivePortfolioSnapshot, now: datetime
+) -> tuple[object, ...]:
+    """Everything a review's authorization rests on besides its own output.
+
+    Taken before authoring and again under the submission lock: any difference means the review
+    was written against an account, an obligation or a reservation that no longer stands.
+    Obligation-bearing reviews (priced or not), the fills that state a range, open orders and
+    their pairings, short calls, the crisis verdict and the exposure trigger each count.
+    """
+    episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+    quantities = {
+        position.ticker: str(position.quantity)
+        for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
+    }
+    session_start = datetime.combine(
+        now.astimezone(NEW_YORK).date(), datetime.min.time(), NEW_YORK
+    ).isoformat()
+    return (
+        sorted(
+            (
+                position.ticker,
+                episodes[position.ticker]["episode_id"],
+                quantities.get(position.ticker),
+            )
+            for position in snapshot.positions
+            if position.market_value > 0
+        ),
+        [
+            row[0]
+            for row in conn.execute(
+                "SELECT review_id FROM thesis_reviews WHERE mode='live' AND account_id=? "
+                "ORDER BY review_id",
+                (run.account_id,),
+            )
+        ],
+        [
+            row[0]
+            for row in conn.execute(
+                "SELECT broker_event_id FROM broker_execution_events WHERE "
+                "execution_profile_id=? AND status IN ('FILLED', 'PARTIALLY_FILLED') "
+                "ORDER BY broker_event_id",
+                (run.execution_profile_id,),
+            )
+        ],
+        conn.execute(
+            "SELECT o.order_intent_id, s.sell_decision_id FROM order_intents o "
+            "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
+            "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? "
+            "AND julianday(o.created_at)>=julianday(?) ORDER BY o.order_intent_id",
+            (run.execution_profile_id, session_start),
+        ).fetchall(),
+        repr(short_watchlist_history(conn, "LIVE", run.execution_profile_id)),
+        bool(crisis_reasons(conn, snapshot, now)),
+        exposure_check(conn, snapshot, run.prepared_at)["over_exposed"],
+    )
+
+
 def _review_gap(review: AuthoredThesisReview) -> str | None:
     if not review.summary:
         return "its review needs a summary"
@@ -1348,6 +1406,9 @@ def execute_attempt(
             if reviewed is not None
             else None
         )
+        captured = (
+            _authorization_facts(conn, run, reviewed, clock()) if reviewed is not None else None
+        )
         path = Path(run.intake_path)
         if not path.is_file():
             raise RunnerFailure("intake_missing")
@@ -1488,6 +1549,7 @@ def execute_attempt(
         _record_research(attempt_log, passes, result)
         if shortfall:
             raise RunnerFailure("insufficient_research")
+        authored, authored_gaps = result, frozenset(gaps)
         due: list[dict[str, Any]] = []
         due_reasons: dict[str, list[str]] = {}
         open_episodes: set[str] = set()
@@ -1695,6 +1757,18 @@ def execute_attempt(
         # decides in a new namespace, so it could place the same trade again.
         with immediate(conn):
             validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
+            if captured is not None:
+                # Bind: the review stands only on the account, obligations and reservations it
+                # was written against, and on the same verdicts and funding judged afresh.
+                now = clock()
+                bound = _latest_snapshot(conn, run, now)
+                if bound is None or _authorization_facts(conn, run, bound, now) != captured:
+                    raise ValueError("snapshot_stale")
+                bound_shortfall, bound_gaps = _review_shortfall(
+                    conn, run, authored, activity, required, trading_open, clock, crisis, bound
+                )
+                if bound_shortfall is not None or frozenset(bound_gaps) != authored_gaps:
+                    raise ValueError("snapshot_stale")
             for draft, record in submissions:
                 if draft in paired_sales and not (
                     draft.ticker in must_exit
