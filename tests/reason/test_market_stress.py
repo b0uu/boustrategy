@@ -3314,3 +3314,558 @@ def test_history_added_for_a_closed_episode_doesnt_unbind_the_review(tmp_path: P
     assert attempt.status == "completed"
     assert conn.execute("SELECT ticker, side FROM order_intents").fetchall() == [("NVDA", "SELL")]
     conn.close()
+
+
+ROUND_2 = pytest.mark.xfail(strict=True, reason="049b round 2")
+
+
+@pytest.mark.parametrize("injected", [pytest.param(True, marks=ROUND_2), False])
+def test_a_statement_committed_just_after_capture_samples_its_clock_binds_the_review(
+    tmp_path: Path, injected: bool
+) -> None:
+    from app.schemas.public_authoring import ThesisReview
+    from app.storage.public_records import save_thesis_review
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Round 2 #60: Capture samples 17:01:00, then an operator invalidation stamped 17:01:00.010
+    # is committed before the review is written.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY)
+    conn.commit()
+    captured = WEDNESDAY_MIDDAY + timedelta(minutes=1)
+    authored = False
+    refreshes = 0
+
+    def refresh() -> object:
+        nonlocal refreshes
+        refreshes += 1
+        if refreshes > 1:
+            return snapshot_at(conn, tmp_path, captured, {"NVDA": (0.1, 200, 230)})
+        snapshot = snapshot_at(
+            conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=30), {"NVDA": (0.1, 200, 230)}
+        )
+        if injected:
+            stated_at = captured + timedelta(milliseconds=10)
+            save_thesis_review(
+                conn,
+                ThesisReview(
+                    review_id="review_operator_invalidation",
+                    mode="live",
+                    account_id=ACCOUNT,
+                    episode_id=episode,
+                    ticker="NVDA",
+                    reviewed_at=stated_at,
+                    recorded_at=stated_at,
+                    author="operator",
+                    state="invalidated",
+                    summary="The thesis broke.",
+                    review_reasons=[],
+                ),
+            )
+            conn.commit()
+        return snapshot
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        nonlocal authored
+        authored = True
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "AMD", "BUY", 0.05)],
+            candidates_considered=[amd_clears_the_bar()],
+            public_summary="Bought AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: captured + timedelta(seconds=1 if authored else 0),
+        log_root=tmp_path / "logs",
+        snapshot_collector=refresh,
+    )
+    intents = conn.execute("SELECT ticker, side FROM order_intents").fetchall()
+
+    if injected:
+        assert attempt.status != "completed"
+        assert intents == []
+    else:
+        assert attempt.status == "completed"
+        assert intents == [("AMD", "BUY")]
+    conn.close()
+
+
+@pytest.mark.parametrize("complete", [pytest.param(False, marks=ROUND_2), True])
+def test_only_a_replacement_that_can_stand_sets_the_floor_a_sale_answers(
+    tmp_path: Path, complete: bool
+) -> None:
+    from app.storage.holding_reviews import thesis_prices
+
+    # Round 2 #61: NVDA at $230 under a stated $300-340 range and $160 floor. The replacement
+    # keeps the range and lifts the floor to $240; without a summary it can't stand.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path).model_copy(
+        update={"prepared_at": WEDNESDAY_MIDDAY + timedelta(minutes=5)}
+    )
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY, prices=(300, 340, 160))
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        replacement = complete_review(episode).model_copy(
+            update={
+                "realization_price_low": 300.0,
+                "realization_price_high": 340.0,
+                "invalidation_price": 240.0,
+            }
+        )
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.05).model_copy(
+                    update={"regime_state": RegimeState.RED}
+                ),
+                decision(namespace, "NVDA", "SELL", 0.0),
+            ],
+            thesis_reviews=[
+                replacement if complete else replacement.model_copy(update={"summary": ""})
+            ],
+            candidates_considered=[amd_clears_the_bar()],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="NVDA",
+                    incumbent_episode_id=episode,
+                    why_weakest="The weakest holding.",
+                    verdict="swap",
+                    reasoning="More upside at today's price.",
+                )
+            ],
+            public_summary="Swapped NVDA for AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY + timedelta(minutes=5),
+        log_root=tmp_path / "logs",
+    )
+    stated = thesis_prices(
+        conn, ACCOUNT, "codex", "NVDA", episode, WEDNESDAY_MIDDAY + timedelta(hours=1)
+    )
+    intents = conn.execute("SELECT ticker, side FROM order_intents").fetchall()
+
+    # The complete replacement stands, so $230 breaches its $240 floor and NVDA must go; the
+    # incomplete one never stood, so NVDA's sale only funded the rejected AMD purchase.
+    assert attempt.status == "completed"
+    assert ("AMD", "BUY", "policy_rejected") in _dispositions(conn)
+    assert stated is not None
+    if complete:
+        assert intents == [("NVDA", "SELL")]
+        assert stated["invalidation_price"] == 240.0
+    else:
+        assert intents == []
+        assert stated["invalidation_price"] == 160.0
+    conn.close()
+
+
+@pytest.mark.parametrize("before_refresh", [pytest.param("YELLOW", marks=ROUND_2), "GREEN"])
+def test_a_regime_that_recovers_during_the_first_refresh_restores_the_hunt(
+    tmp_path: Path, before_refresh: str
+) -> None:
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Round 2 #62: YELLOW when the review starts, GREEN once the account is refreshed; the
+    # review owes the full three-candidate hunt and gets the ordinary timeout.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    raw_regime(conn, before_refresh)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    swap = swap_author(
+        episodes,
+        [("AMD", "BUY", 0.03), ("MU", "SELL", 0.0)],
+        [("AMD", "MU", episodes["MU"]["episode_id"])],
+    )
+    timeouts: list[float] = []
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        timeouts.append(kwargs["timeout_seconds"])
+        output: AuthoredOutput = swap(prompt, **kwargs)
+        return output.model_copy(
+            update={
+                "decisions": [
+                    item.model_copy(
+                        update={
+                            "extraordinary_opportunity": True,
+                            "extraordinary_justification": "A rare dislocation.",
+                        }
+                    )
+                    if item.ticker == "AMD"
+                    else item
+                    for item in output.decisions
+                ],
+                "exposure_decision": AuthoredExposureDecision(action="hold", reasoning="Intact."),
+            }
+        )
+
+    refreshes: list[object] = []
+
+    def refresh() -> object:
+        # Only the initial refresh sees a change; the one before submission finds the same account.
+        if refreshes:
+            return refreshes[0]
+        raw_regime(conn, "GREEN")
+        refreshes.append(
+            snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(minutes=1), FULLY_INVESTED)
+        )
+        return refreshes[0]
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY + timedelta(minutes=2),
+        log_root=tmp_path / "logs",
+        snapshot_collector=refresh,
+        hunt_minimum=3,
+    )
+
+    assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    assert timeouts and max(timeouts) <= 1800
+    conn.close()
+
+
+@ROUND_2
+def test_an_add_below_its_holdings_weight_never_counts_as_a_reduction(tmp_path: Path) -> None:
+    # Round 2 #63: GREEN, NVDA is 23% of the account, the review answers "reduce" with an NVDA
+    # ADD to 10% and an AMD BUY; both orders would buy.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "NVDA", "ADD", 0.10),
+                decision(namespace, "AMD", "BUY", 0.05),
+            ],
+            thesis_reviews=[complete_review(episode)],
+            candidates_considered=[amd_clears_the_bar()],
+            exposure_decision=AuthoredExposureDecision(action="reduce", reasoning="Less beta."),
+            public_summary="Reduced, by buying.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    conn.close()
+
+
+@ROUND_2
+def test_a_trim_above_its_holdings_weight_never_answers_a_required_exit(tmp_path: Path) -> None:
+    from tests.reason.test_thesis_review_gate import _earlier_order
+
+    # Round 2 #63, inverse: NVDA is invalidated at 23% and the only answer is a TRIM to 24%.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    _earlier_order(conn, "d_avgo", "AVGO", "BUY", 0.03)
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=2)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "NVDA", "TRIM", 0.24)],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]).model_copy(
+                    update={"state": "invalidated"}
+                ),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+            ],
+            public_summary="Trimmed NVDA.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+    assert conn.execute("SELECT COUNT(*) FROM order_intents WHERE ticker = 'NVDA'").fetchone() == (
+        0,
+    )
+    conn.close()
+
+
+@pytest.mark.parametrize("considered", [pytest.param("HOLD", marks=ROUND_2), "ADD"])
+def test_a_discarded_add_answers_no_earlier_holdback_for_authorization_or_closure(
+    tmp_path: Path, considered: str
+) -> None:
+    # Round 2 #64: an earlier NVDA holdback; the pre-close review keeps NVDA, authors an NVDA
+    # ADD with no public narrative (discarded) and a valid AMD BUY.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, slot="preclose")
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    conn.execute(
+        "INSERT INTO held_back_buys VALUES ('earlier_nvda', 'NVDA', ?, 'an earlier gap', ?, NULL)",
+        (ACCOUNT, (WEDNESDAY_MIDDAY - timedelta(days=1)).isoformat()),
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.05),
+                decision(namespace, "NVDA", "ADD", 0.24).model_copy(
+                    update={"public_narrative": None}
+                ),
+            ],
+            thesis_reviews=[complete_review(episode)],
+            candidates_considered=[amd_clears_the_bar(), candidate("NVDA", considered)],
+            public_summary="Bought AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    # The discarded ADD answers nothing, so the open holdback is a gap and AMD waits beside it.
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    assert conn.execute(
+        "SELECT decided_at FROM held_back_buys WHERE decision_id = 'earlier_nvda'"
+    ).fetchone() == (None,)
+    conn.close()
+
+
+@pytest.mark.parametrize("invalidated", [pytest.param(True, marks=ROUND_2), False])
+def test_another_profiles_snapshot_never_splits_the_current_holding_episode(
+    tmp_path: Path, invalidated: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tests.storage.test_holding_reviews as holding_reviews
+    from app.schemas.public_authoring import ThesisReview
+    from app.storage.public_records import save_thesis_review
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Round 2 #65: codex holds NVDA throughout; an operator invalidates it at 17:00:05, and an
+    # empty snapshot of another profile on the same account lands at 17:00:15.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY)
+    if invalidated:
+        stated_at = WEDNESDAY_MIDDAY + timedelta(seconds=5)
+        save_thesis_review(
+            conn,
+            ThesisReview(
+                review_id="review_operator_invalidation",
+                mode="live",
+                account_id=ACCOUNT,
+                episode_id=episode,
+                ticker="NVDA",
+                reviewed_at=stated_at,
+                recorded_at=stated_at,
+                author="operator",
+                state="invalidated",
+                summary="The thesis broke.",
+                review_reasons=[],
+            ),
+        )
+    conn.commit()
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            holding_reviews,
+            "_profile",
+            lambda: _profile().model_copy(update={"execution_profile_id": "other"}),
+        )
+        snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=15), {})
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=30), {"NVDA": (0.1, 200, 230)})
+    current = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY + timedelta(seconds=30))
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "AMD", "BUY", 0.05)],
+            thesis_reviews=[complete_review(current["NVDA"]["episode_id"])],
+            candidates_considered=[amd_clears_the_bar()],
+            public_summary="Bought AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY + timedelta(minutes=1),
+        log_root=tmp_path / "logs",
+    )
+    intents = conn.execute("SELECT ticker, side FROM order_intents").fetchall()
+
+    if invalidated:
+        assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+        assert intents == []
+    else:
+        assert attempt.status == "completed"
+        assert intents == [("AMD", "BUY")]
+    conn.close()
+
+
+@pytest.mark.parametrize("challenged", [pytest.param(True, marks=ROUND_2), False])
+def test_a_discarded_purchases_old_funding_claim_never_blocks_a_required_exit(
+    tmp_path: Path, challenged: bool
+) -> None:
+    from tests.reason.test_thesis_review_gate import _earlier_order
+
+    # Round 2 #66: $4 of cash; an earlier open AVGO purchase of $5 is paired with an earlier,
+    # unfilled NVDA sale. The review invalidates NVDA, sells it, and may also challenge NVDA
+    # with AMD, whose funding the earlier pair already owns.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    _earlier_order(conn, "d_avgo", "AVGO", "BUY", 0.05)
+    _earlier_order(conn, "d_sell", "NVDA", "SELL", 0.0)
+    conn.execute(
+        "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, required_exit) "
+        "VALUES ('d_avgo', 'd_sell', ?, 0)",
+        (WEDNESDAY_MIDDAY.isoformat(),),
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=2)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        sale = decision(namespace, "NVDA", "SELL", 0.0)
+        return AuthoredOutput(
+            decisions=[sale, decision(namespace, "AMD", "BUY", 0.05)] if challenged else [sale],
+            thesis_reviews=[
+                complete_review(episodes["NVDA"]["episode_id"]).model_copy(
+                    update={"state": "invalidated"}
+                ),
+                complete_review(episodes["MU"]["episode_id"], "MU", 73),
+            ],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="NVDA",
+                    incumbent_episode_id=episodes["NVDA"]["episode_id"],
+                    why_weakest="Lowest conviction.",
+                    verdict="swap",
+                    reasoning="More upside.",
+                )
+            ]
+            if challenged
+            else [],
+            candidates_considered=[amd_clears_the_bar()] if challenged else [],
+            public_summary="Sold NVDA.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    # The earlier unfilled NVDA sale already answers the invalidation (maintainer decision 6);
+    # AMD can't take a holding another purchase owns, and its discarded claim blocks nothing.
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT COUNT(*) FROM order_intents WHERE ticker = 'AMD'").fetchone() == (
+        0,
+    )
+    assert conn.execute(
+        "SELECT COUNT(*) FROM thesis_reviews WHERE episode_id = ?",
+        (episodes["NVDA"]["episode_id"],),
+    ).fetchone() == (1,)
+    conn.close()
+
+
+@ROUND_2
+def test_an_unfilled_earlier_sale_answers_an_invalidation_recorded_after_it(
+    tmp_path: Path,
+) -> None:
+    from tests.reason.test_thesis_review_gate import _earlier_order
+
+    # Maintainer decision 6: an earlier review's full NVDA sale is still open when this review
+    # invalidates NVDA and buys AMD with free cash; no second NVDA sale is owed.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
+    _earlier_order(conn, "d_sell", "NVDA", "SELL", 0.0)
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "AMD", "BUY", 0.05)],
+            thesis_reviews=[complete_review(episode).model_copy(update={"state": "invalidated"})],
+            candidates_considered=[amd_clears_the_bar()],
+            public_summary="NVDA's thesis broke; its sale is already open. Bought AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert attempt.status == "completed"
+    assert conn.execute(
+        "SELECT ticker, side FROM order_intents WHERE order_intent_id != 'oi_d_sell' "
+        "ORDER BY ticker"
+    ).fetchall() == [("AMD", "BUY")]
+    conn.close()
