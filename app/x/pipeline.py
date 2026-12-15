@@ -1,8 +1,11 @@
 import json
+import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -25,10 +28,29 @@ def x_lock_path(database: Path) -> Path:
     return database.with_name(f"{database.name}.x-cycle.lock")
 
 
+@contextmanager
+def x_lock(conn: sqlite3.Connection, wait_seconds: float) -> Iterator[bool]:
+    """Hold the X writers' lock beside conn's database, waiting up to wait_seconds for it.
+
+    Yields whether it was acquired. The OS frees it when its holder dies.
+    """
+    lock = x_lock_path(Path(conn.execute("PRAGMA database_list").fetchone()[2]))
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        with exclusive(lock) as acquired:
+            if acquired or time.monotonic() >= deadline:
+                yield acquired
+                return
+        time.sleep(0.05)
+
+
 # A same-day digester run started after the given run; parameters: run_id, run_id, started_at.
 _LATER_RUN = "substr(run_id, 1, 10) = substr(?, 1, 10) AND run_id != ? AND started_at > ?"
 # Nothing resolves queued articles on its own, so a link left unread for two weeks is old news.
 ARTICLE_EXPIRY = timedelta(days=14)
+# Routing and rendering run inside a digester session, so they wait this long for a cycle or
+# another session to finish with the X tables before giving up without writing.
+X_LOCK_WAIT_SECONDS = 300.0
 _URL_PATTERN = re.compile(r"https?://\S+")
 _RANKS = ("headline", "notable", "context")
 _TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,11}$")
@@ -95,8 +117,7 @@ def cycle(
     # One X cycle at a time: two interleaved cycles can order runs, cutoffs and routes against
     # each other inconsistently. The OS frees the lock when its holder dies, so a run left
     # 'started' by a killed cycle never overlaps a live one.
-    database = Path(conn.execute("PRAGMA database_list").fetchone()[2])
-    with exclusive(x_lock_path(database)) as acquired:
+    with x_lock(conn, 0) as acquired:
         if not acquired:
             print(f"{run_date.isoformat()} {slot}: another X cycle is running")
             return
@@ -286,78 +307,87 @@ def cycle(
 def route_predictions(
     conn: sqlite3.Connection, run_id: str, predictor: str, in_path: str | Path
 ) -> int:
-    if conn.execute("SELECT 1 FROM x_runs WHERE run_id = ?", (run_id,)).fetchone() is None:
-        raise ValueError(f"unknown run_id {run_id!r}")
-    path = Path(in_path)
-    files = sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
-    records = []
-    for file in files:
-        for line in file.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                records.append(json.loads(line))
+    # Routing changes what a digest must hold, so it never interleaves with a render or cycle.
+    with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
+        if not acquired:
+            raise RuntimeError(
+                f"X lock still held after {X_LOCK_WAIT_SECONDS:.0f}s; {run_id} not routed"
+            )
+        if conn.execute("SELECT 1 FROM x_runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+            raise ValueError(f"unknown run_id {run_id!r}")
+        path = Path(in_path)
+        files = sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
+        records = []
+        for file in files:
+            for line in file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    records.append(json.loads(line))
 
-    for record in records:
-        post_id = record["post_id"]
-        prediction = record["prediction"]
-        rank = record.get("rank", "")
-        if prediction not in ("significant", "skip"):
-            raise ValueError(f"invalid prediction {prediction!r} for post {post_id}")
-        if prediction == "significant" and rank not in _RANKS:
-            raise ValueError(f"significant prediction requires valid rank for post {post_id}")
-        if prediction == "skip" and rank:
-            raise ValueError(f"skip prediction must not have rank for post {post_id}")
-        tickers = record.get("tickers", [])
-        if not isinstance(tickers, list) or any(
-            not isinstance(ticker, str) or not _TICKER.match(ticker) for ticker in tickers
-        ):
-            raise ValueError(f"tickers must be a list of uppercase symbols for post {post_id}")
-        if conn.execute("SELECT 1 FROM x_posts WHERE post_id = ?", (post_id,)).fetchone() is None:
-            raise ValueError(f"unknown post_id {post_id!r} not present in x_posts")
-        prior = conn.execute(
-            "SELECT run_id FROM x_route_decisions WHERE post_id = ?", (post_id,)
-        ).fetchone()
-        if prior is not None and prior[0] != run_id:
-            raise ValueError(f"post {post_id} already routed by run {prior[0]}")
+        for record in records:
+            post_id = record["post_id"]
+            prediction = record["prediction"]
+            rank = record.get("rank", "")
+            if prediction not in ("significant", "skip"):
+                raise ValueError(f"invalid prediction {prediction!r} for post {post_id}")
+            if prediction == "significant" and rank not in _RANKS:
+                raise ValueError(f"significant prediction requires valid rank for post {post_id}")
+            if prediction == "skip" and rank:
+                raise ValueError(f"skip prediction must not have rank for post {post_id}")
+            tickers = record.get("tickers", [])
+            if not isinstance(tickers, list) or any(
+                not isinstance(ticker, str) or not _TICKER.match(ticker) for ticker in tickers
+            ):
+                raise ValueError(f"tickers must be a list of uppercase symbols for post {post_id}")
+            if (
+                conn.execute("SELECT 1 FROM x_posts WHERE post_id = ?", (post_id,)).fetchone()
+                is None
+            ):
+                raise ValueError(f"unknown post_id {post_id!r} not present in x_posts")
+            prior = conn.execute(
+                "SELECT run_id FROM x_route_decisions WHERE post_id = ?", (post_id,)
+            ).fetchone()
+            if prior is not None and prior[0] != run_id:
+                raise ValueError(f"post {post_id} already routed by run {prior[0]}")
 
-    decided_at = _now().isoformat()
-    for record in records:
+        decided_at = _now().isoformat()
+        for record in records:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO x_route_decisions
+                    (post_id, run_id, route, rank, reason, predictor, decided_at, tickers)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["post_id"],
+                    run_id,
+                    "digest" if record["prediction"] == "significant" else "skip",
+                    record.get("rank", ""),
+                    record.get("reason", ""),
+                    predictor,
+                    decided_at,
+                    json.dumps(sorted(set(record.get("tickers") or []))),
+                ),
+            )
         conn.execute(
-            """
-            INSERT OR REPLACE INTO x_route_decisions
-                (post_id, run_id, route, rank, reason, predictor, decided_at, tickers)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                record["post_id"],
-                run_id,
-                "digest" if record["prediction"] == "significant" else "skip",
-                record.get("rank", ""),
-                record.get("reason", ""),
-                predictor,
-                decided_at,
-                json.dumps(sorted(set(record.get("tickers") or []))),
-            ),
+            "UPDATE x_runs SET status = 'routed', finished_at = ? WHERE run_id = ?",
+            (decided_at, run_id),
         )
-    conn.execute(
-        "UPDATE x_runs SET status = 'routed', finished_at = ? WHERE run_id = ?",
-        (decided_at, run_id),
-    )
-    conn.commit()
-    digest_count = sum(record["prediction"] == "significant" for record in records)
-    print(f"{run_id}: routed digest={digest_count} skip={len(records) - digest_count}")
-    # A missing list mustn't cost the day its digest, and with it the review, so it warns
-    # instead of failing; re-routing the same run replaces the decisions.
-    untagged = [
-        record["post_id"]
-        for record in records
-        if record["prediction"] == "significant" and "tickers" not in record
-    ]
-    if untagged:
-        print(
-            f"WARNING: {len(untagged)} significant posts have no tickers list; add one to each "
-            f"and re-run route for this run: {', '.join(untagged)}"
-        )
-    return len(records)
+        conn.commit()
+        digest_count = sum(record["prediction"] == "significant" for record in records)
+        print(f"{run_id}: routed digest={digest_count} skip={len(records) - digest_count}")
+        # A missing list mustn't cost the day its digest, and with it the review, so it warns
+        # instead of failing; re-routing the same run replaces the decisions.
+        untagged = [
+            record["post_id"]
+            for record in records
+            if record["prediction"] == "significant" and "tickers" not in record
+        ]
+        if untagged:
+            print(
+                f"WARNING: {len(untagged)} significant posts have no tickers list; add one to each "
+                f"and re-run route for this run: {', '.join(untagged)}"
+            )
+        return len(records)
 
 
 def store_note(
@@ -396,207 +426,225 @@ def _post_lines(rows: Sequence[sqlite3.Row | tuple[object, ...]], snippet: int) 
 
 
 def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | Path) -> str:
-    day = digest_date.isoformat()
-    # An earlier slot left at exported (e.g. killed before routing) had its unrouted posts swept
-    # into a later completed run; mark it failed so review preparation and the ops footer reflect
-    # reality instead of stalling the rest of the day.
-    day_runs = conn.execute(
-        """
-        SELECT run_id, slot, COALESCE(activity_at, started_at), status
-        FROM x_runs WHERE substr(run_id, 1, 10) = ?
-        """,
-        (day,),
-    ).fetchall()
-    latest_completed = max(
-        (
-            (active_at, _SLOT_ORDER.get(slot, 99))
-            for _, slot, active_at, status in day_runs
-            if status in ("routed", "digested")
-        ),
-        default=None,
-    )
-    # Runs are ordered by when they last (re)started: a run resumed after a later slot completed
-    # fetched posts that slot's digest never saw, so it isn't superseded by it.
-    if latest_completed is not None:
-        superseded = [
-            (run_id,)
-            for run_id, slot, active_at, status in day_runs
-            if status == "exported" and (active_at, _SLOT_ORDER.get(slot, 99)) < latest_completed
-        ]
-        if superseded:
-            conn.executemany("UPDATE x_runs SET status = 'failed' WHERE run_id = ?", superseded)
-    runs = conn.execute(
-        """
-        SELECT run_id, slot, posts_fetched, posts_exported, reads_used, status
-        FROM x_runs WHERE substr(run_id, 1, 10) = ? ORDER BY started_at
-        """,
-        (day,),
-    ).fetchall()
-    ranked: dict[str, list[tuple[object, ...]]] = {}
-    for rank in _RANKS:
-        ranked[rank] = conn.execute(
+    # Publication reads routed evidence and certifies it in one step, so no route or other
+    # render can slip between them.
+    with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
+        if not acquired:
+            raise RuntimeError(
+                f"X lock still held after {X_LOCK_WAIT_SECONDS:.0f}s; digest not rendered"
+            )
+        day = digest_date.isoformat()
+        # An earlier slot left at exported (e.g. killed before routing) had its unrouted posts
+        # swept into a later completed run; mark it failed so review preparation and the ops
+        # footer reflect reality instead of stalling the rest of the day.
+        day_runs = conn.execute(
             """
-            SELECT p.handle, p.posted_at, p.text, r.reason, p.url
-            FROM x_route_decisions AS r JOIN x_posts AS p ON p.post_id = r.post_id
-            WHERE r.route = 'digest' AND r.rank = ? AND substr(r.run_id, 1, 10) = ?
-            ORDER BY p.posted_at
+            SELECT run_id, slot, COALESCE(activity_at, started_at), status
+            FROM x_runs WHERE substr(run_id, 1, 10) = ?
             """,
-            (rank, day),
+            (day,),
         ).fetchall()
-    roster = conn.execute("SELECT COUNT(*) FROM x_accounts WHERE status = 'active'").fetchone()[0]
-    completed = sum(1 for row in runs if row[5] in ("routed", "digested"))
-    # Keep the marker off the section heading used as the intake extraction boundary.
-    marker = " ACTIONABLE" if ranked["headline"] else ""
-    lines = [
-        f"# X digest: {day}{marker}",
-        "",
-        f"Runs completed: {completed}",
-        f"Roster size: {roster}",
-    ]
-    for title, rank, snippet in (
-        ("Actionable", "headline", 280),
-        ("Notable", "notable", 200),
-        ("Context", "context", 160),
-    ):
-        lines += ["", f"## {title}", "", *_post_lines(ranked[rank], snippet)]
-    articles = conn.execute(
-        """
-        SELECT p.url, q.queued_at FROM x_article_queue AS q
-        JOIN x_posts AS p ON p.post_id = q.post_id
-        WHERE q.status = 'pending' AND substr(q.queued_at, 1, 10) > ?
-          AND substr(q.queued_at, 1, 10) <= ?
-        ORDER BY q.queued_at
-        """,
-        ((digest_date - timedelta(days=3)).isoformat(), day),
-    ).fetchall()
-    # Only the last three days' links: the whole backlog had grown to hundreds of rows per digest.
-    lines += ["", "## Article queue", ""]
-    lines += [f"- {url} | queued {queued_at}" for url, queued_at in articles]
-    events = upcoming_events(conn, digest_date, 7)
-    if events:
-        lines += ["", "## Calendar", ""]
-        for event_date, event_type, ticker, label in events:
-            subject = ticker or "FOMC"
-            lines.append(f"- {event_date} | {event_type} | {subject} | {label}")
-    notes = conn.execute(
-        "SELECT slot, synthesis, author FROM x_digest_notes WHERE note_date = ?", (day,)
-    ).fetchall()
-    notes.sort(key=lambda row: _SLOT_ORDER.get(row[0], 99))
-    lines += ["", "## Synthesis", ""]
-    for slot, synthesis, author in notes:
-        lines += [f"### {slot} ({author})", "", synthesis, ""]
-    remaining = reads_remaining(conn, day[:7])
-    lines += ["## Ops", ""]
-    for run_id, slot, fetched, exported, reads_used, status in runs:
-        routed = conn.execute(
-            "SELECT COUNT(*) FROM x_route_decisions WHERE run_id = ?", (run_id,)
-        ).fetchone()[0]
-        displayed_status = "completed" if status in ("routed", "digested") else status
-        lines.append(
-            f"- {slot}: fetched={fetched} exported={exported} routed={routed} "
-            f"reads_used={reads_used} status={displayed_status}"
+        latest_completed = max(
+            (
+                (active_at, _SLOT_ORDER.get(slot, 99))
+                for _, slot, active_at, status in day_runs
+                if status in ("routed", "digested")
+            ),
+            default=None,
         )
-    lines.append(
-        f"- monthly reads: used={MAX_MONTHLY_POST_READS - remaining} remaining={remaining}"
-    )
-    text = "\n".join(lines).rstrip() + "\n"
-    path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    conn.execute(
-        """
-        UPDATE x_runs SET status = 'digested'
-        WHERE substr(run_id, 1, 10) = ? AND status = 'routed'
-        """,
-        (day,),
-    )
-    conn.commit()
-    return text
+        # Runs are ordered by when they last (re)started: a run resumed after a later slot completed
+        # fetched posts that slot's digest never saw, so it isn't superseded by it.
+        if latest_completed is not None:
+            superseded = [
+                (run_id,)
+                for run_id, slot, active_at, status in day_runs
+                if status == "exported"
+                and (active_at, _SLOT_ORDER.get(slot, 99)) < latest_completed
+            ]
+            if superseded:
+                conn.executemany("UPDATE x_runs SET status = 'failed' WHERE run_id = ?", superseded)
+        runs = conn.execute(
+            """
+            SELECT run_id, slot, posts_fetched, posts_exported, reads_used, status
+            FROM x_runs WHERE substr(run_id, 1, 10) = ? ORDER BY started_at
+            """,
+            (day,),
+        ).fetchall()
+        ranked: dict[str, list[tuple[object, ...]]] = {}
+        for rank in _RANKS:
+            ranked[rank] = conn.execute(
+                """
+                SELECT p.handle, p.posted_at, p.text, r.reason, p.url
+                FROM x_route_decisions AS r JOIN x_posts AS p ON p.post_id = r.post_id
+                WHERE r.route = 'digest' AND r.rank = ? AND substr(r.run_id, 1, 10) = ?
+                ORDER BY p.posted_at
+                """,
+                (rank, day),
+            ).fetchall()
+        roster = conn.execute("SELECT COUNT(*) FROM x_accounts WHERE status = 'active'").fetchone()[
+            0
+        ]
+        completed = sum(1 for row in runs if row[5] in ("routed", "digested"))
+        # Keep the marker off the section heading used as the intake extraction boundary.
+        marker = " ACTIONABLE" if ranked["headline"] else ""
+        lines = [
+            f"# X digest: {day}{marker}",
+            "",
+            f"Runs completed: {completed}",
+            f"Roster size: {roster}",
+        ]
+        for title, rank, snippet in (
+            ("Actionable", "headline", 280),
+            ("Notable", "notable", 200),
+            ("Context", "context", 160),
+        ):
+            lines += ["", f"## {title}", "", *_post_lines(ranked[rank], snippet)]
+        articles = conn.execute(
+            """
+            SELECT p.url, q.queued_at FROM x_article_queue AS q
+            JOIN x_posts AS p ON p.post_id = q.post_id
+            WHERE q.status = 'pending' AND substr(q.queued_at, 1, 10) > ?
+              AND substr(q.queued_at, 1, 10) <= ?
+            ORDER BY q.queued_at
+            """,
+            ((digest_date - timedelta(days=3)).isoformat(), day),
+        ).fetchall()
+        # Only the last three days' links: the backlog had grown to hundreds of rows per digest.
+        lines += ["", "## Article queue", ""]
+        lines += [f"- {url} | queued {queued_at}" for url, queued_at in articles]
+        events = upcoming_events(conn, digest_date, 7)
+        if events:
+            lines += ["", "## Calendar", ""]
+            for event_date, event_type, ticker, label in events:
+                subject = ticker or "FOMC"
+                lines.append(f"- {event_date} | {event_type} | {subject} | {label}")
+        notes = conn.execute(
+            "SELECT slot, synthesis, author FROM x_digest_notes WHERE note_date = ?", (day,)
+        ).fetchall()
+        notes.sort(key=lambda row: _SLOT_ORDER.get(row[0], 99))
+        lines += ["", "## Synthesis", ""]
+        for slot, synthesis, author in notes:
+            lines += [f"### {slot} ({author})", "", synthesis, ""]
+        remaining = reads_remaining(conn, day[:7])
+        lines += ["## Ops", ""]
+        for run_id, slot, fetched, exported, reads_used, status in runs:
+            routed = conn.execute(
+                "SELECT COUNT(*) FROM x_route_decisions WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+            displayed_status = "completed" if status in ("routed", "digested") else status
+            lines.append(
+                f"- {slot}: fetched={fetched} exported={exported} routed={routed} "
+                f"reads_used={reads_used} status={displayed_status}"
+            )
+        lines.append(
+            f"- monthly reads: used={MAX_MONTHLY_POST_READS - remaining} remaining={remaining}"
+        )
+        text = "\n".join(lines).rstrip() + "\n"
+        path = Path(out_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Published whole or not at all, and only the runs whose routed evidence this render read
+        # are certified digested.
+        staged = path.with_name(path.name + ".tmp")
+        staged.write_text(text, encoding="utf-8")
+        os.replace(staged, path)
+        conn.executemany(
+            "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
+            [(run_id,) for run_id, _, _, _, _, status in runs if status == "routed"],
+        )
+        conn.commit()
+        return text
 
 
 def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path) -> str:
-    end = end_date.isoformat()
-    start = (end_date - timedelta(days=6)).isoformat()
-    headlines = conn.execute(
-        """
-        SELECT p.handle, p.posted_at, p.text, r.reason, p.url
-        FROM x_route_decisions AS r JOIN x_posts AS p ON p.post_id = r.post_id
-        WHERE r.route = 'digest' AND r.rank = 'headline'
-          AND substr(r.run_id, 1, 10) BETWEEN ? AND ? ORDER BY p.posted_at
-        """,
-        (start, end),
-    ).fetchall()
-    accounts = conn.execute(
-        """
-        SELECT a.handle,
-          (SELECT COUNT(*) FROM x_posts p WHERE p.handle = a.handle
-           AND substr(p.fetched_at, 1, 10) BETWEEN ? AND ?) AS fetched,
-          SUM(CASE WHEN r.rank = 'headline' THEN 1 ELSE 0 END),
-          SUM(CASE WHEN r.rank = 'notable' THEN 1 ELSE 0 END),
-          SUM(CASE WHEN r.rank = 'context' THEN 1 ELSE 0 END),
-          (SELECT COUNT(DISTINCT c.post_id) FROM x_citations c
-           JOIN x_posts p3 ON p3.post_id = c.post_id WHERE p3.handle = a.handle
-           AND substr(c.cited_at, 1, 10) BETWEEN ? AND ?) AS cited
-        FROM x_accounts a LEFT JOIN x_posts p2 ON p2.handle = a.handle
-        LEFT JOIN x_route_decisions r ON r.post_id = p2.post_id
-          AND substr(r.run_id, 1, 10) BETWEEN ? AND ?
-        GROUP BY a.handle ORDER BY a.handle
-        """,
-        (start, end, start, end, start, end),
-    ).fetchall()
-    articles = conn.execute(
-        """
-        SELECT p.url, q.status, q.resolution FROM x_article_queue q
-        JOIN x_posts p ON p.post_id = q.post_id
-        WHERE substr(q.queued_at, 1, 10) BETWEEN ? AND ? ORDER BY q.queued_at
-        """,
-        (start, end),
-    ).fetchall()
-    runs = conn.execute(
-        """
-        SELECT COUNT(*), COALESCE(SUM(posts_fetched), 0), COALESCE(SUM(posts_exported), 0),
-               COALESCE(SUM(reads_used), 0)
-        FROM x_runs WHERE substr(run_id, 1, 10) BETWEEN ? AND ?
-        """,
-        (start, end),
-    ).fetchone()
-    routed = conn.execute(
-        """
-        SELECT COUNT(*) FROM x_route_decisions
-        WHERE substr(run_id, 1, 10) BETWEEN ? AND ?
-        """,
-        (start, end),
-    ).fetchone()[0]
-    lines = [f"# X weekly digest: {end}", "", "## Headlines", "", *_post_lines(headlines, 280)]
-    lines += ["", "## Per-account counts", ""]
-    for handle, fetched, headline, notable, context, cited in accounts:
-        lines.append(
-            f"- @{handle}: fetched={fetched} headline={headline} "
-            f"notable={notable} context={context} cited_by_reviews={cited}"
-        )
-    lines += ["", "## Article queue", ""]
-    lines += [f"- {url} | {status} | {resolution}" for url, status, resolution in articles]
-    lines += ["", "## Synthesis", ""]
-    note = conn.execute(
-        "SELECT synthesis, author FROM x_digest_notes WHERE note_date = ? AND slot = 'weekly'",
-        (end,),
-    ).fetchone()
-    if note is not None:
-        lines += [f"### weekly ({note[1]})", "", note[0]]
-    lines += [
-        "",
-        "## Ops",
-        "",
-        f"- runs={runs[0]} fetched={runs[1]} exported={runs[2]} "
-        f"routed={routed} reads_used={runs[3]}",
-    ]
-    text = "\n".join(lines).rstrip() + "\n"
-    path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    conn.execute("UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",))
-    conn.commit()
-    return text
+    with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
+        if not acquired:
+            raise RuntimeError(
+                f"X lock still held after {X_LOCK_WAIT_SECONDS:.0f}s; weekly digest not rendered"
+            )
+        end = end_date.isoformat()
+        start = (end_date - timedelta(days=6)).isoformat()
+        headlines = conn.execute(
+            """
+            SELECT p.handle, p.posted_at, p.text, r.reason, p.url
+            FROM x_route_decisions AS r JOIN x_posts AS p ON p.post_id = r.post_id
+            WHERE r.route = 'digest' AND r.rank = 'headline'
+              AND substr(r.run_id, 1, 10) BETWEEN ? AND ? ORDER BY p.posted_at
+            """,
+            (start, end),
+        ).fetchall()
+        accounts = conn.execute(
+            """
+            SELECT a.handle,
+              (SELECT COUNT(*) FROM x_posts p WHERE p.handle = a.handle
+               AND substr(p.fetched_at, 1, 10) BETWEEN ? AND ?) AS fetched,
+              SUM(CASE WHEN r.rank = 'headline' THEN 1 ELSE 0 END),
+              SUM(CASE WHEN r.rank = 'notable' THEN 1 ELSE 0 END),
+              SUM(CASE WHEN r.rank = 'context' THEN 1 ELSE 0 END),
+              (SELECT COUNT(DISTINCT c.post_id) FROM x_citations c
+               JOIN x_posts p3 ON p3.post_id = c.post_id WHERE p3.handle = a.handle
+               AND substr(c.cited_at, 1, 10) BETWEEN ? AND ?) AS cited
+            FROM x_accounts a LEFT JOIN x_posts p2 ON p2.handle = a.handle
+            LEFT JOIN x_route_decisions r ON r.post_id = p2.post_id
+              AND substr(r.run_id, 1, 10) BETWEEN ? AND ?
+            GROUP BY a.handle ORDER BY a.handle
+            """,
+            (start, end, start, end, start, end),
+        ).fetchall()
+        articles = conn.execute(
+            """
+            SELECT p.url, q.status, q.resolution FROM x_article_queue q
+            JOIN x_posts p ON p.post_id = q.post_id
+            WHERE substr(q.queued_at, 1, 10) BETWEEN ? AND ? ORDER BY q.queued_at
+            """,
+            (start, end),
+        ).fetchall()
+        runs = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(SUM(posts_fetched), 0), COALESCE(SUM(posts_exported), 0),
+                   COALESCE(SUM(reads_used), 0)
+            FROM x_runs WHERE substr(run_id, 1, 10) BETWEEN ? AND ?
+            """,
+            (start, end),
+        ).fetchone()
+        routed = conn.execute(
+            """
+            SELECT COUNT(*) FROM x_route_decisions
+            WHERE substr(run_id, 1, 10) BETWEEN ? AND ?
+            """,
+            (start, end),
+        ).fetchone()[0]
+        lines = [f"# X weekly digest: {end}", "", "## Headlines", "", *_post_lines(headlines, 280)]
+        lines += ["", "## Per-account counts", ""]
+        for handle, fetched, headline, notable, context, cited in accounts:
+            lines.append(
+                f"- @{handle}: fetched={fetched} headline={headline} "
+                f"notable={notable} context={context} cited_by_reviews={cited}"
+            )
+        lines += ["", "## Article queue", ""]
+        lines += [f"- {url} | {status} | {resolution}" for url, status, resolution in articles]
+        lines += ["", "## Synthesis", ""]
+        note = conn.execute(
+            "SELECT synthesis, author FROM x_digest_notes WHERE note_date = ? AND slot = 'weekly'",
+            (end,),
+        ).fetchone()
+        if note is not None:
+            lines += [f"### weekly ({note[1]})", "", note[0]]
+        lines += [
+            "",
+            "## Ops",
+            "",
+            f"- runs={runs[0]} fetched={runs[1]} exported={runs[2]} "
+            f"routed={routed} reads_used={runs[3]}",
+        ]
+        text = "\n".join(lines).rstrip() + "\n"
+        path = Path(out_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staged = path.with_name(path.name + ".tmp")
+        staged.write_text(text, encoding="utf-8")
+        os.replace(staged, path)
+        conn.execute("UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",))
+        conn.commit()
+        return text
 
 
 _MEDIA_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4"}

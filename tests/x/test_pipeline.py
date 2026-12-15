@@ -24,6 +24,7 @@ from app.x.posts import (
     MediaItem,
     XPost,
     insert_new_posts,
+    reads_remaining,
     record_post_reads,
     set_post_reads,
 )
@@ -1128,3 +1129,110 @@ def test_a_standalone_fetch_stands_aside_without_writing_while_an_x_cycle_runs(
 
     assert fetched == []
     assert "another X cycle is running" in capsys.readouterr().out
+
+
+def _routed_headline(conn: sqlite3.Connection, run_id: str, post_id: str, tmp_path: Path) -> None:
+    insert_new_posts(conn, [_post(post_id, f"headline {post_id}")])
+    if conn.execute("SELECT 1 FROM x_runs WHERE run_id=?", (run_id,)).fetchone() is None:
+        _run(conn, run_id)
+    route_predictions(
+        conn,
+        run_id,
+        "judge",
+        _prediction_file(
+            tmp_path / f"{post_id}.jsonl",
+            [
+                {
+                    "post_id": post_id,
+                    "prediction": "significant",
+                    "rank": "headline",
+                    "reason": "new",
+                    "tickers": ["NVDA"],
+                }
+            ],
+        ),
+    )
+
+
+def test_a_route_or_render_during_another_render_waits_and_never_publishes_an_older_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.x import pipeline
+
+    database = tmp_path / "publish.db"
+    digest = tmp_path / "2026-07-20.md"
+    with closing(connect(database)) as setup:
+        _routed_headline(setup, "2026-07-20-morning", "101", tmp_path)
+        insert_new_posts(setup, [_post("102", "headline 102")])
+        _run(setup, "2026-07-20-midday")
+    monkeypatch.setattr(pipeline, "X_LOCK_WAIT_SECONDS", 0.2)
+    reads = reads_remaining
+    interleaved: list[str] = []
+
+    def midday_publishes_mid_render(conn: sqlite3.Connection, month: str | None = None) -> int:
+        if not interleaved:
+            interleaved.append("midday")
+            with closing(connect(database)) as other:
+                with pytest.raises(RuntimeError, match="X lock"):
+                    _routed_headline(other, "2026-07-20-midday", "102", tmp_path)
+                with pytest.raises(RuntimeError, match="X lock"):
+                    render_digest(other, date(2026, 7, 20), digest)
+        return reads(conn) if month is None else reads(conn, month)
+
+    monkeypatch.setattr("app.x.pipeline.reads_remaining", midday_publishes_mid_render)
+    with closing(connect(database)) as conn:
+        render_digest(conn, date(2026, 7, 20), digest)
+        monkeypatch.setattr("app.x.pipeline.reads_remaining", reads)
+
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "digested",
+            "2026-07-20-midday": "exported",
+        }
+        _routed_headline(conn, "2026-07-20-midday", "102", tmp_path)
+        render_digest(conn, date(2026, 7, 20), digest)
+
+    text = digest.read_text(encoding="utf-8")
+    assert "status/101" in text and "status/102" in text
+
+
+def test_a_render_marks_digested_only_the_runs_whose_evidence_it_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "exact.db"
+    digest = tmp_path / "2026-07-20.md"
+    with closing(connect(database)) as setup:
+        _routed_headline(setup, "2026-07-20-morning", "101", tmp_path)
+        _run(setup, "2026-07-20-midday")
+    import os
+
+    replace = os.replace
+
+    def routed_behind_the_lock(source: str, target: str) -> None:
+        replace(source, target)
+        with closing(connect(database)) as other:
+            other.execute("UPDATE x_runs SET status='routed' WHERE run_id='2026-07-20-midday'")
+            other.commit()
+
+    monkeypatch.setattr("app.x.pipeline.os.replace", routed_behind_the_lock)
+    with closing(connect(database)) as conn:
+        render_digest(conn, date(2026, 7, 20), digest)
+
+        assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+            "2026-07-20-morning": "digested",
+            "2026-07-20-midday": "routed",
+        }
+
+
+def test_verify_re_renders_a_digested_run_whose_evidence_the_digest_file_lacks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "verify.db")
+    _routed_headline(conn, "2026-07-20-morning", "101", tmp_path)
+    render_digest(conn, date(2026, 7, 20), tmp_path / "2026-07-20.md")
+    (tmp_path / "2026-07-20.md").write_text("# X digest: 2026-07-20\n", encoding="utf-8")
+
+    _cmd_verify(conn, "morning", date(2026, 7, 20), str(tmp_path))
+
+    assert "status/101" in (tmp_path / "2026-07-20.md").read_text(encoding="utf-8")
+    assert "re-rendered" in capsys.readouterr().out
+    conn.close()

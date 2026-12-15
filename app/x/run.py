@@ -6,7 +6,6 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from app.broker.valuation import exclusive
 from app.events.store import parse_watchlist
 from app.schemas.live_execution import LivePortfolioSnapshot
 from app.storage.database import connect
@@ -34,7 +33,7 @@ from app.x.pipeline import (
     route_predictions,
     stamp_note_provenance,
     store_note,
-    x_lock_path,
+    x_lock,
 )
 from app.x.posts import (
     BUDGET_FLOOR,
@@ -304,6 +303,20 @@ def _cmd_verify(
         render_digest(conn, run_date, f"{digest_dir}/{run_date.isoformat()}.md")
         print(f"{run_id}: rendered the digest it was missing; verified status=digested")
         return
+    # A run is only certified once the day's digest file actually holds every post it routed.
+    digest = Path(digest_dir) / f"{run_date.isoformat()}.md"
+    published = digest.read_text(encoding="utf-8") if digest.is_file() else ""
+    if slot != "weekly" and any(
+        url not in published
+        for (url,) in conn.execute(
+            "SELECT p.url FROM x_route_decisions r JOIN x_posts p ON p.post_id = r.post_id "
+            "WHERE r.run_id = ? AND r.route = 'digest'",
+            (run_id,),
+        )
+    ):
+        render_digest(conn, run_date, digest)
+        print(f"{run_id}: re-rendered a digest that lacked its routed posts; verified")
+        return
     print(f"{run_id}: verified status={row[0]}")
 
 
@@ -380,9 +393,7 @@ def main() -> None:
             # fetch and rehydrate read X into the tables a cycle writes, so they take the cycle's
             # lock and stand aside while one runs.
             with (
-                exclusive(x_lock_path(Path(args.db)))
-                if args.command in ("fetch", "rehydrate")
-                else nullcontext(True)
+                x_lock(conn, 0) if args.command in ("fetch", "rehydrate") else nullcontext(True)
             ) as acquired:
                 if not acquired:
                     print(f"{args.command}: another X cycle is running")
