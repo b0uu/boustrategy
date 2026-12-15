@@ -148,11 +148,11 @@ def test_the_close_check_closes_its_database_connection(
     opened: list[sqlite3.Connection] = []
 
     def recording(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-        conn = real(*args, **kwargs)
+        conn: sqlite3.Connection = real(*args, **kwargs)
         opened.append(conn)
         return conn
 
-    monkeypatch.setattr(valuation.sqlite3, "connect", recording)
+    monkeypatch.setattr(sqlite3, "connect", recording)
 
     close = valuation._unrecorded_close(str(tmp_path / "source.db"), at("2026-09-14T16:07"))
 
