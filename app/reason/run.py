@@ -22,7 +22,7 @@ from app.regime.run import score_date
 from app.schemas.decision_record import RegimeState
 from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
 from app.schemas.order_intent import ExecutionMode
-from app.schemas.policy_reporting import PolicyInputIdentity
+from app.schemas.policy_reporting import PolicyEvaluationRecord, PolicyInputIdentity
 from app.schemas.reasoning_run import ReasoningRun, ReasoningRunResult, reasoning_run_id
 from app.state.pipeline import DecisionStatus, ProcessOutcome, process_decision
 from app.storage.database import connect
@@ -399,7 +399,9 @@ def _submit_decision(
     runtime_bound: bool = False,
     funded_by_sale: bool = False,
     frees_holding: bool = False,
+    swap_sale: tuple[str, float] | None = None,
     max_snapshot_age: timedelta = LIVE_SNAPSHOT_MAX_AGE,
+    recorded_rejection: PolicyEvaluationRecord | None = None,
 ) -> ProcessOutcome:
     raw_ticker = record_data.get("ticker")
     ticker = raw_ticker if isinstance(raw_ticker, str) else None
@@ -452,6 +454,7 @@ def _submit_decision(
             exclude_ticker=ticker.strip().upper() if ticker else None,
             funded_by_sale=funded_by_sale,
             frees_holding=frees_holding,
+            swap_sale=swap_sale,
         )
     evaluation_time = submitted_at or datetime.now(UTC)
     regime_date = (
@@ -503,6 +506,7 @@ def _submit_decision(
             execution_mode=execution_mode,
             execution_profile_id=execution_profile_id,
             commit=False,
+            recorded_rejection=recorded_rejection,
         )
         if outcome.decision_id is None:
             raise ValueError("live submission requires a valid decision_id")
@@ -548,6 +552,7 @@ def _submit_decision(
             execution_mode=execution_mode,
             execution_profile_id=execution_profile_id,
             commit=False,
+            recorded_rejection=recorded_rejection,
         )
     return outcome
 
@@ -568,9 +573,16 @@ def submit_decision(
     fence: int | None = None,
     funded_by_sale: bool = False,
     frees_holding: bool = False,
+    swap_sale: tuple[str, float] | None = None,
     max_snapshot_age: timedelta = LIVE_SNAPSHOT_MAX_AGE,
     commit: bool = True,
+    recorded_rejection: PolicyEvaluationRecord | None = None,
 ) -> ProcessOutcome:
+    """Submit one decision; with ``commit=False`` it joins the caller's open transaction.
+
+    ``recorded_rejection`` records a decision the caller already evaluated and rejected,
+    through the same identity, fence and linkage checks, without evaluating it again.
+    """
     processing_time = submitted_at or datetime.now(UTC)
     if (runtime_attempt_id is None) != (fence is None):
         raise ValueError("runtime submission requires both attempt and fence")
@@ -610,7 +622,9 @@ def submit_decision(
             runtime_bound=runtime_attempt_id is not None,
             funded_by_sale=funded_by_sale,
             frees_holding=frees_holding,
+            swap_sale=swap_sale,
             max_snapshot_age=max_snapshot_age,
+            recorded_rejection=recorded_rejection,
         )
         if runtime_attempt_id and outcome.decision_id:
             existing = conn.execute(

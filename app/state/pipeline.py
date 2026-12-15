@@ -115,6 +115,7 @@ def _process_decision(
     input_identity: PolicyInputIdentity | None = None,
     execution_mode: ExecutionMode = ExecutionMode.PAPER,
     execution_profile_id: str = "",
+    recorded_rejection: PolicyEvaluationRecord | None = None,
 ) -> ProcessOutcome:
     processing_time = received_at or datetime.now(UTC)
     try:
@@ -243,6 +244,33 @@ def _process_decision(
         occurred_at=processing_time,
     )
 
+    if recorded_rejection is not None:
+        # A rejection the caller already evaluated is recorded as it was, not evaluated again:
+        # the portfolio it saw may since have changed, and that is the record of its rejection.
+        if recorded_rejection.decision_id != record.decision_id or recorded_rejection.approved:
+            raise ValueError("a recorded rejection must be this decision's rejection")
+        conn.execute(
+            "INSERT INTO policy_evaluations VALUES (?, ?, ?, ?)",
+            (
+                record.decision_id,
+                recorded_rejection.evaluated_at.isoformat(),
+                recorded_rejection.policy_version,
+                recorded_rejection.model_dump_json(),
+            ),
+        )
+        append_status(
+            conn,
+            record.decision_id,
+            DecisionStatus.POLICY_REJECTED,
+            detail=", ".join(recorded_rejection.reasons),
+            commit=False,
+            occurred_at=processing_time,
+        )
+        return ProcessOutcome(
+            decision_id=record.decision_id,
+            final_status=DecisionStatus.POLICY_REJECTED,
+            policy_reasons=recorded_rejection.reasons,
+        )
     policy_result = evaluate_decision_policy(record, portfolio, true_regime_state)
     save_policy_evaluation(
         conn,
@@ -322,6 +350,7 @@ def process_decision(
     execution_mode: ExecutionMode = ExecutionMode.PAPER,
     execution_profile_id: str = "",
     commit: bool = True,
+    recorded_rejection: PolicyEvaluationRecord | None = None,
 ) -> ProcessOutcome:
     started_transaction = not conn.in_transaction
     if started_transaction:
@@ -337,6 +366,7 @@ def process_decision(
             input_identity=input_identity,
             execution_mode=execution_mode,
             execution_profile_id=execution_profile_id,
+            recorded_rejection=recorded_rejection,
         )
     except BaseException:
         conn.execute("ROLLBACK TO decision_processing")

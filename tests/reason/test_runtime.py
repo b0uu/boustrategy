@@ -1297,7 +1297,6 @@ def test_a_runner_with_a_positional_only_reasoning_effort_authors_and_records_no
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_policy_outcome_that_differs_from_its_rehearsal_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

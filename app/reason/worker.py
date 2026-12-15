@@ -35,11 +35,13 @@ from app.reason.runtime_prepare import fit_prompt, live_readiness
 from app.schemas.decision_record import Decision, InvestmentDecisionRecord
 from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
 from app.schemas.order_intent import ExecutionMode
+from app.schemas.policy_reporting import PolicyEvaluationRecord
 from app.schemas.public_authoring import ThesisReview, canonical_x_post
 from app.schemas.runtime import (
     AuthoredOutput,
     AuthoredThesisReview,
     AuthoredXTriage,
+    CandidateConsidered,
     RuntimeAttempt,
     RuntimeRun,
 )
@@ -47,6 +49,7 @@ from app.state.pipeline import DecisionStatus
 from app.storage.crisis import crisis_reasons, exposure_check, market_relative_move
 from app.storage.holding_reviews import (
     MIN_INITIAL_POSITION,
+    STATEMENT_FIELDS,
     holdings_due,
     live_holding_episodes,
     reward_to_risk,
@@ -1614,60 +1617,6 @@ def execute_attempt(
                 )
                 passes.append({"floors_removed": sorted(floored)})
                 _record_research(attempt_log, passes, result)
-        buys = [
-            decision
-            for decision in result.decisions
-            if decision.decision in {Decision.BUY, Decision.ADD}
-        ]
-        held_back: set[str] = set()
-        # A sale of one of these goes ahead even when the buy it funded doesn't.
-        must_exit = {
-            review.ticker for review in result.thesis_reviews if review.state == "invalidated"
-        } | {
-            holding["ticker"] for holding in due if "invalidated_without_exit" in holding["reasons"]
-        }
-        if gaps and buys:
-            # Unanswered holdings don't cost the session its sales, trims or watchlist entries,
-            # but no new money goes in while they're outstanding. They stay due. A sale that only
-            # funded a held-back buy goes with it; one of a holding judged invalidated stays. A
-            # new position is kept as WATCHLIST, so the next review decides it rather than losing
-            # it. The public summary was written before any of this, so it says so.
-            funding_sales = {
-                challenger.incumbent
-                for challenger in result.challenger_reviews
-                if challenger.verdict == "swap"
-                and challenger.candidate in {decision.ticker for decision in buys}
-            } - must_exit
-            held_back = {decision.ticker for decision in buys if decision.decision == Decision.BUY}
-            result = result.model_copy(
-                update={
-                    "decisions": [
-                        decision.model_copy(update={"decision": Decision.WATCHLIST})
-                        if decision.ticker in held_back and decision.decision == Decision.BUY
-                        else decision
-                        for decision in result.decisions
-                        if (decision not in buys or decision.ticker in held_back)
-                        and not (
-                            decision.ticker in funding_sales
-                            and decision.decision in {Decision.SELL, Decision.TRIM}
-                        )
-                    ],
-                    "candidates_considered": [
-                        candidate.model_copy(update={"outcome": Decision.WATCHLIST})
-                        if candidate.ticker in held_back and candidate.outcome == Decision.BUY
-                        else candidate
-                        for candidate in result.candidates_considered
-                    ],
-                    "public_summary": result.public_summary
-                    + " The trusted worker held back this review's new buys, and any sale that "
-                    f"only funded one, because {' and '.join(gaps)}."
-                    + (
-                        " New positions stay on the watchlist for the next review to decide."
-                        if held_back
-                        else ""
-                    ),
-                }
-            )
         authored_at = clock()
         heartbeat(conn, attempt.attempt_id, attempt.fence, authored_at, stage="validating")
         if run.mode == "live" and (
@@ -1684,81 +1633,220 @@ def execute_attempt(
                 if not crisis:
                     raise
                 stale_fallback = True
-        if stale_fallback:
-            result = result.model_copy(
-                update={
-                    "decisions": [
-                        decision
-                        for decision in result.decisions
-                        if decision.decision in {Decision.SELL, Decision.TRIM}
-                    ]
-                }
-            )
-        swaps = {
-            challenger.candidate: challenger.incumbent
-            for challenger in result.challenger_reviews
-            if challenger.verdict == "swap"
-        }
+        # Normalize: every draft's class and disposition is fixed here, before any rehearsal.
+        increasing = {Decision.BUY, Decision.ADD}
+        held = (
+            {position.ticker for position in reviewed.positions if position.market_value > 0}
+            if reviewed is not None
+            else set()
+        )
+        unsubmittable = unsubmittable_calls(result, trading_open=trading_open)
         sales = {
             decision.ticker: decision
             for decision in result.decisions
             if decision.decision in {Decision.SELL, Decision.TRIM}
         }
-        # A swap's buy goes just before its sale: a sale whose buy policy rejects would sell for
-        # nothing, so it's submitted only once the buy it funds is accepted, unless the holding
-        # must go anyway. Other sales go first, as exits shouldn't wait on anything.
+        # Every sale a swap challenge names only funds its purchase, whether or not the
+        # challenge holds up. Crisis mode pairs no swap, and only a single, valid challenge of a
+        # current holding pairs one; a sale two challenges name funds neither.
+        authored_swaps = [
+            (challenger.candidate, challenger.incumbent)
+            for challenger in result.challenger_reviews
+            if challenger.verdict == "swap"
+        ]
+        challenged = [candidate for candidate, _ in authored_swaps]
+        swaps = (
+            {}
+            if crisis or current_episodes is None
+            else {
+                challenger.candidate: challenger.incumbent
+                for challenger in result.challenger_reviews
+                if challenger.verdict == "swap"
+                and challenged.count(challenger.candidate) == 1
+                and current_episodes.get(challenger.incumbent) == challenger.incumbent_episode_id
+            }
+        )
+        named = [incumbent for incumbent in swaps.values() if incumbent in sales]
         funding = {
-            decision.ticker: sales[swaps[decision.ticker]]
+            decision.decision_id: sales[swaps[decision.ticker]]
             for decision in result.decisions
-            if run.mode == "live"
-            and decision.decision == Decision.BUY
+            if decision.decision in increasing
             and swaps.get(decision.ticker) in sales
+            and named.count(swaps[decision.ticker]) == 1
         }
-        paired_sales = [sale for sale in sales.values() if sale in funding.values()]
-        funded_buys: set[str] = set()
-        # Every record, review and the summary are validated before anything is written, so a
-        # malformed one fails the attempt with nothing submitted.
-        submissions = [
-            (
-                draft,
-                InvestmentDecisionRecord.model_validate(
+        # A sale is a required exit when the review couldn't stand without it.
+        required_exits = {
+            ticker
+            for ticker, sale in sales.items()
+            if _review_shortfall(
+                conn,
+                judged,
+                result.model_copy(
+                    update={"decisions": [item for item in result.decisions if item != sale]}
+                ),
+                activity,
+                required,
+                trading_open,
+                clock,
+                crisis,
+                reviewed,
+            )[0]
+            is not None
+        }
+        funding_sales = {
+            sales[incumbent].decision_id for _, incumbent in authored_swaps if incumbent in sales
+        }
+        set_aside: dict[str, str] = {}
+        for decision in result.decisions:
+            if decision.decision_id in unsubmittable:
+                set_aside[decision.decision_id] = "it couldn't submit them as written"
+            elif decision.decision in increasing and stale_fallback:
+                set_aside[decision.decision_id] = "the account refresh failed"
+            elif (
+                decision.decision in increasing
+                and crisis
+                and not decision.extraordinary_opportunity
+            ):
+                set_aside[decision.decision_id] = "crisis mode is on"
+        rejected: dict[str, PolicyEvaluationRecord] = {}
+        held_back: dict[str, str] = {}
+        gap_causes: list[str] = []
+
+        def assemble() -> AuthoredOutput:
+            """The output as the current dispositions leave it."""
+            kept: list[InvestmentDecisionRecord] = []
+            for decision in result.decisions:
+                gone = decision.decision_id in rejected or decision.decision_id in set_aside
+                gone = gone or decision.decision_id in held_back
+                if decision.decision in increasing and gone:
+                    if decision.decision_id not in rejected and decision.ticker not in held:
+                        kept.append(decision.model_copy(update={"decision": Decision.WATCHLIST}))
+                    continue
+                if decision.decision_id in set_aside:
+                    continue
+                if decision.decision_id in funding_sales and decision.ticker not in required_exits:
+                    buys = [buy for buy, sale in funding.items() if sale == decision]
+                    if not buys or all(
+                        buy in rejected or buy in held_back or buy in set_aside for buy in buys
+                    ):
+                        continue
+                kept.append(decision)
+            return result.model_copy(update={"decisions": kept})
+
+        def submit_all(
+            output: AuthoredOutput,
+        ) -> dict[str, tuple[str, tuple[str, ...], bool, str | None]]:
+            """Submit the output's decisions in order; each one's status, reasons, intent and
+            evaluation."""
+            sales_by_id = {item.decision_id: item for item in output.decisions}
+            buy_of = {sale.decision_id: buy for buy, sale in funding.items()}
+            order = sorted(
+                output.decisions,
+                key=lambda item: (
+                    (0, "")
+                    if item.decision in {Decision.SELL, Decision.TRIM}
+                    and item.decision_id not in buy_of
+                    else (1, item.decision_id, 0)
+                    if item.decision_id in funding
+                    else (1, buy_of[item.decision_id], 1)
+                    if item.decision_id in buy_of
+                    else (2, "")
+                    if item.decision in increasing
+                    else (3, ""),
+                ),
+            )
+            outcomes: dict[str, tuple[str, tuple[str, ...], bool, str | None]] = {}
+            for draft in order:
+                buy = buy_of.get(draft.decision_id)
+                if (
+                    buy is not None
+                    and draft.ticker not in required_exits
+                    and not (buy in outcomes and outcomes[buy][2])
+                ):
+                    continue
+                record = InvestmentDecisionRecord.model_validate(
                     {**draft.model_dump(), "created_at": authored_at}
-                ),
-            )
-            for draft in sorted(
-                result.decisions,
-                # Each funded buy is followed by its own sale, so a later buy in the review sees
-                # that sale's order and the slot it frees.
-                key=lambda decision: (
-                    (0, "", 0)
-                    if decision.ticker in sales and decision not in paired_sales
-                    else (1, decision.ticker, 0)
-                    if decision.ticker in funding
-                    else (1, next(buy for buy, sale in funding.items() if sale == decision), 1)
-                    if decision in paired_sales
-                    else (2, "", 0)
-                ),
-            )
-        ]
-        reviews = [
-            ThesisReview(
-                **draft_review.model_dump(exclude={"sources_opened", "x_posts"}),
-                review_reasons=due_reasons.get(draft_review.episode_id, []),
-                review_id="review_" + uuid4().hex,
-                mode=run.mode,
-                account_id=run.account_id,
-                reviewed_at=authored_at,
-                recorded_at=clock(),
-                author="agent",
-                reasoning_run_id=run.reasoning_run_id,
-                runtime_attempt_id=attempt.attempt_id,
-            )
-            for draft_review in result.thesis_reviews
-            if run.mode != "live"
-            or (draft_review.episode_id in open_episodes and not _review_gap(draft_review))
-        ]
-        if len(result.public_summary) > 4000:
-            raise ValueError("invalid public completion metadata")
+                )
+                funding_sale = funding.get(draft.decision_id)
+                funding_sale = (
+                    funding_sale
+                    if funding_sale and funding_sale.decision_id in sales_by_id
+                    else None
+                )
+                now = clock()
+                if funding_sale is not None and record.decision in increasing:
+                    # Paired before the buy exists, so the executor never sees it unpaired.
+                    conn.execute(
+                        "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, "
+                        "required_exit) VALUES (?, ?, ?, ?)",
+                        (
+                            record.decision_id,
+                            funding_sale.decision_id,
+                            now.isoformat(),
+                            int(funding_sale.ticker in required_exits),
+                        ),
+                    )
+                snapshot_id = ""
+                if run.mode == "live":
+                    row = conn.execute(
+                        "SELECT portfolio_snapshot_id FROM live_portfolio_snapshots WHERE "
+                        "execution_profile_id=? AND julianday(captured_at)<=julianday(?) "
+                        "ORDER BY julianday(captured_at) DESC LIMIT 1",
+                        (run.execution_profile_id, now.isoformat()),
+                    ).fetchone()
+                    if row is None:
+                        raise RunnerFailure("snapshot_stale")
+                    snapshot_id = row[0]
+                funded = funding_sale is not None and record.decision in increasing
+                outcome = submit_decision(
+                    conn,
+                    record.model_dump(),
+                    run.session_date,
+                    execution_mode=ExecutionMode.LIVE
+                    if run.mode == "live"
+                    else ExecutionMode.PAPER,
+                    execution_profile_id=run.execution_profile_id,
+                    reasoning_run_id=run.reasoning_run_id or "",
+                    submission_snapshot_id=snapshot_id,
+                    execution_profile=profile,
+                    submitted_at=now,
+                    runtime_attempt_id=attempt.attempt_id,
+                    fence=attempt.fence,
+                    funded_by_sale=funded,
+                    frees_holding=funded
+                    and funding_sale is not None
+                    and funding_sale.decision == Decision.SELL
+                    and funding_sale.final_target_weight == 0,
+                    swap_sale=(funding_sale.ticker, funding_sale.final_target_weight)
+                    if funded and funding_sale is not None
+                    else None,
+                    max_snapshot_age=STALE_SELL_MAX_AGE
+                    if stale_fallback
+                    else LIVE_SNAPSHOT_MAX_AGE,
+                    commit=False,
+                )
+                intent = (
+                    conn.execute(
+                        "SELECT 1 FROM order_intents WHERE decision_id=?", (record.decision_id,)
+                    ).fetchone()
+                    is not None
+                )
+                if funded and not intent:
+                    conn.execute(
+                        "DELETE FROM swap_pairs WHERE buy_decision_id=?", (record.decision_id,)
+                    )
+                evaluation = conn.execute(
+                    "SELECT evaluation_json FROM policy_evaluations WHERE decision_id=?",
+                    (record.decision_id,),
+                ).fetchone()
+                outcomes[draft.decision_id] = (
+                    outcome.final_status.value,
+                    tuple(outcome.policy_reasons),
+                    intent,
+                    evaluation[0] if evaluation else None,
+                )
+            return outcomes
+
         # The whole review, its completion included, commits as one transaction: a failure
         # partway would otherwise leave some of its live orders for the executor, and a retry
         # decides in a new namespace, so it could place the same trade again.
@@ -1776,84 +1864,269 @@ def execute_attempt(
                 )
                 if bound_shortfall is not None or frozenset(bound_gaps) != authored_gaps:
                     raise ValueError("snapshot_stale")
-            for draft, record in submissions:
-                if draft in paired_sales and not (
-                    draft.ticker in must_exit
-                    or any(funding[buy].ticker == draft.ticker for buy in funded_buys)
-                ):
-                    continue
-                funding_sale = (
-                    funding.get(record.ticker) if record.decision == Decision.BUY else None
-                )
-                now = clock()
-                if funding_sale is not None:
-                    # Paired before the buy exists, so the executor never sees it unpaired: it
-                    # holds the buy until this sale fills, and for good if the sale never gets an
-                    # order.
-                    conn.execute(
-                        "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, "
-                        "required_exit) VALUES (?, ?, ?, ?)",
-                        (
-                            record.decision_id,
-                            funding_sale.decision_id,
-                            now.isoformat(),
-                            int(funding_sale.ticker in must_exit),
-                        ),
+            # Converge: each rehearsal can only take purchases out of order eligibility. A
+            # rejected one keeps its rejection and never comes back, however the rest change.
+            actionable = sum(item.decision in _PRICED_ACTIONS for item in result.decisions)
+            rehearsed: dict[str, tuple[str, tuple[str, ...], bool, str | None]] = {}
+            for _ in range(actionable + 2):
+                output = assemble()
+                conn.execute("SAVEPOINT rehearsal")
+                rehearsed = submit_all(output)
+                conn.execute("ROLLBACK TO rehearsal")
+                conn.execute("RELEASE rehearsal")
+                changed = False
+                for decision in output.decisions:
+                    if decision.decision not in increasing or decision.decision_id in rejected:
+                        continue
+                    status, _, intent, evaluation = rehearsed.get(
+                        decision.decision_id, ("", (), False, None)
                     )
-                snapshot_id = ""
-                if run.mode == "live":
-                    row = conn.execute(
-                        "SELECT portfolio_snapshot_id FROM live_portfolio_snapshots WHERE "
-                        "execution_profile_id=? AND julianday(captured_at)<=julianday(?) "
-                        "ORDER BY julianday(captured_at) DESC LIMIT 1",
-                        (run.execution_profile_id, now.isoformat()),
-                    ).fetchone()
-                    if row is None:
-                        raise RunnerFailure("snapshot_stale")
-                    snapshot_id = row[0]
+                    if status == DecisionStatus.POLICY_REJECTED.value and evaluation:
+                        rejected[decision.decision_id] = PolicyEvaluationRecord.model_validate_json(
+                            evaluation
+                        )
+                        changed = True
+                    elif not intent:
+                        held_back[decision.decision_id] = "its own sale couldn't go"
+                        changed = True
+                    elif (
+                        decision.decision_id in funding
+                        and not rehearsed.get(
+                            funding[decision.decision_id].decision_id, ("", (), False, None)
+                        )[2]
+                    ):
+                        held_back[decision.decision_id] = "its own sale couldn't go"
+                        changed = True
+                if changed:
+                    continue
+                gaps_now = _review_shortfall(
+                    conn, judged, output, activity, required, trading_open, clock, crisis, reviewed
+                )[1]
+                pending = [
+                    item.decision_id for item in output.decisions if item.decision in increasing
+                ]
+                if gaps_now and pending:
+                    gap_causes = sorted(gaps_now)
+                    held_back.update({item: " and ".join(gap_causes) for item in pending})
+                    continue
+                break
+            else:
+                raise ValueError("authorization did not converge")
+            final = assemble()
+            # Authorize, from the final set alone: every obligation answered by an approved
+            # call, no excluded call back in, no purchase beside a gap, and every purchase
+            # funded.
+            approved = {
+                decision_id
+                for decision_id, (status, _, intent, _) in rehearsed.items()
+                if status
+                in {DecisionStatus.POLICY_APPROVED.value, DecisionStatus.ORDER_INTENT_CREATED.value}
+            }
+            answered = final.model_copy(
+                update={
+                    "decisions": [item for item in final.decisions if item.decision_id in approved]
+                }
+            )
+            owed, gaps_left = _review_shortfall(
+                conn, judged, answered, activity, required, trading_open, clock, crisis, reviewed
+            )
+            if owed is not None:
+                raise RunnerFailure("insufficient_research")
+            if (
+                result.exposure_decision is not None
+                and result.exposure_decision.action == "reduce"
+                and unanswered_exposure(
+                    conn,
+                    judged,
+                    answered,
+                    trading_open=trading_open,
+                    now=clock(),
+                    snapshot=reviewed,
+                )
+            ):
+                raise RunnerFailure("insufficient_research")
+            ordered = {item for item, (_, _, intent, _) in rehearsed.items() if intent}
+            buy_of = {sale.decision_id: buy for buy, sale in funding.items()}
+            if (
+                ordered & set(rejected)
+                or (
+                    gaps_left
+                    and any(
+                        item.decision in increasing and item.decision_id in ordered
+                        for item in final.decisions
+                    )
+                )
+                or any(
+                    sale in ordered
+                    and buy_of[sale] not in ordered
+                    and sales_ticker not in required_exits
+                    for sale, sales_ticker in (
+                        (item.decision_id, item.ticker) for item in final.decisions
+                    )
+                    if sale in buy_of
+                )
+                or unfunded_purchases(conn, judged, answered, snapshot=reviewed)
+            ):
+                raise ValueError("authorization failed")
+            # Commit: the real submission must match the last rehearsal call for call.
+            committed = submit_all(final)
+            if {key: value[:3] for key, value in committed.items()} != {
+                key: value[:3] for key, value in rehearsed.items()
+            }:
+                raise ValueError("submission diverged from its rehearsal")
+            now = clock()
+            for decision in result.decisions:
+                evaluation_record = rejected.get(decision.decision_id)
+                if evaluation_record is None:
+                    continue
                 submit_decision(
                     conn,
-                    record.model_dump(),
+                    InvestmentDecisionRecord.model_validate(
+                        {**decision.model_dump(), "created_at": authored_at}
+                    ).model_dump(),
                     run.session_date,
                     execution_mode=ExecutionMode.LIVE
                     if run.mode == "live"
                     else ExecutionMode.PAPER,
                     execution_profile_id=run.execution_profile_id,
                     reasoning_run_id=run.reasoning_run_id or "",
-                    submission_snapshot_id=snapshot_id,
+                    submission_snapshot_id=evaluation_record.input_identity.portfolio_snapshot_id
+                    or "",
                     execution_profile=profile,
                     submitted_at=now,
                     runtime_attempt_id=attempt.attempt_id,
                     fence=attempt.fence,
-                    funded_by_sale=funding_sale is not None,
-                    frees_holding=funding_sale is not None
-                    and funding_sale.decision == Decision.SELL,
-                    max_snapshot_age=STALE_SELL_MAX_AGE
-                    if stale_fallback
-                    else LIVE_SNAPSHOT_MAX_AGE,
                     commit=False,
+                    recorded_rejection=evaluation_record,
                 )
-                intent = conn.execute(
-                    "SELECT 1 FROM order_intents WHERE decision_id=?", (record.decision_id,)
-                ).fetchone()
-                if funding_sale is not None:
-                    if intent:
-                        funded_buys.add(record.ticker)
-                    else:
-                        conn.execute(
-                            "DELETE FROM swap_pairs WHERE buy_decision_id=?", (record.decision_id,)
-                        )
-                if record.ticker in held_back and record.decision == Decision.WATCHLIST:
+            for decision in final.decisions:
+                cause = held_back.get(decision.decision_id) or set_aside.get(decision.decision_id)
+                if decision.decision == Decision.WATCHLIST and cause:
                     conn.execute(
                         "INSERT INTO held_back_buys VALUES (?, ?, ?, ?, ?, NULL)",
                         (
-                            record.decision_id,
-                            record.ticker,
+                            decision.decision_id,
+                            decision.ticker,
                             run.account_id,
-                            " and ".join(gaps),
+                            cause,
                             now.isoformat(),
                         ),
                     )
+            # The ledger and the public summary follow the calls actually kept: a sale that only
+            # funded a purchase that didn't go reads as held, a discarded ADD too, a held-back
+            # entrant as watched, and a purchase claimed with no record at all as passed.
+            kept = {item.ticker: item.decision for item in final.decisions}
+            kept.update(
+                {
+                    item.ticker: item.decision
+                    for item in result.decisions
+                    if item.decision_id in rejected
+                }
+            )
+            changed_tickers = sorted(
+                {item.ticker for item in result.decisions}
+                - {
+                    item.ticker
+                    for item in final.decisions
+                    if item.decision_id not in held_back and item.decision_id not in set_aside
+                }
+                - {item.ticker for item in result.decisions if item.decision_id in rejected}
+            )
+            summary = result.public_summary
+            if changed_tickers:
+                because = " and ".join(sorted(set(held_back.values()) | set(set_aside.values())))
+                summary += (
+                    " The trusted worker didn't submit this review's "
+                    + ", ".join(changed_tickers)
+                    + (" calls" if len(changed_tickers) > 1 else " call")
+                    + (f", because {because}" if because else "")
+                    + "."
+                    + (
+                        " New positions stay on the watchlist for the next review to decide."
+                        if any(
+                            item.decision == Decision.WATCHLIST
+                            for item in final.decisions
+                            if item.decision_id in held_back or item.decision_id in set_aside
+                        )
+                        else ""
+                    )
+                )
+            authored_calls = {item.ticker: item for item in result.decisions}
+            final_calls = {item.decision_id: item for item in final.decisions}
+
+            def ledger_outcome(candidate: CandidateConsidered) -> Decision:
+                call = authored_calls.get(candidate.ticker)
+                if call is not None and call.decision_id in rejected:
+                    return candidate.outcome
+                if call is not None and call.decision_id in final_calls:
+                    kept_call = final_calls[call.decision_id]
+                    return (
+                        kept_call.decision
+                        if kept_call.decision != call.decision
+                        else candidate.outcome
+                    )
+                if candidate.ticker in held and (
+                    call is not None or candidate.outcome in increasing
+                ):
+                    return Decision.HOLD
+                return Decision.PASS if candidate.outcome in increasing else candidate.outcome
+
+            candidates = [
+                candidate.model_copy(update={"outcome": ledger_outcome(candidate)})
+                for candidate in result.candidates_considered
+            ]
+            # A review short of a page per review saves none; a range change that can't stand
+            # keeps the statement it would have replaced, with that statement's publication.
+            enough_opens = activity.get("opens", 0) >= len(result.thesis_reviews)
+            unsupported_changes = (
+                unsupported_ranges(conn, judged, result, reviewed) if reviewed is not None else {}
+            )
+            standing_reviews: list[AuthoredThesisReview] = []
+            for draft_review in result.thesis_reviews:
+                if run.mode == "live" and (
+                    not enough_opens
+                    or draft_review.episode_id not in open_episodes
+                    or _review_gap(draft_review)
+                ):
+                    continue
+                unsupported = unsupported_changes.get(draft_review.episode_id)
+                if unsupported:
+                    stated = unsupported[0]
+                    draft_review = draft_review.model_copy(
+                        update={
+                            **{field: stated[field] for field in STATEMENT_FIELDS},
+                            "approved_for_publication": draft_review.approved_for_publication
+                            and stated["approved_for_publication"],
+                        }
+                    )
+                standing_reviews.append(draft_review)
+            reviews = [
+                ThesisReview(
+                    **draft_review.model_dump(exclude={"sources_opened", "x_posts"}),
+                    review_reasons=due_reasons.get(draft_review.episode_id, []),
+                    review_id="review_" + uuid4().hex,
+                    mode=run.mode,
+                    account_id=run.account_id,
+                    reviewed_at=authored_at,
+                    recorded_at=clock(),
+                    author="agent",
+                    reasoning_run_id=run.reasoning_run_id,
+                    runtime_attempt_id=attempt.attempt_id,
+                )
+                for draft_review in standing_reviews
+            ]
+            if len(summary) > 4000:
+                raise ValueError("invalid public completion metadata")
+            # A kept call answers an earlier holdback, and so does a researched verdict that
+            # isn't a purchase; a purchase claimed with no record answers nothing.
+            answered_tickers = set(kept) | {
+                candidate.ticker
+                for candidate in result.candidates_considered
+                if candidate.outcome not in increasing and candidate.ticker not in authored_calls
+            }
+            result = final.model_copy(
+                update={"public_summary": summary, "candidates_considered": candidates}
+            )
             conn.executemany(
                 "UPDATE held_back_buys SET decided_at=? WHERE account_id=? AND ticker=? "
                 "AND decided_at IS NULL AND julianday(held_at) < julianday(?)",
@@ -1861,10 +2134,10 @@ def execute_attempt(
                     (
                         clock().isoformat(),
                         run.account_id,
-                        candidate.ticker,
+                        ticker,
                         run.prepared_at.isoformat(),
                     )
-                    for candidate in result.candidates_considered
+                    for ticker in sorted(answered_tickers)
                 ],
             )
             conn.execute(

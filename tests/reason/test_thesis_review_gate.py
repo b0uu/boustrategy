@@ -564,7 +564,6 @@ def test_a_review_that_skips_a_due_holding_is_retried_and_its_review_recorded(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_review_that_still_skips_a_due_holding_keeps_its_new_buy_on_the_watchlist(
     tmp_path: Path,
 ) -> None:
@@ -1610,7 +1609,6 @@ def test_two_independent_full_swaps_in_one_review_both_go_in_at_the_holding_limi
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_breached_holdings_funding_sale_still_goes_when_its_buy_is_rejected(
     tmp_path: Path,
 ) -> None:
@@ -1678,23 +1676,11 @@ def test_a_breached_holdings_funding_sale_still_goes_when_its_buy_is_rejected(
     ("stated_floor", "restated_floor", "regime", "orders"),
     [
         # Still breached on the floor it keeps: the sale goes though the buy is rejected.
-        pytest.param(
-            75.0,
-            75.0,
-            RegimeState.RED,
-            [("MU", "SELL", None)],
-            marks=pytest.mark.xfail(strict=True, reason="049b"),
-        ),
+        (75.0, 75.0, RegimeState.RED, [("MU", "SELL", None)]),
         # A supported lower floor answers the breach: the sale only funded the buy.
         (75.0, 65.0, RegimeState.RED, []),
         # A raised floor the price now sits under makes the sale required.
-        pytest.param(
-            70.0,
-            75.0,
-            RegimeState.RED,
-            [("MU", "SELL", None)],
-            marks=pytest.mark.xfail(strict=True, reason="049b"),
-        ),
+        (70.0, 75.0, RegimeState.RED, [("MU", "SELL", None)]),
         # Accepted beside its buy, an answered breach is no required exit.
         (75.0, 65.0, RegimeState.GREEN, [("AMD", "BUY", 0), ("MU", "SELL", None)]),
     ],

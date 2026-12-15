@@ -258,9 +258,13 @@ def test_a_crisis_review_whose_refresh_fails_still_runs_but_only_sells(tmp_path:
     crisis = attempt()
 
     assert (calm.status, calm.reason) == ("blocked", "snapshot_stale")
-    assert crisis.status == "no_action"
+    # The buy waits on the watchlist; nothing goes in on the stale facts but exits.
+    assert crisis.status == "completed"
     assert "The account refresh failed" in prompts[-1]
-    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone()[0] == 0
+    assert conn.execute("SELECT ticker, decision FROM decision_records").fetchall() == [
+        ("AMD", "WATCHLIST")
+    ]
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
     conn.close()
 
 
@@ -568,7 +572,6 @@ def test_crisis_mode_pairs_no_swap_and_one_sale_never_funds_two_buys(tmp_path: P
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_buy_it_cannot_submit_is_set_aside_without_costing_the_reviews_exits(
     tmp_path: Path,
 ) -> None:
@@ -684,7 +687,7 @@ def test_an_unsupported_range_change_cannot_clear_a_breach_or_be_saved(
 @pytest.mark.parametrize(
     ("opens", "saved"),
     [
-        pytest.param(0, 0, marks=pytest.mark.xfail(strict=True, reason="049b")),
+        (0, 0),
         pytest.param(9, 0, marks=pytest.mark.xfail(strict=True, reason="049b")),
         (10, 10),
     ],
@@ -796,7 +799,6 @@ def test_a_final_refresh_that_changes_the_holdings_authorizes_no_trade(tmp_path:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_floor_lowered_on_a_rejected_market_story_keeps_the_old_statement_and_its_withholding(
     tmp_path: Path,
 ) -> None:
@@ -952,7 +954,6 @@ def test_a_set_aside_buy_cannot_stand_in_for_an_exit_the_review_owes(tmp_path: P
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_the_ledger_and_holdbacks_follow_the_calls_actually_kept(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, slot="preclose")
@@ -1076,7 +1077,6 @@ def test_a_holding_that_appears_while_the_review_is_written_authorizes_no_trade(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_an_add_that_doesnt_go_in_reads_as_hold_in_the_ledger(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, slot="preclose")
@@ -1454,7 +1454,6 @@ def test_a_stale_crisis_review_still_owes_its_exits(tmp_path: Path) -> None:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_the_ledger_shows_a_suppressed_funding_sale_as_a_kept_holding(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED, slot="preclose")
@@ -1557,7 +1556,6 @@ def test_a_crisis_that_begins_while_the_review_is_written_authorizes_no_swap(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_rejected_rotation_cant_leave_a_reduce_answer_with_only_a_purchase(
     tmp_path: Path,
 ) -> None:
@@ -1814,7 +1812,6 @@ def test_one_sales_surplus_never_pays_for_another_purchase(tmp_path: Path) -> No
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_sale_dropped_when_policy_rejects_its_buy_reads_as_hold(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path, FULLY_INVESTED)
@@ -1946,7 +1943,7 @@ def test_two_reviews_of_one_episode_are_sent_back_and_the_attempt_ends(tmp_path:
 
 @pytest.mark.parametrize(
     "rejected_exit",
-    [False, pytest.param(True, marks=pytest.mark.xfail(strict=True, reason="049b"))],
+    [False, True],
 )
 def test_an_invalidation_without_its_own_opened_pages_still_owes_its_exit(
     tmp_path: Path, rejected_exit: bool
@@ -2112,7 +2109,6 @@ def test_a_statement_recorded_while_the_review_is_written_binds_it(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_rejected_purchase_keeps_its_rejection_when_another_is_held_back(
     tmp_path: Path,
 ) -> None:
@@ -2353,7 +2349,6 @@ def test_a_purchase_rejected_before_pruning_never_goes_in_beside_an_unanswered_o
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_purchase_policy_rejected_keeps_its_rejection_when_a_holdings_gap_holds_the_rest_back(
     tmp_path: Path,
 ) -> None:
@@ -2636,7 +2631,6 @@ def test_purchases_that_fit_alone_but_not_together_are_all_held_back(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_rejected_swaps_surplus_never_pays_for_another_purchase(tmp_path: Path) -> None:
     from tests.reason.test_thesis_review_gate import _earlier_order
 
@@ -2678,7 +2672,6 @@ def test_a_rejected_swaps_surplus_never_pays_for_another_purchase(tmp_path: Path
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 @pytest.mark.parametrize("named_episode", [None, "MU", "NVDA"])
 def test_an_unpersistable_invalidation_naming_another_holdings_episode_protects_no_sale(
     tmp_path: Path, named_episode: str | None

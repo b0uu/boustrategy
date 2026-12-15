@@ -302,7 +302,6 @@ def test_report_dates_an_evening_call_by_its_new_york_day() -> None:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_renewal_the_worker_sets_aside_does_not_answer_a_due_short_call(tmp_path: Path) -> None:
     from app.reason.worker import execute_attempt
 
@@ -356,7 +355,6 @@ def test_a_renewal_the_worker_sets_aside_does_not_answer_a_due_short_call(tmp_pa
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_renewal_policy_rejects_does_not_answer_a_due_short_call(tmp_path: Path) -> None:
     from app.reason.worker import execute_attempt
     from tests.fixtures.decision_records import public_story
@@ -466,7 +464,6 @@ def test_only_a_removal_policy_approves_answers_a_due_short_call(
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_removal_approved_in_rehearsal_and_rejected_at_submission_fails_closed(
     tmp_path: Path,
 ) -> None:
