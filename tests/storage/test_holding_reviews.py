@@ -511,30 +511,13 @@ def test_the_latest_statement_of_a_holding_range_wins(tmp_path: Path) -> None:
     snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
     episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
 
-    def decided(decision_id: str, action: str, at: datetime, low: float) -> None:
-        record = {
-            "realization_price_low": low,
-            "realization_price_high": low + 40,
-            "invalidation_price": 150.0,
-        }
-        conn.execute(
-            "INSERT INTO decision_records VALUES (?, ?, 'NVDA', ?, ?, '')",
-            (decision_id, at.isoformat(), action, json.dumps(record)),
-        )
-        conn.execute(
-            "INSERT INTO order_intents (order_intent_id, decision_id, created_at, ticker, side, "
-            "execution_mode, execution_profile_id, intent_json) "
-            "VALUES (?, ?, ?, 'NVDA', 'BUY', 'LIVE', 'codex', '{}')",
-            (decision_id, decision_id, at.isoformat()),
-        )
-
-    decided("buy", "BUY", MONDAY_MORNING - timedelta(minutes=5), 230)
+    decided_order(conn, "buy", "BUY", MONDAY_MORNING - timedelta(minutes=5), low=230)
     bought = thesis_prices(conn, ACCOUNT, "codex", "NVDA", episode, MONDAY_MORNING)
     review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(hours=1), prices=(250, 280, 170))
     reviewed = thesis_prices(
         conn, ACCOUNT, "codex", "NVDA", episode, MONDAY_MORNING + timedelta(hours=2)
     )
-    decided("add", "ADD", MONDAY_MORNING + timedelta(hours=3), 270)
+    decided_order(conn, "add", "ADD", MONDAY_MORNING + timedelta(hours=3), low=270)
     added = thesis_prices(
         conn, ACCOUNT, "codex", "NVDA", episode, MONDAY_MORNING + timedelta(hours=4)
     )

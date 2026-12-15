@@ -391,7 +391,9 @@ def test_operator_view_counts_linked_decisions_after_successful_retry(tmp_path: 
         record = InvestmentDecisionRecord.model_validate(
             {**valid_decision_record_data(), "decision_id": namespace + "one"}
         )
-        conflict = record.model_copy(update={"public_summary": "Conflicting immutable record"})
+        conflict = record.model_copy(
+            update={"decision_id": "elsewhere_one", "public_summary": "Outside its namespace"}
+        )
         return AuthoredOutput(decisions=[record, conflict], public_summary="Two outputs.")
 
     first = execute_attempt(

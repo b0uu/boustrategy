@@ -33,7 +33,7 @@ from app.storage.database import connect
 from app.storage.holding_reviews import live_holding_episodes
 from app.storage.records import save_reasoning_run
 from app.storage.runtime import finish, save_run
-from tests.fixtures.decision_records import valid_decision_record_data
+from tests.fixtures.decision_records import submittable_decision_record_data
 from tests.reason.test_live_submit import _profile
 from tests.reason.test_research_hunt import events
 from tests.storage.test_holding_reviews import ACCOUNT, review, snapshot_at, x_post
@@ -169,7 +169,7 @@ def test_an_invalidated_holding_must_be_sold_or_trimmed_while_the_market_is_open
     episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
     invalidated = complete_review(episode).model_copy(update={"state": "invalidated"})
     sell = InvestmentDecisionRecord.model_validate(
-        {**valid_decision_record_data(), "ticker": "NVDA", "decision": "SELL"}
+        {**submittable_decision_record_data(), "ticker": "NVDA", "decision": "SELL"}
     )
 
     kept = unreviewed_holdings(
@@ -256,6 +256,7 @@ def test_a_thesis_changing_headline_is_recorded_and_its_review_starts_the_cooldo
     conn.commit()
 
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
         return AuthoredOutput(
             thesis_reviews=[complete_review(episode)],
             x_triage=[
@@ -294,7 +295,7 @@ FULLY_INVESTED: dict[str, tuple[float, float, float]] = {
 def decision(namespace: str, ticker: str, action: str, weight: float) -> InvestmentDecisionRecord:
     return InvestmentDecisionRecord.model_validate(
         {
-            **valid_decision_record_data(),
+            **submittable_decision_record_data(),
             "decision_id": f"{namespace}{action.lower()}_{ticker.lower()}",
             "ticker": ticker,
             "decision": action,
@@ -405,6 +406,7 @@ def test_a_swap_submits_its_buy_first_and_pairs_it_outside_the_daily_limit(
     conn.commit()
 
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=2)
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         return AuthoredOutput(
             decisions=[
@@ -471,6 +473,7 @@ def test_a_swap_whose_buy_policy_rejects_keeps_the_holding_it_would_have_sold(
     conn.commit()
 
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=2)
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         return AuthoredOutput(
             decisions=[
@@ -523,6 +526,7 @@ def test_a_review_that_skips_a_due_holding_is_retried_and_its_review_recorded(
     prompts: list[str] = []
 
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
         prompts.append(prompt)
         reviews = [] if len(prompts) == 1 else [complete_review(episode)]
         return AuthoredOutput(
@@ -560,6 +564,7 @@ def test_a_review_that_skips_a_due_holding_is_retried_and_its_review_recorded(
     conn.close()
 
 
+@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_review_that_still_skips_a_due_holding_keeps_its_new_buy_on_the_watchlist(
     tmp_path: Path,
 ) -> None:
@@ -570,7 +575,11 @@ def test_a_review_that_still_skips_a_due_holding_keeps_its_new_buy_on_the_watchl
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         buy = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "buy", "ticker": "AKAM"}
+            {
+                **submittable_decision_record_data(),
+                "decision_id": namespace + "buy",
+                "ticker": "AKAM",
+            }
         )
         return AuthoredOutput(decisions=[buy], public_summary="A new idea, holdings skipped.")
 
@@ -606,8 +615,8 @@ def test_a_review_that_still_skips_a_due_holding_keeps_its_new_buy_on_the_watchl
     ]
     assert "NVDA is due a thesis review" in research["passes"][1]["review_gap"]
     assert attempt.public_summary and attempt.public_summary.endswith(
-        "only funded one, because it left a holding's review unanswered. New positions stay on "
-        "the watchlist for the next review to decide."
+        "didn't submit this review's AKAM call, because it left a holding's review unanswered. "
+        "New positions stay on the watchlist for the next review to decide."
     )
     assert "AKAM was held back" in (
         undecided_held_back_buys(conn, later, AuthoredOutput(public_summary="No action.")) or ""
@@ -940,8 +949,10 @@ def test_a_late_leg_failure_rolls_back_every_live_order_pairing_and_record(
                 decision(namespace, "AMD", "BUY", 0.12),
                 decision(namespace, "MU", "SELL", 0.0),
                 watch,
-                # The same decision ID with other content: the last leg fails.
-                watch.model_copy(update={"public_summary": "Conflicting immutable record"}),
+                # A decision outside the review's namespace: the last leg fails at submission.
+                watch.model_copy(
+                    update={"decision_id": "elsewhere_watch", "public_summary": "Outside it"}
+                ),
             ],
             thesis_reviews=[
                 complete_review(episodes["NVDA"]["episode_id"]),
@@ -1163,7 +1174,9 @@ def test_an_urgent_sale_rolls_back_with_a_later_failing_leg(tmp_path: Path) -> N
             decisions=[
                 decision(namespace, "MU", "SELL", 0.0),
                 watch,
-                watch.model_copy(update={"public_summary": "Conflicting immutable record"}),
+                watch.model_copy(
+                    update={"decision_id": "elsewhere_watch", "public_summary": "Outside it"}
+                ),
             ],
             thesis_reviews=[
                 complete_review(episodes["NVDA"]["episode_id"]),
@@ -1744,7 +1757,7 @@ def test_a_funding_sale_is_required_only_by_the_range_that_will_stand(
             public_summary="Swapped MU for AMD.",
         )
 
-    execute_attempt(
+    attempt = execute_attempt(
         conn,
         run.run_id,
         "review-model",
@@ -1753,11 +1766,23 @@ def test_a_funding_sale_is_required_only_by_the_range_that_will_stand(
         clock=lambda: WEDNESDAY_MIDDAY + timedelta(minutes=5),
         log_root=tmp_path / "logs",
     )
+    floors = [
+        json.loads(row[0])["invalidation_price"]
+        for row in conn.execute(
+            "SELECT record_json FROM thesis_reviews "
+            "WHERE json_extract(record_json, '$.ticker') = 'MU' "
+            "ORDER BY julianday(reviewed_at), rowid"
+        )
+    ]
 
     placed = conn.execute(
         "SELECT o.ticker, o.side, s.required_exit FROM order_intents o "
         "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id ORDER BY o.ticker"
     ).fetchall()
+    # Every case completes and keeps the restated floor, so an empty order set is the review's
+    # answer, not a rollback.
+    assert attempt.status == "completed"
+    assert floors[-1] == restated_floor
     assert placed == orders
     conn.close()
 
@@ -1810,4 +1835,190 @@ def test_an_add_of_a_ticker_not_held_is_a_purchase_and_cant_bypass_a_losing_verd
     assert conn.execute("SELECT ticker, decision FROM decision_records").fetchall() == [
         ("AMD", "WATCHLIST")
     ]
+    conn.close()
+
+
+def _earlier_order(
+    conn: sqlite3.Connection, decision_id: str, ticker: str, decision: str, target: float
+) -> None:
+    """An order intent an earlier review placed today and the broker hasn't filled yet."""
+    conn.execute(
+        "INSERT INTO decision_records (decision_id, created_at, ticker, decision, record_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            decision_id,
+            (WEDNESDAY_MIDDAY - timedelta(hours=1)).isoformat(),
+            ticker,
+            decision,
+            json.dumps({"primary_theme_id": "ai_semiconductors", "final_target_weight": target}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO order_intents (order_intent_id, decision_id, created_at, ticker, side, "
+        "execution_mode, execution_profile_id, intent_json) "
+        "VALUES (?, ?, ?, ?, ?, 'LIVE', 'codex', '{}')",
+        (
+            "oi_" + decision_id,
+            decision_id,
+            (WEDNESDAY_MIDDAY - timedelta(hours=1)).isoformat(),
+            ticker,
+            "BUY" if decision in {"BUY", "ADD"} else "SELL",
+        ),
+    )
+
+
+def _full_book_author(
+    episodes: dict[str, dict[str, str]],
+    decisions: list[tuple[str, str, float]],
+    swaps: list[tuple[str, str]],
+    candidates: list[str],
+) -> Any:
+    """A review of all ten holdings at $5.50 with the given decisions and (candidate, incumbent)
+    swaps."""
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=10)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, *item) for item in decisions],
+            thesis_reviews=[
+                complete_review(episodes[ticker]["episode_id"], ticker, 5.5)
+                for ticker in TEN_HOLDINGS
+            ],
+            candidates_considered=[
+                amd_clears_the_bar().model_copy(update={"ticker": ticker}) for ticker in candidates
+            ],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate=candidate,
+                    incumbent=incumbent,
+                    incumbent_episode_id=episodes[incumbent]["episode_id"],
+                    why_weakest="The weakest holding.",
+                    verdict="swap",
+                    ranking_departure="It stands on its own.",
+                    reasoning="More upside at today's price.",
+                )
+                for candidate, incumbent in swaps
+            ],
+            public_summary="Reviewed the book.",
+        )
+
+    return author
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_partial_sale_frees_no_slot_at_the_holding_limit(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, TEN_HOLDINGS)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=_full_book_author(
+            episodes, [("AMD", "BUY", 0.03), ("MU", "SELL", 0.02)], [("AMD", "MU")], ["AMD"]
+        ),
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    # Selling MU down to 2% leaves ten holdings, so AMD has no slot and MU's sale, which only
+    # funded it, doesn't go either.
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM swap_pairs").fetchone() == (0,)
+    conn.close()
+
+
+def test_one_pending_entrant_frees_no_slot_for_an_unrelated_purchase(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, TEN_HOLDINGS)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    # Two earlier AMD purchases wait on outright sales of MU and TSM: one incoming holding, so
+    # one of the two outgoing slots is AMD's and the other no one's until the sales fill.
+    for decision_id, ticker, action, target in (
+        ("d_amd_1", "AMD", "BUY", 0.03),
+        ("d_amd_2", "AMD", "BUY", 0.03),
+        ("d_mu", "MU", "SELL", 0.0),
+        ("d_tsm", "TSM", "SELL", 0.0),
+    ):
+        _earlier_order(conn, decision_id, ticker, action, target)
+    conn.executemany(
+        "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at) VALUES (?, ?, ?)",
+        [
+            ("d_amd_1", "d_mu", WEDNESDAY_MIDDAY.isoformat()),
+            ("d_amd_2", "d_tsm", WEDNESDAY_MIDDAY.isoformat()),
+        ],
+    )
+    conn.commit()
+    author = _full_book_author(episodes, [("INTC", "BUY", 0.03)], [], ["INTC"])
+
+    def extraordinary(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        output: AuthoredOutput = author(prompt, **kwargs)
+        return output.model_copy(
+            update={
+                "decisions": [
+                    item.model_copy(
+                        update={
+                            "extraordinary_opportunity": True,
+                            "extraordinary_justification": "A once-a-cycle entry price.",
+                        }
+                    )
+                    for item in output.decisions
+                ]
+            }
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=extraordinary,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (4,)
+    conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_holding_an_open_swap_already_sells_cannot_fund_another_at_the_holding_limit(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, TEN_HOLDINGS)
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    # An earlier review's AMZN purchase waits on an outright sale of MU.
+    _earlier_order(conn, "d_amzn", "AMZN", "BUY", 0.03)
+    _earlier_order(conn, "d_mu", "MU", "SELL", 0.0)
+    conn.execute(
+        "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at) VALUES (?, ?, ?)",
+        ("d_amzn", "d_mu", WEDNESDAY_MIDDAY.isoformat()),
+    )
+    conn.commit()
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=_full_book_author(
+            episodes, [("AMD", "BUY", 0.03), ("MU", "SELL", 0.0)], [("AMD", "MU")], ["AMD"]
+        ),
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    # MU's one slot already belongs to AMZN, so neither AMD nor a second MU sale goes in.
+    assert attempt.status == "completed"
+    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (2,)
+    assert conn.execute("SELECT COUNT(*) FROM swap_pairs").fetchone() == (1,)
     conn.close()

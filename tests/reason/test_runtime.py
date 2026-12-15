@@ -25,6 +25,7 @@ from app.storage.runtime import (
 )
 from app.storage.schedules import observe, planned_preview, preview, record_due, save_schedule
 from tests.fixtures.decision_records import (
+    submittable_decision_record_data,
     valid_decision_record_data,
     watchlist_decision_record_data,
 )
@@ -84,9 +85,15 @@ def test_a_failure_mid_submission_rolls_back_the_whole_review_and_a_retry_starts
     def first_runner(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         first = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**submittable_decision_record_data(), "decision_id": namespace + "one"}
         )
-        second = first.model_copy(update={"public_summary": "Conflicting immutable record"})
+        second = first.model_copy(
+            update={
+                "ticker": "AMD",
+                "decision_id": "elsewhere_two",
+                "public_summary": "Outside its namespace",
+            }
+        )
         return AuthoredOutput(decisions=[first, second], public_summary="Two candidates reviewed.")
 
     failed = execute_attempt(
@@ -109,7 +116,7 @@ def test_a_failure_mid_submission_rolls_back_the_whole_review_and_a_retry_starts
     def second_runner(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "two"}
+            {**submittable_decision_record_data(), "decision_id": namespace + "two"}
         )
         return AuthoredOutput(decisions=[record], public_summary="One new candidate reviewed.")
 
@@ -513,14 +520,16 @@ def test_live_attempt_rechecks_snapshot_after_authoring_and_preserves_failed_ret
         nonlocal current
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "one"}
         )
         if failure == "stale":
             for _ in range(12):
                 current += timedelta(seconds=30)
                 kwargs["pulse"]()
             return AuthoredOutput(decisions=[record], public_summary="Candidate reviewed.")
-        conflict = record.model_copy(update={"public_summary": "Conflicting immutable record"})
+        conflict = record.model_copy(
+            update={"decision_id": "elsewhere_one", "public_summary": "Outside its namespace"}
+        )
         return AuthoredOutput(decisions=[record, conflict], public_summary="Two outputs.")
 
     first = execute_attempt(
@@ -551,7 +560,7 @@ def test_live_attempt_rechecks_snapshot_after_authoring_and_preserves_failed_ret
     def retry_author(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "retry"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "retry"}
         )
         return AuthoredOutput(decisions=[record], public_summary="Fresh snapshot review.")
 
@@ -627,7 +636,7 @@ def test_live_attempt_refreshes_snapshot_through_collector(tmp_path: Path) -> No
             kwargs["pulse"]()
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "one"}
         )
         return AuthoredOutput(decisions=[record], public_summary="Collected review.")
 
