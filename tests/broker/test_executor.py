@@ -1220,6 +1220,8 @@ def test_a_failed_reconcile_holds_a_paired_sale_unless_the_worker_marked_it_a_re
     unknown_exposure = _intent(db_path, "dec_amd_exit", "AMD", "SELL", now - timedelta(minutes=16))
     _intent(db_path, "dec_smci", "SMCI", "BUY", now - timedelta(minutes=16))
     independent = _intent(db_path, "dec_tsla", "TSLA", "SELL", now - timedelta(minutes=15))
+    malformed = _intent(db_path, "dec_mrvl", "MRVL", "SELL", now - timedelta(minutes=14))
+    _intent(db_path, "dec_on", "ON", "BUY", now - timedelta(minutes=14))
     conn = connect(db_path)
     conn.executemany(
         "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, required_exit) "
@@ -1229,6 +1231,8 @@ def test_a_failed_reconcile_holds_a_paired_sale_unless_the_worker_marked_it_a_re
             ("dec_avgo", "dec_exit", now.isoformat(), 1),
             ("dec_arm", "dec_qcom", now.isoformat(), 0),
             ("dec_smci", "dec_amd_exit", now.isoformat(), 1),
+            # Only the worker's exact 1 marks a required exit; any other value is held.
+            ("dec_on", "dec_mrvl", now.isoformat(), 2),
         ],
     )
     # A pair written before the flag existed carries the default.
@@ -1267,7 +1271,7 @@ def test_a_failed_reconcile_holds_a_paired_sale_unless_the_worker_marked_it_a_re
         log_dir=tmp_path / "logs",
     )
 
-    for held in (funding, reentered, legacy, unknown_exposure):
+    for held in (funding, reentered, legacy, unknown_exposure, malformed):
         assert _for(results, held)["skipped"] == "awaiting_order_reconciliation"
     assert sorted(launched) == sorted([required.order_intent_id, independent.order_intent_id])
 
