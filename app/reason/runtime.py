@@ -14,6 +14,7 @@ from app.broker.collector import DEFAULT_COLLECTOR_MODEL, collect_snapshot, defa
 from app.broker.config import get_live_profile, load_live_profiles
 from app.public.database import open_readonly
 from app.reason.codex_runner import REASONING_EFFORT, VALID_REASONING_EFFORTS
+from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
 from app.reason.runtime_prepare import assemble_intake
 from app.reason.worker import execute_attempt
 from app.schemas.live_execution import ExecutionProfile, LivePortfolioSnapshot
@@ -116,7 +117,7 @@ def main() -> None:
                 if not args.intake:
                     raise ValueError("paper preparation requires --intake")
                 intake, slot = Path(args.intake), args.slot
-            if intake.stat().st_size > 512_000:
+            if intake.stat().st_size > MAX_SOURCE_INTAKE_BYTES:
                 raise ValueError("intake_too_large")
             run = RuntimeRun(
                 run_id=args.run_id or "runtime_" + uuid4().hex,

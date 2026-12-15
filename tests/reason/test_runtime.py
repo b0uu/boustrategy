@@ -1128,6 +1128,38 @@ def test_the_runtime_cli_forwards_the_requested_effort_to_the_attempt(
     assert forwarded == ["xhigh", "medium"]
 
 
+def test_manual_prepare_uses_the_shared_source_intake_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.reason import runtime
+    from app.reason.intake import MAX_SOURCE_INTAKE_BYTES
+
+    database = tmp_path / "source.db"
+    connect(database).close()
+    prepared: list[RuntimeRun] = []
+
+    def record(
+        conn: sqlite3.Connection, run: RuntimeRun, output_dir: Path, profile: object
+    ) -> RuntimeRun:
+        prepared.append(run)
+        return run
+
+    monkeypatch.setattr(runtime, "assemble_intake", record)
+    within = tmp_path / "within.md"
+    within.write_text("x" * 600_000, encoding="utf-8")
+    over = tmp_path / "over.md"
+    over.write_text("x" * (MAX_SOURCE_INTAKE_BYTES + 1), encoding="utf-8")
+    base = ["runtime", "--db", str(database), "prepare", "--out", str(tmp_path / "out")]
+
+    monkeypatch.setattr("sys.argv", [*base, "--intake", str(within)])
+    runtime.main()
+    monkeypatch.setattr("sys.argv", [*base, "--intake", str(over)])
+    with pytest.raises(ValueError, match="intake_too_large"):
+        runtime.main()
+
+    assert len(prepared) == 1
+
+
 def test_the_scheduled_cli_forwards_the_requested_effort_to_the_scheduler(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
