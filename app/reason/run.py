@@ -248,8 +248,18 @@ def prepare_session(
         latest = latest_bar_date(conn, ticker)
         # Every preparation runs inside the short window before its review, so a name already
         # priced through the completed session is not refetched by the later preparations that day.
-        if latest is not None and latest >= completed_date:
+        # A bar dated the completed session but fetched while it still traded (a manual trigger
+        # run) is not its close, so it doesn't count.
+        if latest is not None and latest > completed_date:
             continue
+        if latest == completed_date:
+            fetched_at = conn.execute(
+                "SELECT fetched_at FROM daily_prices WHERE ticker = ? AND bar_date = ?",
+                (ticker, latest.isoformat()),
+            ).fetchone()[0]
+            close = session_close(completed_date)
+            if close is not None and datetime.fromisoformat(fetched_at) >= close:
+                continue
         # The five-day overlap re-reads bars a recent split or dividend adjustment may have moved.
         start = default_start if latest is None else latest - timedelta(days=5)
         try:

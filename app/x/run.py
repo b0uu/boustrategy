@@ -26,6 +26,7 @@ from app.x.client import (
     resolve_user_ids,
 )
 from app.x.pipeline import (
+    X_LOCK_WAIT_SECONDS,
     cycle,
     download_media,
     render_digest,
@@ -293,10 +294,34 @@ def _cmd_verify(
         print(f"{run_date.isoformat()} {slot}: verified calendar no-op")
         return
     run_id = f"{run_date.isoformat()}-{slot}"
-    row = conn.execute("SELECT status FROM x_runs WHERE run_id = ?", (run_id,)).fetchone()
-    if row is None or row[0] not in ("routed", "digested"):
-        status = "missing" if row is None else row[0]
-        raise RuntimeError(f"{run_id} didn't complete; status={status}")
+    digest = Path(digest_dir) / f"{run_date.isoformat()}.md"
+    # Status and digest are read as one snapshot, so a reroute can't slip between them; the lock is
+    # released before any render, which takes it itself.
+    with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
+        if not acquired:
+            raise RuntimeError(
+                f"X lock still held after {X_LOCK_WAIT_SECONDS:.0f}s; {run_id} not verified"
+            )
+        row = conn.execute("SELECT status FROM x_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None or row[0] not in ("routed", "digested"):
+            status = "missing" if row is None else row[0]
+            raise RuntimeError(f"{run_id} didn't complete; status={status}")
+        published = digest.read_text(encoding="utf-8") if digest.is_file() else ""
+        # Only post lines in the ranked sections count: a URL in the article queue or the
+        # synthesis, or one that merely begins another post's URL, isn't that post rendered.
+        rendered = {
+            line.rsplit(" | ", 1)[-1]
+            for line in published.split("\n## Article queue", 1)[0].splitlines()
+            if line.startswith("- @")
+        }
+        missing = slot != "weekly" and any(
+            url not in rendered
+            for (url,) in conn.execute(
+                "SELECT p.url FROM x_route_decisions r JOIN x_posts p ON p.post_id = r.post_id "
+                "WHERE r.run_id = ? AND r.route = 'digest'",
+                (run_id,),
+            )
+        )
     # Routing again after rendering puts a run back to routed, and review preparation waits for
     # every run of the day to be digested. Rendering here leaves the day's digest current.
     if row[0] == "routed" and slot != "weekly":
@@ -304,16 +329,7 @@ def _cmd_verify(
         print(f"{run_id}: rendered the digest it was missing; verified status=digested")
         return
     # A run is only certified once the day's digest file actually holds every post it routed.
-    digest = Path(digest_dir) / f"{run_date.isoformat()}.md"
-    published = digest.read_text(encoding="utf-8") if digest.is_file() else ""
-    if slot != "weekly" and any(
-        url not in published
-        for (url,) in conn.execute(
-            "SELECT p.url FROM x_route_decisions r JOIN x_posts p ON p.post_id = r.post_id "
-            "WHERE r.run_id = ? AND r.route = 'digest'",
-            (run_id,),
-        )
-    ):
+    if missing:
         render_digest(conn, run_date, digest)
         print(f"{run_id}: re-rendered a digest that lacked its routed posts; verified")
         return
@@ -440,14 +456,19 @@ def main() -> None:
             print(f"stored note for {args.note_date}-{args.slot}")
         elif args.command == "digest-render":
             digest_date = date.fromisoformat(args.digest_date)
-            out = args.out or f"data/digests/{digest_date.isoformat()}.md"
-            render_digest(conn, digest_date, out)
-            print(f"rendered {out}")
+            canonical = Path(f"data/digests/{digest_date.isoformat()}.md")
+            out = Path(args.out) if args.out else canonical
+            # Reviews read only the canonical digest, so a render anywhere else is a preview.
+            certify = out.resolve() == canonical.resolve()
+            render_digest(conn, digest_date, out, certify=certify)
+            print(f"rendered {out}" if certify else f"rendered {out} (preview; runs not certified)")
         elif args.command == "weekly-render":
             weekly_date = date.fromisoformat(args.weekly_date)
-            out = args.out or f"data/digests/weekly-{weekly_date.isoformat()}.md"
-            render_weekly(conn, weekly_date, out)
-            print(f"rendered {out}")
+            canonical = Path(f"data/digests/weekly-{weekly_date.isoformat()}.md")
+            out = Path(args.out) if args.out else canonical
+            certify = out.resolve() == canonical.resolve()
+            render_weekly(conn, weekly_date, out, certify=certify)
+            print(f"rendered {out}" if certify else f"rendered {out} (preview; runs not certified)")
         elif args.command == "media":
             download_media(args.dir or f"data/x_runs/{args.run_id}")
         elif args.command == "note-provenance":

@@ -249,3 +249,68 @@ def test_paper_and_live_calls_on_one_ticker_each_raise_their_own_trigger(tmp_pat
     assert counts["short_removal_due"] == 3
     assert subjects == ["LIVE:codex:NVDA", "LIVE:other:NVDA", "PAPER:NVDA"]
     conn.close()
+
+
+@pytest.mark.parametrize("day", ["2026-01-01", "2025-12-31"])
+def test_evaluate_refuses_a_date_before_the_first_covered_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], day: str
+) -> None:
+    import sys
+
+    from app.triggers import run as triggers_run
+
+    watchlist = tmp_path / "watchlist.md"
+    watchlist.write_text("", encoding="utf-8")
+
+    def must_not_fetch(*args: object) -> int:
+        raise AssertionError("must not fetch")
+
+    monkeypatch.setattr(triggers_run, "refresh_ticker", must_not_fetch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "triggers",
+            "evaluate",
+            "--db",
+            str(tmp_path / "t.db"),
+            "--watchlist",
+            str(watchlist),
+            "--date",
+            day,
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        triggers_run.main()
+
+    assert "2026-01-02" in capsys.readouterr().err
+
+
+def test_evaluate_accepts_the_first_covered_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from app.triggers import run as triggers_run
+
+    watchlist = tmp_path / "watchlist.md"
+    watchlist.write_text("", encoding="utf-8")
+    monkeypatch.setattr(triggers_run, "refresh_ticker", lambda *args: 0)
+    monkeypatch.setattr(triggers_run, "evaluate_triggers", lambda conn, tickers, on_date: {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "triggers",
+            "evaluate",
+            "--db",
+            str(tmp_path / "t.db"),
+            "--watchlist",
+            str(watchlist),
+            "--date",
+            "2026-01-02",
+        ],
+    )
+
+    triggers_run.main()

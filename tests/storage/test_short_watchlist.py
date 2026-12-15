@@ -246,6 +246,7 @@ def test_history_skips_rejected_removals_and_keeps_modes_apart() -> None:
     assert short_watchlist_history(conn, "PAPER") == []
     assert [call.ticker for call in short_watchlist_history(conn, "LIVE", "codex")] == ["NVDA"]
     assert short_watchlist_history(conn, "LIVE", "other") == []
+    conn.close()
 
 
 def test_two_live_profiles_shorting_one_ticker_keep_separate_calls() -> None:
@@ -296,5 +297,4 @@ def test_report_dates_an_evening_call_by_its_new_york_day() -> None:
     (report,) = short_call_report(conn, "PAPER", None, date(2026, 9, 10))
 
     assert (report["declared_at"], report["days_listed"]) == ("2026-09-01", 9)
-    conn.close()
     conn.close()

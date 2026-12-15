@@ -9,6 +9,7 @@ from app.prices.cache import refresh_ticker
 from app.storage.database import connect
 from app.triggers.evaluate import evaluate_triggers
 from app.triggers.store import mark_triggers
+from app.x.calendar import COVERAGE_END, COVERAGE_START
 
 
 def main() -> None:
@@ -23,6 +24,13 @@ def main() -> None:
     with closing(connect(args.db)) as conn:
         if args.command == "evaluate":
             refresh_through = date.fromisoformat(args.date) if args.date else date.today()
+            # The calendar opens on a holiday, so its first session (2026-01-02) is the earliest
+            # date whose price window can be checked for a missing session.
+            if not COVERAGE_START < refresh_through <= COVERAGE_END:
+                parser.error(
+                    f"--date must fall from 2026-01-02 through {COVERAGE_END}, the NYSE calendar's "
+                    "covered sessions"
+                )
             tickers = sorted(set(parse_watchlist(args.watchlist)) | set(position_tickers(conn)))
             for ticker in tickers:
                 refresh_ticker(

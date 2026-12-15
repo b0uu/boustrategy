@@ -51,6 +51,9 @@ ARTICLE_EXPIRY = timedelta(days=14)
 # Routing and rendering run inside a digester session, so they wait this long for a cycle or
 # another session to finish with the X tables before giving up without writing.
 X_LOCK_WAIT_SECONDS = 300.0
+# Windows refuses to replace a file another process holds open, as a digest reader briefly does.
+PUBLISH_ATTEMPTS = 5
+PUBLISH_RETRY_SECONDS = 0.2
 _URL_PATTERN = re.compile(r"https?://\S+")
 _RANKS = ("headline", "notable", "context")
 _TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,11}$")
@@ -117,9 +120,17 @@ def cycle(
     # One X cycle at a time: two interleaved cycles can order runs, cutoffs and routes against
     # each other inconsistently. The OS frees the lock when its holder dies, so a run left
     # 'started' by a killed cycle never overlaps a live one.
-    with x_lock(conn, 0) as acquired:
+    with (
+        x_lock(conn, 0) as acquired,
+        exclusive(Path(out_dir).with_name(Path(out_dir).name + ".x-cycle.lock")) as owns_directory,
+    ):
         if not acquired:
             print(f"{run_date.isoformat()} {slot}: another X cycle is running")
+            return
+        # Each database has its own X lock, so a lock beside the export directory keeps cycles of
+        # different databases from deleting each other's batches in one directory.
+        if not owns_directory:
+            print(f"{run_date.isoformat()} {slot}: another X cycle is writing {out_dir}")
             return
 
         run_id = f"{run_date.isoformat()}-{slot}"
@@ -427,7 +438,9 @@ def _post_lines(rows: Sequence[sqlite3.Row | tuple[object, ...]], snippet: int) 
     return lines
 
 
-def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | Path) -> str:
+def render_digest(
+    conn: sqlite3.Connection, digest_date: date, out_path: str | Path, *, certify: bool = True
+) -> str:
     # Publication reads routed evidence and certifies it in one step, so no route or other
     # render can slip between them.
     with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
@@ -456,7 +469,7 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
         )
         # Runs are ordered by when they last (re)started: a run resumed after a later slot completed
         # fetched posts that slot's digest never saw, so it isn't superseded by it.
-        if latest_completed is not None:
+        if certify and latest_completed is not None:
             superseded = [
                 (run_id,)
                 for run_id, slot, active_at, status in day_runs
@@ -548,16 +561,28 @@ def render_digest(conn: sqlite3.Connection, digest_date: date, out_path: str | P
         # are certified digested.
         staged = path.with_name(path.name + ".tmp")
         staged.write_text(text, encoding="utf-8")
-        os.replace(staged, path)
-        conn.executemany(
-            "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
-            [(run_id,) for run_id, _, _, _, _, status in runs if status == "routed"],
-        )
+        for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+            try:
+                os.replace(staged, path)
+                break
+            except PermissionError:
+                if attempt == PUBLISH_ATTEMPTS:
+                    # Nothing was published, so no superseded mark or certification stands.
+                    conn.rollback()
+                    raise
+                time.sleep(PUBLISH_RETRY_SECONDS)
+        if certify:
+            conn.executemany(
+                "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
+                [(run_id,) for run_id, _, _, _, _, status in runs if status == "routed"],
+            )
         conn.commit()
         return text
 
 
-def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path) -> str:
+def render_weekly(
+    conn: sqlite3.Connection, end_date: date, out_path: str | Path, *, certify: bool = True
+) -> str:
     with x_lock(conn, X_LOCK_WAIT_SECONDS) as acquired:
         if not acquired:
             raise RuntimeError(
@@ -643,8 +668,18 @@ def render_weekly(conn: sqlite3.Connection, end_date: date, out_path: str | Path
         path.parent.mkdir(parents=True, exist_ok=True)
         staged = path.with_name(path.name + ".tmp")
         staged.write_text(text, encoding="utf-8")
-        os.replace(staged, path)
-        conn.execute("UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",))
+        for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+            try:
+                os.replace(staged, path)
+                break
+            except PermissionError:
+                if attempt == PUBLISH_ATTEMPTS:
+                    raise
+                time.sleep(PUBLISH_RETRY_SECONDS)
+        if certify:
+            conn.execute(
+                "UPDATE x_runs SET status = 'digested' WHERE run_id = ?", (f"{end}-weekly",)
+            )
         conn.commit()
         return text
 
