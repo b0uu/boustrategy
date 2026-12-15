@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
@@ -77,7 +77,7 @@ def _unrecorded_close(db: str, now: datetime) -> datetime | None:
         return None
     if close is None or not close <= local < close + CLOSE_CAPTURE or not Path(db).exists():
         return None
-    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         recorded = conn.execute(
             "SELECT 1 FROM reporting_observations WHERE kind='valuation' AND mode='live' "
             "AND voided=0 AND json_extract(observation_json, '$.phase')='session_close' "

@@ -80,7 +80,8 @@ def observed_model_from_events(log_dir: Path) -> str | None:
     Codex doesn't always name the serving model, and the requested model is no evidence of
     which one answered, so an absent report stays None rather than echoing the request. The log
     is read while a failed attempt is being finished, and its stream may have been cut mid
-    character, so any line that isn't a well-formed event is skipped rather than raised on.
+    character, so any line that isn't a well-formed event is skipped rather than raised on, as is
+    a model string SQLite can't store as UTF-8 (JSON lets an escaped lone surrogate through).
     """
     try:
         lines = (log_dir / "events.jsonl").read_bytes().splitlines()
@@ -100,6 +101,10 @@ def observed_model_from_events(log_dir: Path) -> str | None:
             and isinstance(model, str)
             and model.strip()
         ):
+            try:
+                model.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
             observed = model
     return observed
 

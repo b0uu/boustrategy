@@ -212,3 +212,19 @@ def test_observed_model_survives_a_truncated_character_and_non_string_fields(
 
     assert observed_model_from_events(truncated) == "reported-model"
     assert observed_model_from_events(odd) is None
+
+
+def test_observed_model_skips_a_lone_surrogate_and_keeps_the_earlier_report(
+    tmp_path: Path,
+) -> None:
+    earlier, alone = tmp_path / "earlier", tmp_path / "alone"
+    earlier.mkdir()
+    alone.mkdir()
+    surrogate = '{"type":"response","model":"\\ud800"}\n'
+    (earlier / "events.jsonl").write_text(
+        '{"type":"turn.started","model":"reported-model"}\n' + surrogate, encoding="utf-8"
+    )
+    (alone / "events.jsonl").write_text(surrogate, encoding="utf-8")
+
+    assert observed_model_from_events(earlier) == "reported-model"
+    assert observed_model_from_events(alone) is None

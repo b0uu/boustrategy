@@ -1,8 +1,10 @@
 import json
+import sqlite3
 import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -136,6 +138,28 @@ def test_the_first_tick_after_the_bell_records_the_close_once(tmp_path: Path) ->
     assert (recorded["outcome"], recorded["reason"]) == ("skipped", "after_close")
     assert (evening["outcome"], evening["reason"]) == ("skipped", "after_close")
     assert len(collector.calls) == 1
+
+
+def test_the_close_check_closes_its_database_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect(tmp_path / "source.db").close()
+    real = sqlite3.connect
+    opened: list[sqlite3.Connection] = []
+
+    def recording(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn: sqlite3.Connection = real(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", recording)
+
+    close = valuation._unrecorded_close(str(tmp_path / "source.db"), at("2026-09-14T16:07"))
+
+    assert close is not None
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
 
 
 def test_a_session_tick_runs_only_the_snapshot_command(tmp_path: Path) -> None:

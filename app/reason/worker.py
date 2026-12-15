@@ -932,7 +932,11 @@ def execute_attempt(
     effort_option = (
         {"reasoning_effort": reasoning_effort}
         if any(
-            parameter.name == "reasoning_effort" or parameter.kind is parameter.VAR_KEYWORD
+            (
+                parameter.name == "reasoning_effort"
+                and parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
+            )
+            or parameter.kind is parameter.VAR_KEYWORD
             for parameter in inspect.signature(runner).parameters.values()
         )
         else {}

@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -338,6 +338,36 @@ def test_valuation_after_the_close_is_recorded_as_a_session_close(tmp_path: Path
     assert reporting.session_date is not None and reporting.session_date.isoformat() == "2026-09-10"
     assert reporting.previous_session_date is not None
     assert reporting.complete is True
+    conn.close()
+
+
+def test_the_first_covered_sessions_close_is_recorded_without_a_previous_session(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    payload = {
+        "broker_account_fingerprint": FINGERPRINT,
+        "account_number_last4": "0001",
+        "account_equity": 100.0,
+        "buying_power": 100.0,
+        "cash": 100.0,
+        "positions": [],
+        "broker_reported_at": None,
+    }
+
+    snapshot = collect_snapshot(
+        conn,
+        _profile(),
+        now=datetime(2026, 1, 2, 21, 10, tzinfo=UTC),
+        session=_session(payload, {}),
+        codex_home=tmp_path,
+    )
+
+    reporting = snapshot.reporting
+    assert reporting is not None
+    assert reporting.phase == "session_close"
+    assert reporting.session_date == date(2026, 1, 2)
+    assert reporting.previous_session_date is None
     conn.close()
 
 

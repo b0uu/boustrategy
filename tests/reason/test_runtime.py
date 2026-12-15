@@ -1035,6 +1035,54 @@ def test_an_attempt_records_the_effort_it_requested_and_only_a_model_the_cli_rep
     conn.close()
 
 
+def test_a_lone_surrogate_model_report_neither_strands_the_attempt_nor_replaces_the_earlier_model(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    answered_run = paper_run(conn, tmp_path, run_id="answered")
+    failed_run = paper_run(conn, tmp_path, run_id="failed")
+
+    events = (
+        '{"type":"turn.started","model":"reported-model"}\n{"type":"response","model":"\\ud800"}\n'
+    )
+
+    def answering(prompt: str, **kwargs: object) -> AuthoredOutput:
+        log_dir = kwargs["log_dir"]
+        assert isinstance(log_dir, Path)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "events.jsonl").write_text(events, encoding="utf-8")
+        return AuthoredOutput(public_summary="No action after review.")
+
+    def failing(prompt: str, **kwargs: object) -> AuthoredOutput:
+        log_dir = kwargs["log_dir"]
+        assert isinstance(log_dir, Path)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "events.jsonl").write_text(events, encoding="utf-8")
+        raise RunnerFailure("runner_failed")
+
+    answered = execute_attempt(
+        conn,
+        answered_run.run_id,
+        "requested-model",
+        log_root=tmp_path / "logs",
+        runner=answering,
+        clock=lambda: NOW,
+    )
+    failed = execute_attempt(
+        conn,
+        failed_run.run_id,
+        "requested-model",
+        log_root=tmp_path / "logs",
+        runner=failing,
+        clock=lambda: NOW,
+    )
+
+    assert (answered.status, answered.observed_model) == ("no_action", "reported-model")
+    assert (failed.status, failed.observed_model) == ("failed", "reported-model")
+    assert set(conn.execute("SELECT attempt_id FROM runtime_leases").fetchall()) == {(None,)}
+    conn.close()
+
+
 def test_an_unsupported_effort_is_refused_before_any_attempt_is_claimed(tmp_path: Path) -> None:
     conn = connect(tmp_path / "source.db")
     run = paper_run(conn, tmp_path)
@@ -1169,6 +1217,34 @@ def test_a_runner_written_before_reasoning_effort_still_authors_and_records_no_e
 
     attempt = execute_attempt(
         conn, run.run_id, "model", log_root=tmp_path / "logs", runner=legacy, clock=lambda: NOW
+    )
+
+    assert (attempt.status, attempt.reasoning_effort) == ("no_action", None)
+    assert conn.execute("SELECT attempt_id FROM runtime_leases").fetchall() == [(None,)]
+    conn.close()
+
+
+def test_a_runner_with_a_positional_only_reasoning_effort_authors_and_records_no_effort(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+
+    def positional(
+        prompt: str,
+        reasoning_effort: str = "unused",
+        /,
+        *,
+        model: str,
+        log_dir: Path,
+        timeout_seconds: float,
+        pulse: object,
+        cancelled: object,
+    ) -> AuthoredOutput:
+        return AuthoredOutput(public_summary="No action after review.")
+
+    attempt = execute_attempt(
+        conn, run.run_id, "model", log_root=tmp_path / "logs", runner=positional, clock=lambda: NOW
     )
 
     assert (attempt.status, attempt.reasoning_effort) == ("no_action", None)

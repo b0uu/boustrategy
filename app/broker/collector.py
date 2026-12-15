@@ -188,6 +188,14 @@ def _valuation(
     local_day = captured.astimezone(NEW_YORK).date()
     close = session_close(local_day) if is_session(local_day) else None
     at_close = close is not None and captured >= close
+    previous = None
+    if at_close:
+        try:
+            previous = previous_session(local_day)
+        except CalendarCoverageError:
+            # The calendar can't name a session before its first covered one; daily P&L
+            # already reports that day unavailable.
+            previous = None
     equity = _money(observed.account_equity)
     cash = _money(observed.cash) if observed.cash is not None else None
     priced = all(item.price_quality == "current" for item in reporting_positions)
@@ -214,7 +222,7 @@ def _valuation(
         complete=complete,
         phase="session_close" if at_close else "intraday",
         session_date=local_day if at_close else None,
-        previous_session_date=previous_session(local_day) if at_close else None,
+        previous_session_date=previous,
     )
 
 
