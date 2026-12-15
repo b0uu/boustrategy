@@ -1,8 +1,10 @@
 import sqlite3
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+
+from app.x.calendar import is_session
 
 
 class PricesUnavailable(RuntimeError):
@@ -116,4 +118,14 @@ def refresh_ticker(
         bars = fetch(ticker, start, end)
     except Exception as error:
         raise PricesUnavailable(f"daily bars unavailable for {ticker}") from error
+    # yfinance answers failed, delisted and errored requests with an empty history rather than an
+    # error, so no bars over a window that holds a session is a feed failure, not a quiet range.
+    if not bars:
+        day = end - timedelta(days=1)
+        while day >= start and not is_session(day):
+            day -= timedelta(days=1)
+        if day >= start:
+            raise PricesUnavailable(
+                f"feed returned no daily bars for {ticker} from {start} to {end}"
+            )
     return upsert_daily_prices(conn, bars)
