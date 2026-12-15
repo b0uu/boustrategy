@@ -2027,8 +2027,9 @@ def test_an_invalidation_of_a_closed_episode_releases_no_sale(tmp_path: Path) ->
     )
 
     def obsolete(prompt: str, **kwargs: Any) -> AuthoredOutput:
-        events(kwargs["log_dir"], opens=3)
         output: AuthoredOutput = author(prompt, **kwargs)
+        # Written after the wrapped author's own events, so all three reviews have a page.
+        events(kwargs["log_dir"], opens=3)
         return output.model_copy(
             update={
                 "decisions": [
@@ -2065,11 +2066,12 @@ def test_an_invalidation_of_a_closed_episode_releases_no_sale(tmp_path: Path) ->
 
 
 @pytest.mark.xfail(strict=True, reason="049b")
+@pytest.mark.parametrize("source", ["operator_statement", "filled_add"])
 @pytest.mark.parametrize("stated_after_seconds", [20, 40])
 def test_a_statement_recorded_while_the_review_is_written_binds_it(
-    tmp_path: Path, stated_after_seconds: int
+    tmp_path: Path, stated_after_seconds: int, source: str
 ) -> None:
-    from tests.storage.test_holding_reviews import snapshot_at
+    from tests.storage.test_holding_reviews import decided_order, snapshot_at
 
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)
@@ -2079,15 +2081,17 @@ def test_a_statement_recorded_while_the_review_is_written_binds_it(
 
     def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
         nonlocal current
-        # An operator sets a $240 floor at 17:00:20 (before the 17:00:30 snapshot, still at
-        # $230) or at 17:00:40 (after it).
-        review(
-            conn,
-            episode,
-            "NVDA",
-            WEDNESDAY_MIDDAY + timedelta(seconds=stated_after_seconds),
-            prices=(300, 340, 240),
-        )
+        # An operator statement, or a filled ADD's range, sets a $240 floor at 17:00:20 (before
+        # the 17:00:30 snapshot, still at $230) or at 17:00:40 (after it).
+        stated_at = WEDNESDAY_MIDDAY + timedelta(seconds=stated_after_seconds)
+        if source == "operator_statement":
+            review(conn, episode, "NVDA", stated_at, prices=(300, 340, 240))
+        else:
+            decided_order(conn, "add_nvda", "ADD", stated_at, low=300, target=0.25)
+            conn.execute(
+                "UPDATE decision_records SET record_json = json_set(record_json, "
+                "'$.invalidation_price', 240.0) WHERE decision_id = 'add_nvda'"
+            )
         conn.commit()
         snapshot_at(
             conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=30), {"NVDA": (0.1, 200, 230)}
@@ -2123,7 +2127,10 @@ def test_a_statement_recorded_while_the_review_is_written_binds_it(
     )
 
     assert (attempt.status, attempt.reason) == ("blocked", "snapshot_stale")
-    assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
+    # Only the filled ADD's own earlier intent remains.
+    assert conn.execute("SELECT decision_id FROM order_intents").fetchall() == (
+        [("add_nvda",)] if source == "filled_add" else []
+    )
     conn.close()
 
 
@@ -2184,9 +2191,13 @@ def test_a_rejected_purchase_keeps_its_rejection_when_another_is_held_back(
         ).fetchone()[0]
     )
     assert decided == [("AMD", "BUY", 0), ("INTC", "WATCHLIST", 1)]
-    assert "emergent_theme_not_vetted" in json.dumps(reasons)
-    # AMD keeps the portfolio its rejection was evaluated against: the account as observed.
+    assert reasons["reasons"] == ["emergent_theme_not_vetted"]
+    # AMD keeps the portfolio its rejection was evaluated against: the account as observed, as a
+    # swap funded by MU's outright sale, before INTC was held back.
     assert reasons["portfolio"]["holdings_count"] == 2
+    assert reasons["portfolio"]["funded_by_same_review_sale"] is True
+    assert reasons["portfolio"]["holding_freed_by_same_review_sale"] is True
+    assert reasons["portfolio"]["buy_add_trades_today"] == 0
     assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone() == (0,)
     # Only INTC, which policy approved, is held back; AMD's rejection already answers it.
     assert conn.execute("SELECT ticker FROM held_back_buys").fetchall() == [("INTC",)]
@@ -2414,7 +2425,15 @@ def test_a_purchase_policy_rejected_keeps_its_rejection_when_a_holdings_gap_hold
         ("AVGO", "BUY", "policy_rejected"),
         ("INTC", "WATCHLIST", "policy_approved"),
     ]
-    assert evaluation is not None and "daily_buy_add_limit_reached" in evaluation[0]
+    assert evaluation is not None
+    rejected = json.loads(evaluation[0])
+    daily_limit = next(
+        check for check in rejected["checks"] if check["rule_id"] == "daily_buy_add_limit_reached"
+    )
+    # Evaluated after AMD and INTC were approved, before the holdings gap held them back.
+    assert rejected["reasons"] == ["daily_buy_add_limit_reached"]
+    assert rejected["portfolio"]["buy_add_trades_today"] == 2
+    assert (daily_limit["result"], daily_limit["observed"]) == ("failed", 2)
     assert sorted(
         row[0] for row in conn.execute("SELECT ticker FROM held_back_buys WHERE decided_at IS NULL")
     ) == ["AMD", "INTC"]
@@ -2685,4 +2704,77 @@ def test_a_rejected_swaps_surplus_never_pays_for_another_purchase(tmp_path: Path
     assert ("INTC", "BUY", "policy_rejected") in _dispositions(conn)
     assert conn.execute("SELECT ticker FROM order_intents").fetchall() == [("AVGO",)]
     assert conn.execute("SELECT COUNT(*) FROM swap_pairs").fetchone() == (0,)
+    conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+@pytest.mark.parametrize("named_episode", [None, "MU", "NVDA"])
+def test_an_unpersistable_invalidation_naming_another_holdings_episode_protects_no_sale(
+    tmp_path: Path, named_episode: str | None
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path, FULLY_INVESTED).model_copy(
+        update={"prepared_at": WEDNESDAY_MIDDAY + timedelta(minutes=5)}
+    )
+    save_run(conn, run)
+    episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)
+    # Round 10: intact statements on record for both holdings.
+    review(conn, episodes["NVDA"]["episode_id"], "NVDA", WEDNESDAY_MIDDAY)
+    review(conn, episodes["MU"]["episode_id"], "MU", WEDNESDAY_MIDDAY + timedelta(seconds=1))
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        # No page opened, so no review in this output can be saved.
+        events(kwargs["log_dir"], opens=0)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        purchase = decision(namespace, "AMD", "BUY", 0.03).model_copy(
+            update={"regime_state": RegimeState.RED}
+        )
+        invalidations = (
+            []
+            if named_episode is None
+            else [
+                complete_review(episodes[named_episode]["episode_id"], "MU", 73).model_copy(
+                    update={"state": "invalidated"}
+                )
+            ]
+        )
+        return AuthoredOutput(
+            decisions=[purchase, decision(namespace, "MU", "SELL", 0.0)],
+            thesis_reviews=invalidations,
+            candidates_considered=[amd_clears_the_bar()],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id=episodes["MU"]["episode_id"],
+                    why_weakest="The weakest holding.",
+                    ranking_departure="MU's thesis has weakened most.",
+                    verdict="swap",
+                    reasoning="More upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY + timedelta(minutes=5),
+        log_root=tmp_path / "logs",
+    )
+    intents = conn.execute(
+        "SELECT d.ticker, d.decision FROM order_intents i "
+        "JOIN decision_records d ON d.decision_id = i.decision_id"
+    ).fetchall()
+
+    # An unsaved invalidation of MU's own episode still owes MU's exit; one naming NVDA's
+    # episode owes nothing and protects no sale.
+    assert attempt.status == "completed"
+    assert ("AMD", "BUY", "policy_rejected") in _dispositions(conn)
+    assert intents == ([("MU", "SELL")] if named_episode == "MU" else [])
+    assert conn.execute("SELECT COUNT(*) FROM thesis_reviews").fetchone() == (2,)
     conn.close()
