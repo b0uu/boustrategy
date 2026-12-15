@@ -1114,3 +1114,37 @@ def test_the_scheduled_cli_forwards_the_requested_effort_to_the_scheduler(
     runtime.main()
 
     assert forwarded == ["xhigh", "persistent"]
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        b'{"type":"item.completed","item":{"text":"\xe2\x82',
+        b'{"type":["turn.started"],"model":"m"}\n',
+    ],
+)
+def test_a_failed_attempt_with_a_malformed_event_log_still_finishes_as_it_failed(
+    tmp_path: Path, log: bytes
+) -> None:
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+
+    def broken(prompt: str, **kwargs: object) -> AuthoredOutput:
+        log_dir = kwargs["log_dir"]
+        assert isinstance(log_dir, Path)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "events.jsonl").write_bytes(log)
+        raise RunnerFailure("runner_failed")
+
+    failed = execute_attempt(
+        conn, run.run_id, "model", log_root=tmp_path / "logs", runner=broken, clock=lambda: NOW
+    )
+
+    assert (failed.status, failed.reason, failed.failed_stage, failed.observed_model) == (
+        "failed",
+        "runner_failed",
+        "authoring",
+        None,
+    )
+    assert conn.execute("SELECT attempt_id FROM runtime_leases").fetchall() == [(None,)]
+    conn.close()

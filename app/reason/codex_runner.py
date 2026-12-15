@@ -78,27 +78,28 @@ def observed_model_from_events(log_dir: Path) -> str | None:
     """The model the CLI itself reported in a session's event log, or None.
 
     Codex doesn't always name the serving model, and the requested model is no evidence of
-    which one answered, so an absent report stays None rather than echoing the request.
+    which one answered, so an absent report stays None rather than echoing the request. The log
+    is read while a failed attempt is being finished, and its stream may have been cut mid
+    character, so any line that isn't a well-formed event is skipped rather than raised on.
     """
     try:
-        lines = (log_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = (log_dir / "events.jsonl").read_bytes().splitlines()
     except OSError:
         return None
     observed = None
     for line in lines:
         try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
+            event = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
             continue
-        if not isinstance(event, dict) or event.get("type") not in {
-            "thread.started",
-            "turn.started",
-            "turn.completed",
-            "response",
-        }:
+        if not isinstance(event, dict):
             continue
-        model = event.get("model")
-        if isinstance(model, str) and model.strip():
+        kind, model = event.get("type"), event.get("model")
+        if (
+            kind in ("thread.started", "turn.started", "turn.completed", "response")
+            and isinstance(model, str)
+            and model.strip()
+        ):
             observed = model
     return observed
 

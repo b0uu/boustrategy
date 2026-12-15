@@ -191,3 +191,24 @@ def test_runner_rejects_malformed_protocol_envelope(
     monkeypatch.setattr("app.reason.codex_runner.subprocess.Popen", fake)
     with pytest.raises(RunnerFailure, match="invalid_output"):
         run_codex("intake", model="model", log_dir=tmp_path / "logs")
+
+
+def test_observed_model_survives_a_truncated_character_and_non_string_fields(
+    tmp_path: Path,
+) -> None:
+    truncated, odd = tmp_path / "truncated", tmp_path / "odd"
+    truncated.mkdir()
+    odd.mkdir()
+    (truncated / "events.jsonl").write_bytes(
+        b'{"type":"turn.started","model":"reported-model"}\n'
+        b'{"type":"item.completed","item":{"text":"\xe2\x82'
+    )
+    (odd / "events.jsonl").write_bytes(
+        b'{"type":["turn.started"],"model":"list-type"}\n'
+        b'{"type":{"nested":1},"model":"dict-type"}\n'
+        b'{"type":"turn.started","model":["list-model"]}\n'
+        b'\xff\xfe{"type":"turn.started","model":"undecodable-line"}\n'
+    )
+
+    assert observed_model_from_events(truncated) == "reported-model"
+    assert observed_model_from_events(odd) is None
