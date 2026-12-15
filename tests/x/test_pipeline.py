@@ -1266,3 +1266,23 @@ def test_verify_re_renders_a_digested_run_whose_evidence_the_digest_file_lacks(
     assert "status/101" in (tmp_path / "2026-07-20.md").read_text(encoding="utf-8")
     assert "re-rendered" in capsys.readouterr().out
     conn.close()
+
+
+def test_a_cycle_whose_export_directory_another_cycle_holds_exits_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app.broker.valuation import exclusive
+
+    conn = connect(tmp_path / "second.db")
+    out = tmp_path / "shared"
+    fetches: list[str] = []
+
+    with exclusive(out.with_name(out.name + ".x-cycle.lock")) as held:
+        assert held
+        cycle(conn, "morning", date(2026, 7, 20), out, lambda _: fetches.append("fetched"))
+
+    assert fetches == []
+    assert "another X cycle is writing" in capsys.readouterr().out
+    assert conn.execute("SELECT COUNT(*) FROM x_runs").fetchone() == (0,)
+    assert not out.exists()
+    conn.close()

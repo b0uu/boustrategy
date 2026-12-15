@@ -117,9 +117,17 @@ def cycle(
     # One X cycle at a time: two interleaved cycles can order runs, cutoffs and routes against
     # each other inconsistently. The OS frees the lock when its holder dies, so a run left
     # 'started' by a killed cycle never overlaps a live one.
-    with x_lock(conn, 0) as acquired:
+    with (
+        x_lock(conn, 0) as acquired,
+        exclusive(Path(out_dir).with_name(Path(out_dir).name + ".x-cycle.lock")) as owns_directory,
+    ):
         if not acquired:
             print(f"{run_date.isoformat()} {slot}: another X cycle is running")
+            return
+        # Each database has its own X lock, so a lock beside the export directory keeps cycles of
+        # different databases from deleting each other's batches in one directory.
+        if not owns_directory:
+            print(f"{run_date.isoformat()} {slot}: another X cycle is writing {out_dir}")
             return
 
         run_id = f"{run_date.isoformat()}-{slot}"
