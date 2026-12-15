@@ -99,10 +99,15 @@ def thesis_prices(
 ) -> dict[str, Any] | None:
     """A holding's current realization range and invalidation price, and when they were set.
 
-    The latest statement wins: a thesis review of this episode, or a BUY or ADD of the ticker.
-    Whether that statement was approved for publication rides along, so a public page can hold
-    back a withheld range without falling back to an older approved one.
+    The latest statement wins: a thesis review of this episode, or a BUY or ADD of the ticker
+    with a fill recorded by ``as_of``. A partial fill counts: it opened or added to the
+    position all the same. The fill decides the episode: the buy that opened this one filled
+    after the last snapshot before it, which didn't hold the ticker, and no outright sale (a
+    SELL to zero) filled between that fill and the episode's opening. Whether
+    that statement was approved for publication rides along, so a public page can hold back a
+    withheld range without falling back to an older approved one.
     """
+    opened_at = episode_id.split(":", 3)[3]
     statements = [
         (
             datetime.fromisoformat(review["reviewed_at"]),
@@ -133,8 +138,32 @@ def thesis_prices(
                 "AND o.execution_profile_id=? AND o.ticker=? AND d.decision IN ('BUY', 'ADD') "
                 "AND julianday(o.created_at)<=julianday(?) "
                 "AND json_extract(d.record_json, '$.realization_price_low') IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM broker_execution_events e "
+                "WHERE e.order_intent_id=o.order_intent_id "
+                "AND e.status IN ('FILLED', 'PARTIALLY_FILLED') "
+                "AND julianday(e.occurred_at)<=julianday(?) "
+                "AND julianday(e.occurred_at)>COALESCE(julianday((SELECT MAX(captured_at) "
+                "FROM live_portfolio_snapshots WHERE execution_profile_id=o.execution_profile_id "
+                "AND captured_at<?)), 0) "
+                "AND NOT EXISTS (SELECT 1 FROM order_intents x JOIN decision_records xd "
+                "ON xd.decision_id=x.decision_id JOIN broker_execution_events xe "
+                "ON xe.order_intent_id=x.order_intent_id WHERE x.execution_mode='LIVE' "
+                "AND x.execution_profile_id=o.execution_profile_id AND x.ticker=o.ticker "
+                "AND xd.decision='SELL' AND xe.status='FILLED' "
+                "AND json_extract(xd.record_json, '$.final_target_weight')=0 "
+                "AND julianday(xe.occurred_at)>julianday(e.occurred_at) "
+                "AND julianday(xe.occurred_at)<=julianday(?) "
+                "AND julianday(xe.occurred_at)<=julianday(?))) "
                 "ORDER BY julianday(o.created_at) DESC LIMIT 1",
-                (execution_profile_id, ticker, as_of.isoformat()),
+                (
+                    execution_profile_id,
+                    ticker,
+                    as_of.isoformat(),
+                    as_of.isoformat(),
+                    opened_at,
+                    opened_at,
+                    as_of.isoformat(),
+                ),
             )
         )
     ]
@@ -185,14 +214,19 @@ def _sold_since(
     ticker: str,
     since: str,
     session_open: datetime,
+    *,
+    outright: bool = False,
 ) -> bool:
     # A sale counts once it fills or while it can still fill: at the broker, or not yet
     # attempted in the session it was decided in. A failed or expired one doesn't.
     return (
         conn.execute(
             "SELECT 1 FROM order_intents o LEFT JOIN broker_execution_records r "
-            "ON r.order_intent_id=o.order_intent_id WHERE o.execution_mode='LIVE' "
+            "ON r.order_intent_id=o.order_intent_id LEFT JOIN decision_records d "
+            "ON d.decision_id=o.decision_id WHERE o.execution_mode='LIVE' "
             "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
+            "AND (? OR (d.decision='SELL' "
+            "AND json_extract(d.record_json, '$.final_target_weight')=0)) "
             "AND julianday(o.created_at)>=julianday(?) AND ("
             "(r.broker_execution_record_id IS NULL "
             "AND julianday(o.created_at)>=julianday(?)) OR "
@@ -200,7 +234,7 @@ def _sold_since(
             "WHERE e.broker_execution_record_id=r.broker_execution_record_id "
             "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1) "
             "NOT IN ('FAILED', 'CANCELED'))",
-            (execution_profile_id, ticker, since, session_open.isoformat()),
+            (execution_profile_id, ticker, not outright, since, session_open.isoformat()),
         ).fetchone()
         is not None
     )
@@ -403,16 +437,34 @@ def holdings_due(
             )
             if reached is not None and since < reached:
                 reasons.append("realization_reached")
-            price = history[-1][1]
-            beyond = []
-            if price >= stated["realization_price_high"]:
-                beyond.append("above_realization_range")
-            if stated["invalidation_price"] is not None and price <= stated["invalidation_price"]:
-                beyond.append("below_invalidation_price")
-            if beyond and not _sold_since(
-                conn, snapshot.execution_profile_id, ticker, stated["set_at"], session_open
+            # Only a sale since the price crossed the line answers it, or an outright sale
+            # since the range was set: a trim made before the breach answered something else.
+            for limit, above, reason in (
+                (stated["realization_price_high"], True, "above_realization_range"),
+                (stated["invalidation_price"], False, "below_invalidation_price"),
             ):
-                reasons.extend(beyond)
+                if limit is None:
+                    continue
+                breached = _stretch_start(history, opened_at, limit=limit, above=above)
+                if (
+                    breached is not None
+                    and not _sold_since(
+                        conn,
+                        snapshot.execution_profile_id,
+                        ticker,
+                        breached.isoformat(),
+                        session_open,
+                    )
+                    and not _sold_since(
+                        conn,
+                        snapshot.execution_profile_id,
+                        ticker,
+                        stated["set_at"],
+                        session_open,
+                        outright=True,
+                    )
+                ):
+                    reasons.append(reason)
         if (
             reviews
             and reviews[0]["state"] == "invalidated"

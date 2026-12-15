@@ -580,7 +580,8 @@ def test_episode_and_due_checks_read_history_without_rebuilding_snapshots(
 
     assert episodes["NVDA"]["opened_at"] == MONDAY_MORNING.isoformat()
     assert [item["ticker"] for item in due] == ["NVDA"]
-    assert sum("FROM live_portfolio_snapshots" in sql for sql in statements) == 1
+    # One pass over the positions history; a range's episode bound is a single indexed lookup.
+    assert sum("json_extract(snapshot_json, '$.positions')" in sql for sql in statements) == 1
     conn.close()
 
 
@@ -633,7 +634,6 @@ def decided_order(
         )
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_range_comes_only_from_a_filled_buy_of_the_current_episode(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
@@ -664,7 +664,6 @@ def test_a_range_comes_only_from_a_filled_buy_of_the_current_episode(tmp_path: P
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_trim_before_the_breach_does_not_silence_the_invalidation_price(
     tmp_path: Path,
 ) -> None:
@@ -772,7 +771,6 @@ def test_a_confirmed_report_before_the_open_is_due_that_day_but_an_estimate_is_n
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_snapshot_without_the_holding_ends_its_episode_and_its_range(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     decided_order(conn, "old_buy", "BUY", MONDAY_MORNING - timedelta(minutes=5), low=300)
@@ -789,7 +787,6 @@ def test_a_snapshot_without_the_holding_ends_its_episode_and_its_range(tmp_path:
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="049b")
 def test_a_buy_counts_only_once_its_fill_is_known_at_that_moment(tmp_path: Path) -> None:
     conn = connect(tmp_path / "boustrategy.db")
     snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
