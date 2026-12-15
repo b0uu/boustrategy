@@ -1386,3 +1386,64 @@ def test_render_weekly_retries_a_swap_a_reader_briefly_blocks(
     assert (tmp_path / "weekly.md").is_file()
     assert conn.execute("SELECT status FROM x_runs").fetchone() == ("digested",)
     conn.close()
+
+
+def test_verify_rerenders_when_only_a_longer_post_id_shares_the_url_prefix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "verify.db")
+    _routed_headline(conn, "2026-07-20-morning", "101", tmp_path)
+    conn.execute("UPDATE x_runs SET status = 'digested'")
+    conn.commit()
+    (tmp_path / "2026-07-20.md").write_text(
+        "# X digest: 2026-07-20 ACTIONABLE\n\n## Actionable\n\n"
+        "- @analyst | 2026-07-20 | other | new | https://x.com/analyst/status/1019\n",
+        encoding="utf-8",
+    )
+
+    _cmd_verify(conn, "morning", date(2026, 7, 20), str(tmp_path))
+
+    assert "re-rendered a digest that lacked its routed posts" in capsys.readouterr().out
+    assert any(
+        line.endswith("| https://x.com/analyst/status/101")
+        for line in (tmp_path / "2026-07-20.md").read_text(encoding="utf-8").splitlines()
+    )
+    conn.close()
+
+
+def test_verify_does_not_count_a_url_quoted_only_in_the_synthesis(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "verify.db")
+    _routed_headline(conn, "2026-07-20-morning", "101", tmp_path)
+    conn.execute("UPDATE x_runs SET status = 'digested'")
+    conn.commit()
+    (tmp_path / "2026-07-20.md").write_text(
+        "# X digest: 2026-07-20\n\n## Actionable\n\n## Article queue\n\n## Synthesis\n\n"
+        "### morning (judge)\n\nSee https://x.com/analyst/status/101 for the call.\n",
+        encoding="utf-8",
+    )
+
+    _cmd_verify(conn, "morning", date(2026, 7, 20), str(tmp_path))
+
+    assert "re-rendered a digest that lacked its routed posts" in capsys.readouterr().out
+    conn.close()
+
+
+def test_verify_waits_for_the_x_lock_and_gives_up_without_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.broker.valuation import exclusive
+    from app.x.pipeline import x_lock_path
+
+    database = tmp_path / "verify.db"
+    conn = connect(database)
+    _run(conn, "2026-07-20-morning", "digested")
+    monkeypatch.setattr("app.x.run.X_LOCK_WAIT_SECONDS", 0.1)
+
+    with exclusive(x_lock_path(database)) as held:
+        assert held
+        with pytest.raises(RuntimeError, match="X lock still held"):
+            _cmd_verify(conn, "morning", date(2026, 7, 20), str(tmp_path))
+
+    conn.close()
