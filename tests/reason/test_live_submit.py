@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -367,3 +368,38 @@ def test_complete_live_real_parser_does_not_require_date_and_closes_connection(
     assert '"result": "NO_ACTION"' in capsys.readouterr().out
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         opened[0].execute("SELECT 1")
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_second_buy_sees_the_first_as_pending_without_breaking_the_snapshot_binding() -> None:
+    conn = connect(":memory:")
+    _prepare_live_boundary(conn, captured_at=SUBMITTED_AT - timedelta(minutes=1))
+    submission: dict[str, Any] = {
+        "execution_mode": ExecutionMode.LIVE,
+        "execution_profile_id": "codex",
+        "reasoning_run_id": RUN_ID,
+        "execution_profile": _profile(),
+        "submission_snapshot_id": "snap_codex",
+        "submitted_at": SUBMITTED_AT,
+    }
+    submit_decision(conn, _record(), date(2026, 6, 10), **submission)
+
+    second = submit_decision(
+        conn,
+        {**_record(), "decision_id": f"{RUN_ID}_dec_002", "ticker": "AMD"},
+        date(2026, 6, 10),
+        **submission,
+    )
+
+    portfolio = json.loads(
+        conn.execute(
+            "SELECT json_extract(evaluation_json, '$.portfolio') FROM policy_evaluations "
+            "WHERE decision_id=?",
+            (f"{RUN_ID}_dec_002",),
+        ).fetchone()[0]
+    )
+    assert second.order_intent_id == f"oi_{RUN_ID}_dec_002"
+    assert portfolio["holdings_count"] == 0 and portfolio["primary_theme_weights"] == {}
+    assert portfolio["pending_buy_tickers"] == ["NVDA"]
+    assert portfolio["pending_primary_theme_weights"] == {"ai_semiconductors": 0.12}
+    conn.close()

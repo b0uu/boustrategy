@@ -4,6 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from app.reason.codex_runner import RunnerFailure, research_activity, run_codex
 from app.reason.worker import (
     HUNT_MINIMUM,
@@ -16,7 +18,10 @@ from app.schemas.decision_record import InvestmentDecisionRecord
 from app.schemas.public_authoring import PublicNarrative
 from app.schemas.runtime import AuthoredOutput, AuthoredThesisReview, CandidateConsidered
 from app.storage.database import connect
-from tests.fixtures.decision_records import valid_decision_record_data
+from tests.fixtures.decision_records import (
+    submittable_decision_record_data,
+    valid_decision_record_data,
+)
 from tests.reason.test_runtime import paper_run
 
 NOW = datetime(2026, 6, 10, 21, 45, tzinfo=UTC)
@@ -650,3 +655,149 @@ def test_a_failed_correction_records_only_what_the_correcting_session_reported(
     )
     assert calls == 4
     conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_review_exempt_from_the_hunt_still_needs_a_market_a_price_a_range_and_a_story() -> None:
+    from app.reason.worker import unsubmittable_calls  # type: ignore[attr-defined]
+
+    record = InvestmentDecisionRecord.model_validate(submittable_decision_record_data())
+
+    def problems(trading_open: bool = True, **changes: object) -> str:
+        output = AuthoredOutput(
+            decisions=[record.model_copy(update=changes)], public_summary="Pre-close buy."
+        )
+        exempt = hunt_shortfall(output, {"opens": 0}, 0, trading_open=trading_open)
+        assert exempt is None
+        return unsubmittable_calls(output, trading_open=trading_open).get(record.decision_id, "")  # type: ignore[no-any-return]
+
+    sound = problems()
+    closed = problems(trading_open=False)
+    unpriced = problems(reference_price=None, reference_price_at=None)
+    unranged = problems(range_basis=None)
+    untold = problems(public_narrative=None)
+
+    assert sound == ""
+    assert "while the market is closed" in closed
+    assert "has no reference_price" in unpriced
+    assert "with the arithmetic in range_basis" in unranged
+    assert "public_narrative" in untold
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_an_exit_is_never_held_up_over_its_public_story() -> None:
+    sale = InvestmentDecisionRecord.model_validate(
+        {
+            **valid_decision_record_data(),
+            "decision": "SELL",
+            "proposed_target_weight": 0.0,
+            "final_target_weight": 0.0,
+            "reference_price": 140.0,
+            "reference_price_at": datetime(2026, 6, 10, 11, 55, tzinfo=UTC),
+        }
+    )
+    urgent = AuthoredOutput(decisions=[sale], public_summary="Crisis exit.")
+    hunted = HUNTED.model_copy(
+        update={
+            "decisions": [sale],
+            "candidates_considered": [*HUNTED.candidates_considered, candidate("NVDA", "SELL")],
+        }
+    )
+
+    exempt = hunt_shortfall(urgent, {"opens": 0}, 0)
+    hunting = hunt_shortfall(hunted, {"opens": 3}, 3)
+
+    assert exempt is None
+    assert hunting is None
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_review_exempt_from_the_hunt_still_opens_a_page_per_thesis_review() -> None:
+    reviews = [
+        AuthoredThesisReview(
+            episode_id=f"episode-{ticker}",
+            ticker=ticker,
+            state="intact",
+            summary="Still worth owning.",
+            sources_opened=["https://investor.example.com/q2"],
+        )
+        for ticker in ("NVDA", "MU")
+    ]
+    result = AuthoredOutput(thesis_reviews=reviews, public_summary="Two reviews.")
+
+    short = review_sources_gap(result, {"opens": 1}, 0)
+    enough = review_sources_gap(result, {"opens": 2}, 0)
+    none_due = review_sources_gap(AuthoredOutput(public_summary="Nothing."), {"opens": 0}, 0)
+
+    assert short and "open at least 2" in short
+    assert enough is None
+    assert none_due is None
+
+
+def test_a_find_in_page_is_not_a_page_opened(tmp_path: Path) -> None:
+    def web(action: str, query: str) -> dict[str, Any]:
+        return {
+            "type": "item.completed",
+            "item": {"type": "web_search", "query": query, "action": {"type": action}},
+        }
+
+    lines = [
+        web("other", "https://www.sec.gov/Archives/edgar/data/2488/amd-20260926.htm"),
+        web("other", ""),
+        web("open_page", "https://ir.amd.com/"),
+        web("other", "'Market Open'"),
+        web("find_in_page", "'Long-term debt'"),
+        web("search", "AMD MI400 orders"),
+        web("other", "Long-term debt"),
+        web("scroll", "https://ir.amd.com/"),
+        {"type": "item.completed", "item": {"type": "web_search", "query": ""}},
+        {"type": "item.completed", "item": {"type": "web_search", "action": {"type": "other"}}},
+    ]
+    (tmp_path / "events.jsonl").write_text(
+        "\n".join(json.dumps(line) for line in lines), encoding="utf-8"
+    )
+
+    activity = research_activity(tmp_path)
+
+    assert (activity["opens"], activity["searches"]) == (3, 1)
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_one_ticker_gets_one_actionable_record() -> None:
+    trim = InvestmentDecisionRecord.model_validate(
+        {
+            **submittable_decision_record_data(),
+            "ticker": "MU",
+            "decision": "TRIM",
+            "proposed_target_weight": 0.66,
+            "final_target_weight": 0.66,
+        }
+    )
+    twice = AuthoredOutput(
+        decisions=[trim, trim.model_copy(update={"decision_id": "dec_002"})],
+        public_summary="Trimmed MU twice.",
+    )
+
+    shortfall = hunt_shortfall(twice, {"opens": 0}, 0)
+
+    assert shortfall and "MU has more than one BUY, ADD, TRIM or SELL record" in shortfall
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_two_records_cannot_share_a_decision_id() -> None:
+    sale = InvestmentDecisionRecord.model_validate(
+        {
+            **submittable_decision_record_data(),
+            "decision": "SELL",
+            "proposed_target_weight": 0.0,
+            "final_target_weight": 0.0,
+        }
+    )
+    buy = InvestmentDecisionRecord.model_validate(
+        {**submittable_decision_record_data(), "ticker": "AMD", "public_narrative": None}
+    )
+    shared = AuthoredOutput(decisions=[sale, buy], public_summary="Sold NVDA, bought AMD.")
+
+    shortfall = hunt_shortfall(shared, {"opens": 0}, 0)
+
+    assert shortfall and "decision_id dec_001 is used by more than one record" in shortfall

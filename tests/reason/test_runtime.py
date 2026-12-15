@@ -3,6 +3,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,7 +24,10 @@ from app.storage.runtime import (
     save_run,
 )
 from app.storage.schedules import observe, planned_preview, preview, record_due, save_schedule
-from tests.fixtures.decision_records import valid_decision_record_data
+from tests.fixtures.decision_records import (
+    valid_decision_record_data,
+    watchlist_decision_record_data,
+)
 
 NOW = datetime(2026, 6, 10, 21, 45, tzinfo=UTC)
 
@@ -1281,4 +1285,41 @@ def test_a_runner_with_a_positional_only_reasoning_effort_authors_and_records_no
 
     assert (attempt.status, attempt.reasoning_effort) == ("no_action", None)
     assert conn.execute("SELECT attempt_id FROM runtime_leases").fetchall() == [(None,)]
+    conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_policy_outcome_that_differs_from_its_rehearsal_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.policy import decision_policy
+    from app.state import pipeline
+
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+    evaluated: list[str] = []
+
+    def drifting(record: Any, *args: Any, **kwargs: Any) -> decision_policy.PolicyResult:
+        outcome = decision_policy.evaluate_decision_policy(record, *args, **kwargs)
+        evaluated.append(record.decision_id)
+        # Approved when rehearsed, rejected when submitted for real.
+        if evaluated.count(record.decision_id) == 2:
+            return outcome.model_copy(update={"approved": False, "reasons": ["injected"]})
+        return outcome
+
+    monkeypatch.setattr(pipeline, "evaluate_decision_policy", drifting)
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        watch = InvestmentDecisionRecord.model_validate(
+            {**watchlist_decision_record_data(), "decision_id": namespace + "watch"}
+        )
+        return AuthoredOutput(decisions=[watch], public_summary="Watching NVDA.")
+
+    attempt = execute_attempt(
+        conn, run.run_id, "model", log_root=tmp_path / "logs", runner=author, clock=lambda: NOW
+    )
+
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
     conn.close()

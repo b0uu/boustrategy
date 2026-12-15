@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
 
+import pytest
+
 from app.policy.decision_policy import PortfolioContext, evaluate_decision_policy
 from app.schemas.decision_record import InvestmentDecisionRecord, RegimeState
 from tests.fixtures.decision_records import decision_record_with, valid_decision_record
@@ -559,3 +561,143 @@ def test_a_buy_in_crisis_mode_needs_the_extraordinary_flag():
 
     assert "buy_or_add_in_crisis_requires_extraordinary_opportunity" in ordinary.reasons
     assert "buy_or_add_in_crisis_requires_extraordinary_opportunity" not in extraordinary.reasons
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_buys_already_pending_today_take_holding_slots():
+    record = valid_decision_record()
+
+    full = evaluate_decision_policy(
+        record, portfolio_context(holdings_count=8, pending_buy_tickers=["AMD", "AVGO"])
+    )
+    own_pending = evaluate_decision_policy(
+        record, portfolio_context(holdings_count=8, pending_buy_tickers=["AMD", "NVDA"])
+    )
+
+    assert "max_holdings_reached" in full.reasons
+    assert own_pending.approved
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_an_add_of_a_ticker_not_held_is_a_new_holding():
+    record = decision_record_with(decision="ADD")
+    others = [f"T{index}" for index in range(10)]
+
+    unheld = evaluate_decision_policy(
+        record, portfolio_context(holdings_count=10, held_tickers=others)
+    )
+    held = evaluate_decision_policy(
+        record, portfolio_context(holdings_count=10, held_tickers=[*others[:9], "NVDA"])
+    )
+
+    assert "max_holdings_reached" in unheld.reasons
+    assert held.approved
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_theme_weight_counts_pending_buys_and_nets_out_a_same_theme_swap_sale():
+    record = valid_decision_record()
+    observed = {"ai_semiconductors": 0.40}
+
+    pending = evaluate_decision_policy(
+        record,
+        portfolio_context(
+            primary_theme_weights=observed,
+            pending_primary_theme_weights={"ai_semiconductors": 0.15},
+        ),
+    )
+    swapped = evaluate_decision_policy(
+        record,
+        portfolio_context(
+            primary_theme_weights=observed,
+            pending_primary_theme_weights={"ai_semiconductors": 0.15},
+            swap_sold_theme_weights={"ai_semiconductors": 0.10},
+        ),
+    )
+
+    assert "primary_theme_concentration_exceeded" in pending.reasons
+    assert swapped.approved
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_an_unvetted_emergent_theme_cannot_raise_exposure_but_never_blocks_an_exit():
+    buy = decision_record_with(theme_ids=["emergent_theme"], primary_theme_id="emergent_theme")
+    tagged = decision_record_with(theme_ids=["ai_semiconductors", "emergent_theme"])
+    sale = decision_record_with(
+        decision="SELL",
+        theme_ids=["emergent_theme"],
+        primary_theme_id="emergent_theme",
+        proposed_target_weight=0.0,
+        final_target_weight=0.0,
+    )
+
+    rejected = evaluate_decision_policy(buy)
+    also_rejected = evaluate_decision_policy(tagged)
+    exit_result = evaluate_decision_policy(sale)
+
+    assert "emergent_theme_not_vetted" in rejected.reasons
+    assert "emergent_theme_not_vetted" in also_rejected.reasons
+    assert exit_result.approved
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_the_crisis_rule_reports_a_missing_portfolio_instead_of_skipping():
+    result = evaluate_decision_policy(valid_decision_record())
+
+    crisis = next(
+        check
+        for check in result.checks
+        if check.rule_id == "buy_or_add_in_crisis_requires_extraordinary_opportunity"
+    )
+
+    assert crisis.result == "missing_input"
+
+
+def test_a_short_call_horizon_counts_from_its_new_york_day():
+    # 22:00 in New York on June 10 is already June 11 in UTC.
+    evening = short_watchlist(
+        created_at="2026-06-11T02:00:00+00:00",
+        short_removal_conditions={
+            "cover_below": 150.0,
+            "stop_above": 260.0,
+            "review_by": "2026-07-11",
+        },
+    )
+
+    result = evaluate_decision_policy(evening)
+
+    assert "short_review_horizon_exceeded" in result.reasons
+
+
+def test_every_catalogued_rule_is_evaluated_and_every_evaluated_rule_is_catalogued():
+    from app.policy.catalog import RULE_LABELS, RULES
+
+    result = evaluate_decision_policy(valid_decision_record(), portfolio_context())
+
+    assert {check.rule_id for check in result.checks} == set(RULES) == set(RULE_LABELS)
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_second_swap_at_the_holding_limit_counts_the_slot_the_first_swaps_sale_frees():
+    record = valid_decision_record()
+    # Ten held; AMD is pending, paired with an outright sale of a held line; this BUY's own sale
+    # frees another slot.
+    first_freed = portfolio_context(
+        holdings_count=10,
+        pending_buy_tickers=["AMD"],
+        pending_freed_holdings=1,
+        funded_by_same_review_sale=True,
+        holding_freed_by_same_review_sale=True,
+    )
+    unpaired = portfolio_context(
+        holdings_count=10,
+        pending_buy_tickers=["AMD"],
+        funded_by_same_review_sale=True,
+        holding_freed_by_same_review_sale=True,
+    )
+
+    second = evaluate_decision_policy(record, first_freed)
+    over = evaluate_decision_policy(record, unpaired)
+
+    assert "max_holdings_reached" not in second.reasons
+    assert "max_holdings_reached" in over.reasons

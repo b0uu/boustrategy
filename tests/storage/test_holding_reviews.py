@@ -599,3 +599,252 @@ def test_episode_and_due_checks_read_history_without_rebuilding_snapshots(
     assert [item["ticker"] for item in due] == ["NVDA"]
     assert sum("FROM live_portfolio_snapshots" in sql for sql in statements) == 1
     conn.close()
+
+
+def decided_order(
+    conn: sqlite3.Connection,
+    decision_id: str,
+    action: str,
+    at: datetime,
+    *,
+    ticker: str = "NVDA",
+    low: float | None = None,
+    filled: bool = True,
+    target: float = 0.0,
+) -> None:
+    """A live order of a decision, filled at once unless ``filled`` is False."""
+    record: dict[str, float] = {"final_target_weight": target}
+    if low is not None:
+        record |= {
+            "realization_price_low": low,
+            "realization_price_high": low + 40,
+            "invalidation_price": 1.0,
+        }
+    conn.execute(
+        "INSERT INTO decision_records (decision_id, created_at, ticker, decision, record_json) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (decision_id, at.isoformat(), ticker, action, json.dumps(record)),
+    )
+    conn.execute(
+        "INSERT INTO order_intents (order_intent_id, decision_id, created_at, ticker, side, "
+        "execution_mode, execution_profile_id, intent_json) "
+        "VALUES (?, ?, ?, ?, ?, 'LIVE', 'codex', '{}')",
+        (
+            decision_id,
+            decision_id,
+            at.isoformat(),
+            ticker,
+            "BUY" if action in {"BUY", "ADD"} else "SELL",
+        ),
+    )
+    if filled:
+        conn.execute(
+            "INSERT INTO broker_execution_records VALUES (?, ?, 'ep', 'codex', 'codex-agentic', "
+            "?, ?, 'BUY', 'FILLED', ?, '{}')",
+            (f"ber_{decision_id}", decision_id, at.isoformat(), ticker, f"rh_{decision_id}"),
+        )
+        conn.execute(
+            "INSERT INTO broker_execution_events VALUES (?, ?, ?, 'ep', 'codex', 'FILLED', ?, "
+            "'', '{}')",
+            (f"bev_{decision_id}", f"ber_{decision_id}", decision_id, at.isoformat()),
+        )
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_range_comes_only_from_a_filled_buy_of_the_current_episode(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    # An earlier episode, bought and sold outright, then the buy that opened this one, which
+    # fills before the first snapshot that holds it, then an add that never fills.
+    decided_order(conn, "old_buy", "BUY", MONDAY_MORNING - timedelta(days=10), low=300)
+    decided_order(conn, "old_sell", "SELL", MONDAY_MORNING - timedelta(days=9))
+    decided_order(conn, "opening", "BUY", MONDAY_MORNING - timedelta(minutes=5), low=230)
+    decided_order(
+        conn, "unfilled", "ADD", MONDAY_MORNING + timedelta(hours=1), low=270, filled=False
+    )
+    later = MONDAY_MORNING + timedelta(hours=2)
+
+    opened = thesis_prices(conn, ACCOUNT, "codex", "NVDA", episode, later)
+    conn.execute("DELETE FROM broker_execution_events WHERE order_intent_id='opening'")
+    never_filled = thesis_prices(conn, ACCOUNT, "codex", "NVDA", episode, later)
+    # A SELL that kept part of the position never closed the earlier episode.
+    conn.execute(
+        "UPDATE decision_records SET record_json=json_set(record_json, "
+        "'$.final_target_weight', 0.02) WHERE decision_id='old_sell'"
+    )
+    partial_exit = thesis_prices(conn, ACCOUNT, "codex", "NVDA", episode, later)
+
+    assert opened is not None and opened["realization_price_low"] == 230
+    assert never_filled is None
+    assert partial_exit is not None and partial_exit["realization_price_low"] == 300
+    conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_trim_before_the_breach_does_not_silence_the_invalidation_price(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot_at(conn, tmp_path, MONDAY_MORNING, {"F": (0.1, 9, 10)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["F"]["episode_id"]
+    review(conn, episode, "F", MONDAY_MORNING + timedelta(minutes=20), prices=(12, 14, 8))
+    decided_order(
+        conn, "trim", "TRIM", MONDAY_MORNING + timedelta(minutes=30), ticker="F", filled=False
+    )
+    broken = snapshot_at(conn, tmp_path, MONDAY_MORNING + timedelta(hours=2), {"F": (0.1, 9, 7.9)})
+
+    trimmed_before = holdings_due(conn, broken, MONDAY_MORNING + timedelta(hours=3))
+    # A SELL that keeps part of the position is a trim by another name.
+    decided_order(
+        conn,
+        "partial",
+        "SELL",
+        MONDAY_MORNING + timedelta(minutes=35),
+        ticker="F",
+        filled=False,
+        target=0.005,
+    )
+    partly_sold = holdings_due(conn, broken, MONDAY_MORNING + timedelta(hours=3))
+    decided_order(
+        conn, "exit", "SELL", MONDAY_MORNING + timedelta(minutes=40), ticker="F", filled=False
+    )
+    exiting = holdings_due(conn, broken, MONDAY_MORNING + timedelta(hours=3))
+
+    assert [item["reasons"] for item in trimmed_before] == [["below_invalidation_price"]]
+    assert [item["reasons"] for item in partly_sold] == [["below_invalidation_price"]]
+    assert exiting == []
+    conn.close()
+
+
+def test_a_position_worth_nothing_is_not_reviewed(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    held = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    # The broker can still list a line it no longer holds any value in.
+    snapshot = held.model_copy(
+        update={
+            "positions": [
+                *held.positions,
+                held.positions[0].model_copy(update={"ticker": "GONE", "market_value": 0.0}),
+            ]
+        }
+    )
+
+    due = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(hours=1))
+
+    assert [item["ticker"] for item in due] == ["NVDA"]
+    conn.close()
+
+
+def test_reported_earnings_cut_through_a_cooldown(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(minutes=20), reasons=["price_move"])
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-21', 'test', '2026-09-01T00:00:00+00:00')"
+    )
+
+    due = holdings_due(conn, snapshot, MONDAY_MORNING + timedelta(days=1, hours=1))
+
+    assert [item["reasons"] for item in due] == [["earnings_reported"]]
+    conn.close()
+
+
+def test_a_confirmed_report_before_the_open_is_due_that_day_but_an_estimate_is_not(
+    tmp_path: Path,
+) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot = snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", MONDAY_MORNING + timedelta(minutes=20))
+    conn.execute(
+        "INSERT INTO calendar_events (event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-22', 'estimated', 'yfinance', "
+        "'2026-09-01T00:00:00+00:00')"
+    )
+    # Tuesday 2026-09-22, 11:00 ET.
+    tuesday = MONDAY_MORNING + timedelta(days=1, hours=1)
+
+    estimated = holdings_due(conn, snapshot, tuesday)
+    conn.execute(
+        "INSERT OR REPLACE INTO calendar_events "
+        "(event_type, ticker, event_date, label, source, fetched_at) "
+        "VALUES ('earnings', 'NVDA', '2026-09-22', 'confirmed', 'agent', "
+        "'2026-09-21T15:00:00+00:00')"
+    )
+    before_the_open = holdings_due(conn, snapshot, tuesday - timedelta(hours=3))
+    confirmed = holdings_due(conn, snapshot, tuesday)
+    review(conn, episode, "NVDA", tuesday + timedelta(minutes=10), reasons=["earnings_reported"])
+    answered = holdings_due(conn, snapshot, tuesday + timedelta(hours=2))
+    next_day = holdings_due(conn, snapshot, tuesday + timedelta(days=1))
+
+    assert estimated == []
+    assert before_the_open == []
+    assert [item["reasons"] for item in confirmed] == [["earnings_reported"]]
+    assert [item["reasons"] for item in answered] == []
+    assert [item["reasons"] for item in next_day] in ([], [["scheduled_review"]])
+    assert all("earnings_reported" not in item["reasons"] for item in next_day)
+    conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_snapshot_without_the_holding_ends_its_episode_and_its_range(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    decided_order(conn, "old_buy", "BUY", MONDAY_MORNING - timedelta(minutes=5), low=300)
+    snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    # Sold without a recorded SELL: the next snapshot holds nothing, the one after holds it again.
+    snapshot_at(conn, tmp_path, MONDAY_MORNING + timedelta(days=1), {})
+    rebought_at = MONDAY_MORNING + timedelta(days=2)
+    snapshot_at(conn, tmp_path, rebought_at, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, rebought_at)["NVDA"]["episode_id"]
+
+    stated = thesis_prices(conn, ACCOUNT, "codex", "NVDA", episode, rebought_at)
+
+    assert stated is None
+    conn.close()
+
+
+@pytest.mark.xfail(strict=True, reason="049b")
+def test_a_buy_counts_only_once_its_fill_is_known_at_that_moment(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot_at(conn, tmp_path, MONDAY_MORNING, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, MONDAY_MORNING)["NVDA"]["episode_id"]
+    added_at = MONDAY_MORNING + timedelta(hours=1)
+    decided_order(conn, "add", "ADD", added_at, low=270)
+    conn.execute(
+        "UPDATE broker_execution_events SET occurred_at=? WHERE order_intent_id='add'",
+        ((added_at + timedelta(hours=2)).isoformat(),),
+    )
+
+    before_fill = thesis_prices(
+        conn, ACCOUNT, "codex", "NVDA", episode, added_at + timedelta(hours=1)
+    )
+    after_fill = thesis_prices(
+        conn, ACCOUNT, "codex", "NVDA", episode, added_at + timedelta(hours=3)
+    )
+
+    assert before_fill is None
+    assert after_fill is not None and after_fill["realization_price_low"] == 270
+    conn.close()
+
+
+def test_an_opening_buy_belongs_to_the_episode_its_fill_opened(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "boustrategy.db")
+    noon = datetime(2026, 9, 21, 16, 0, tzinfo=UTC)
+    # Ordered at 12:55, an empty snapshot at 12:57, filled at 12:59, first held at 13:00 (ET).
+    decided_order(conn, "opening", "BUY", noon + timedelta(minutes=55), low=230)
+    conn.execute(
+        "UPDATE broker_execution_events SET occurred_at=? WHERE order_intent_id='opening'",
+        ((noon + timedelta(minutes=59)).isoformat(),),
+    )
+    snapshot_at(conn, tmp_path, noon + timedelta(minutes=57), {})
+    opened_at = noon + timedelta(hours=1)
+    snapshot_at(conn, tmp_path, opened_at, {"NVDA": (0.1, 200, 200)})
+    episode = live_holding_episodes(conn, ACCOUNT, opened_at)["NVDA"]["episode_id"]
+
+    stated = thesis_prices(conn, ACCOUNT, "codex", "NVDA", episode, opened_at)
+
+    assert stated is not None and stated["realization_price_low"] == 230
+    conn.close()
