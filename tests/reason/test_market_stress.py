@@ -3747,7 +3747,6 @@ def test_a_discarded_add_answers_no_earlier_holdback_for_authorization_or_closur
     conn.close()
 
 
-@ROUND_2
 @pytest.mark.parametrize("invalidated", [True, False])
 def test_another_profiles_snapshot_never_splits_the_current_holding_episode(
     tmp_path: Path, invalidated: bool, monkeypatch: pytest.MonkeyPatch
@@ -3825,7 +3824,7 @@ def test_another_profiles_snapshot_never_splits_the_current_holding_episode(
         assert agent_reviews == [(episode,)]
     current = live_holding_episodes(
         conn, ACCOUNT, WEDNESDAY_MIDDAY + timedelta(seconds=30), "codex"
-    )  # type: ignore[call-arg]
+    )
     assert current["NVDA"]["episode_id"] == episode
     conn.close()
 
@@ -3834,8 +3833,8 @@ def test_another_profiles_snapshot_never_splits_the_current_holding_episode(
 @pytest.mark.parametrize(
     "author",
     [
-        pytest.param("agent_attempt", marks=ROUND_2),
-        pytest.param("agent_reasoning_run", marks=ROUND_2),
+        "agent_attempt",
+        "agent_reasoning_run",
         "operator",
     ],
 )
@@ -3916,6 +3915,58 @@ def test_an_agents_invalidation_binds_only_its_own_profile_and_an_operators_bind
 
     assert invalidated(codex)
     assert invalidated(other) == (author == "operator")
+    conn.close()
+
+
+def test_an_agent_review_of_another_profiles_episode_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tests.storage.test_holding_reviews as holding_reviews
+    from app.schemas.public_authoring import ThesisReview
+    from app.storage.public_records import save_thesis_review
+    from app.storage.runtime import claim
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Maintainer decision 8: codex has held NVDA since 17:00 and another profile since 17:00:01.
+    # A review from codex's run may name only codex's episode.
+    conn = connect(tmp_path / "boustrategy.db")
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            holding_reviews,
+            "_profile",
+            lambda: _profile().model_copy(update={"execution_profile_id": "other"}),
+        )
+        snapshot_at(
+            conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=1), {"NVDA": (0.1, 200, 230)}
+        )
+    stated_at = WEDNESDAY_MIDDAY + timedelta(minutes=1)
+    attempt = claim(conn, run.run_id, "review-model", stated_at)
+
+    def agent_review(episode_id: str) -> ThesisReview:
+        return ThesisReview(
+            review_id="review_" + episode_id[-8:],
+            mode="live",
+            account_id=ACCOUNT,
+            episode_id=episode_id,
+            ticker="NVDA",
+            reviewed_at=stated_at,
+            recorded_at=stated_at,
+            author="agent",
+            state="intact",
+            summary="Still holds.",
+            review_reasons=[],
+            reasoning_run_id=run.reasoning_run_id,
+            runtime_attempt_id=attempt.attempt_id,
+        )
+
+    others = live_holding_episodes(conn, ACCOUNT, stated_at, "other")["NVDA"]["episode_id"]
+    own = live_holding_episodes(conn, ACCOUNT, stated_at, "codex")["NVDA"]["episode_id"]
+
+    with pytest.raises(ValueError, match="episode"):
+        save_thesis_review(conn, agent_review(others))
+    save_thesis_review(conn, agent_review(own))
     conn.close()
 
 

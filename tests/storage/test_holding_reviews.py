@@ -692,10 +692,32 @@ def test_a_trim_before_the_breach_does_not_silence_the_invalidation_price(
         conn, "exit", "SELL", MONDAY_MORNING + timedelta(minutes=40), ticker="F", filled=False
     )
     exiting = holdings_due(conn, broken, MONDAY_MORNING + timedelta(hours=3))
+    # Maintainer decision 12: only an outright sale known to be open answers the breach. One the
+    # executor checked but never reported submitting (REVIEWED) may never have reached the
+    # broker.
+    conn.execute(
+        "INSERT INTO broker_execution_records VALUES ('ber_exit', 'exit', 'ep', 'codex', "
+        "'codex-agentic', ?, 'F', 'SELL', 'REVIEWED', 'rh_exit', '{}')",
+        ((MONDAY_MORNING + timedelta(minutes=41)).isoformat(),),
+    )
+    conn.execute(
+        "INSERT INTO broker_execution_events VALUES ('bev_exit_reviewed', 'ber_exit', 'exit', "
+        "'ep', 'codex', 'REVIEWED', ?, '', '{}')",
+        ((MONDAY_MORNING + timedelta(minutes=41)).isoformat(),),
+    )
+    unknown = holdings_due(conn, broken, MONDAY_MORNING + timedelta(hours=3))
+    conn.execute(
+        "INSERT INTO broker_execution_events VALUES ('bev_exit_submitted', 'ber_exit', 'exit', "
+        "'ep', 'codex', 'SUBMITTED', ?, '', '{}')",
+        ((MONDAY_MORNING + timedelta(minutes=42)).isoformat(),),
+    )
+    submitted = holdings_due(conn, broken, MONDAY_MORNING + timedelta(hours=3))
 
     assert [item["reasons"] for item in trimmed_before] == [["below_invalidation_price"]]
     assert [item["reasons"] for item in partly_sold] == [["below_invalidation_price"]]
     assert exiting == []
+    assert [item["reasons"] for item in unknown] == [["below_invalidation_price"]]
+    assert submitted == []
     conn.close()
 
 

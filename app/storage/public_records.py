@@ -56,13 +56,39 @@ def save_thesis_review(conn: sqlite3.Connection, review: ThesisReview) -> None:
         return
     # A live review is normally keyed to a snapshot episode, because live activity coverage
     # isn't recorded and returns-grade episodes are unavailable there. It must be open when
-    # reviewed. Any other review must match a returns-grade episode.
-    live_episode = (
-        live_holding_episodes(conn, review.account_id, review.reviewed_at).get(review.ticker)
-        if review.mode == "live"
-        else None
-    )
-    if live_episode is None or live_episode["episode_id"] != review.episode_id:
+    # reviewed. Any other review must match a returns-grade episode. An agent's review names an
+    # episode of the profile its run executed for; an operator's, which has no profile, one of
+    # any profile holding the ticker (maintainer decision 8).
+    if review.mode != "live":
+        profiles: list[str] = []
+    elif review.author == "operator":
+        profiles = [
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT execution_profile_id FROM live_portfolio_snapshots "
+                "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=?",
+                (review.account_id,),
+            )
+        ]
+    else:
+        profiles = [
+            row[0]
+            for row in conn.execute(
+                "SELECT rr.execution_profile_id FROM runtime_attempts a JOIN runtime_runs rr "
+                "ON rr.run_id=a.run_id WHERE a.attempt_id=? UNION "
+                "SELECT execution_profile_id FROM reasoning_runs WHERE reasoning_run_id=?",
+                (review.runtime_attempt_id, review.reasoning_run_id),
+            )
+        ]
+        if len(profiles) > 1:
+            raise ValueError("review attempt and run belong to different execution profiles")
+    if not any(
+        live_holding_episodes(conn, review.account_id, review.reviewed_at, profile)
+        .get(review.ticker, {})
+        .get("episode_id")
+        == review.episode_id
+        for profile in profiles
+    ):
         observations = current_observations(conn, mode=review.mode, account_id=review.account_id)
         if not observations and review.mode == "paper" and review.account_id == "paper":
             observations, issue = paper_observations(conn)

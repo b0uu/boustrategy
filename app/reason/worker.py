@@ -579,7 +579,9 @@ def _authorization_facts(
     Obligation-bearing reviews (priced or not), the fills that state a range, open orders and
     their pairings, short calls, the crisis verdict and the exposure trigger each count.
     """
-    episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+    episodes = live_holding_episodes(
+        conn, run.account_id, snapshot.captured_at, run.execution_profile_id
+    )
     quantities = {
         position.ticker: str(position.quantity)
         for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
@@ -664,7 +666,9 @@ def unsupported_ranges(
     roughly with it. Only the numbers can make a move the market's. The same verdict decides
     whether a breach of the old range still stands and which range a saved review keeps.
     """
-    episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+    episodes = live_holding_episodes(
+        conn, run.account_id, snapshot.captured_at, run.execution_profile_id
+    )
     found: dict[str, tuple[dict[str, Any], list[str]]] = {}
     for review in result.thesis_reviews:
         low, high, floor = (
@@ -736,7 +740,9 @@ def unreviewed_holdings(
         return None
     snapshot = snapshot or _starting_snapshot(conn, run)
     mandatory: list[str] = []
-    episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+    episodes = live_holding_episodes(
+        conn, run.account_id, snapshot.captured_at, run.execution_profile_id
+    )
     open_episodes = {episode["episode_id"] for episode in episodes.values()}
     exits = {
         decision.ticker
@@ -893,7 +899,9 @@ def unanswered_challengers(
     book_full = len(held) >= MAX_HOLDINGS
     if not (short_of_cash or book_full or result.challenger_reviews):
         return None
-    episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+    episodes = live_holding_episodes(
+        conn, run.account_id, snapshot.captured_at, run.execution_profile_id
+    )
     reviews = {review.episode_id: review for review in result.thesis_reviews}
     challengers = {challenger.candidate: challenger for challenger in result.challenger_reviews}
     prices = {
@@ -1420,7 +1428,7 @@ def execute_attempt(
             {
                 ticker: episode["episode_id"]
                 for ticker, episode in live_holding_episodes(
-                    conn, run.account_id, reviewed.captured_at
+                    conn, run.account_id, reviewed.captured_at, run.execution_profile_id
                 ).items()
             }
             if reviewed is not None

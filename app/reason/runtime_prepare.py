@@ -165,7 +165,9 @@ def assemble_intake(
             position.ticker: position
             for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
         }
-        live_episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at)
+        live_episodes = live_holding_episodes(
+            conn, run.account_id, snapshot.captured_at, run.execution_profile_id
+        )
         positions = []
         for position in snapshot.positions:
             # A line the broker still lists at no value isn't a holding.
