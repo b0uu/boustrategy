@@ -8,7 +8,7 @@ import subprocess
 import time
 import traceback
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime
 from datetime import time as clock_time
@@ -645,6 +645,7 @@ class AccountFacts:
     market_moves: Mapping[str, float | None]
     holdbacks: tuple[tuple[str, str], ...]
     short_calls: tuple[OpenShortCall, ...]
+    answers: Mapping[tuple[str, str], str] = dataclass_field(default_factory=dict)
 
     def key(self) -> tuple[object, ...]:
         """The facts with raw prices, values and weights left out: what must not change."""
@@ -672,6 +673,7 @@ class AccountFacts:
             self.crisis,
             bool(self.exposure["over_exposed"]),
             self.holdbacks,
+            sorted(self.answers.items()),
             tuple(
                 (item.call.ticker, repr(item.call.declarations), item.due)
                 for item in self.short_calls
@@ -807,12 +809,31 @@ def account_facts(
             observed_at.astimezone(NEW_YORK).date(), clock_time.min, NEW_YORK
         )
         buys, sells, swap_buys = trade_counts(conn, profile, session_start, observed_at)
+        # A pending purchase's paired sale frees proceeds and a slot, and owns its holding, only
+        # while it is working on that holding's current episode; a canceled sale or one of an
+        # earlier episode leaves the purchase unfunded.
+        working = {
+            sale.decision_id
+            for sale in sales
+            if sale.state in {"pending", "open"} and sale.episode_id is not None
+        }
         baseline = PortfolioBaseline(
             buy_trades=buys,
             sell_trades=sells,
             swap_buy_trades=swap_buys,
-            reservations=open_purchases(
-                conn, profile, session_start, observed_at, snapshot.captured_at
+            reservations=tuple(
+                reservation
+                if reservation.sale_decision_id is None or reservation.sale_decision_id in working
+                else replace(
+                    reservation,
+                    sale_decision_id=None,
+                    sale_ticker=None,
+                    sale_target=None,
+                    full_sale=False,
+                )
+                for reservation in open_purchases(
+                    conn, profile, session_start, observed_at, snapshot.captured_at
+                )
             ),
         )
         on_date = observed_at.astimezone(NEW_YORK).date()
@@ -831,13 +852,14 @@ def account_facts(
                     due=tuple(short_removal_status(call, close, on_date, close_date=close_date)),
                 )
             )
+        answers: dict[tuple[str, str], str] = {}
         return AccountFacts(
             observed_at=observed_at,
             snapshot=snapshot,
             holdings=holdings,
             statements=statements,
             stated=stated,
-            due=tuple(holdings_due(conn, snapshot, observed_at, crisis=crisis)),
+            due=tuple(holdings_due(conn, snapshot, observed_at, crisis=crisis, answers=answers)),
             fills=tuple(
                 row[0]
                 for row in conn.execute(
@@ -866,6 +888,7 @@ def account_facts(
                 ).fetchall()
             ),
             short_calls=tuple(short_calls),
+            answers=answers,
         )
     finally:
         if own_transaction:
@@ -1025,22 +1048,19 @@ def normalize(
             )
             if bound is None or price is None or (price < bound if above else price > bound):
                 continue
-            # The stated range's breach stands only while the due list, which counts a sale
-            # made since the crossing, still names it.
-            if not authored and (
-                "above_realization_range" if above else "below_invalidation_price"
-            ) not in due.get(ticker, []):
-                continue
+            reason = "above_realization_range" if above else "below_invalidation_price"
             # The breached bound was set when it was first stated at its current value: a
             # replacement restating it leaves it as old as the statement it repeats.
             set_at = (
-                datetime.fromisoformat(observed["set_at"])
+                datetime.fromisoformat(observed["bound_set_at"][field])
                 if observed is not None and (not authored or observed[field] == bound)
                 else facts.observed_at
             )
             owed["breach"] = next(
                 (sale.intent_id for sale in working if sale.outright and sale.created_at >= set_at),
-                None,
+                # The stated range's breach may already be answered by a sale made since the
+                # crossing, which the due list found and recorded.
+                None if authored else facts.answers.get((ticker, reason)),
             )
         answered.update((ticker, kind) for kind, answer in owed.items() if answer is not None)
         exits = frozenset(
@@ -1050,7 +1070,10 @@ def normalize(
             and decision.decision in {Decision.SELL, Decision.TRIM}
             and decision.decision_id not in misdirected
         )
-        if owed and all(answer is not None for answer in owed.values()):
+        # Only an answer still working makes a new sale redundant; one that has filled leaves a
+        # further sale to be judged on its merits.
+        working_ids = {sale.intent_id for sale in working}
+        if owed and all(answer in working_ids for answer in owed.values()):
             suppressed.update(
                 {
                     decision_id: next(answer for answer in owed.values() if answer)
@@ -1293,6 +1316,8 @@ def authorize(bound: AccountFacts, normalized: NormalizedReview, settled: Settle
         raise blocked
     # Each purchase keeps the exact sale its dependency names, and a sale kept only to fund a
     # purchase goes only with it. One holding funds one purchase, open ones included.
+    if any(normalized.edges.get(purchase) != sale for purchase, sale in settled.funding.items()):
+        raise blocked
     for purchase, sale in normalized.edges.items():
         if purchase in ordered and (
             settled.funding.get(purchase) != sale or sale not in ordered & approved
@@ -1346,10 +1371,7 @@ def authorize(bound: AccountFacts, normalized: NormalizedReview, settled: Settle
         )
         for order in increasing
     )
-    if (
-        needed > 0
-        and needed + reserved > bound.snapshot.buying_power / bound.snapshot.account_equity
-    ):
+    if needed + reserved > bound.snapshot.buying_power / bound.snapshot.account_equity:
         raise blocked
     entrants = {reservation.ticker for reservation in reservations} | {
         order.ticker for order in increasing
@@ -1868,6 +1890,8 @@ def unfunded_purchases(
     result: AuthoredOutput,
     *,
     snapshot: LivePortfolioSnapshot | None = None,
+    facts: AccountFacts | None = None,
+    edges: Mapping[str, str] | None = None,
 ) -> str | None:
     """Say so when the review's purchases need more cash than the account can spare.
 
@@ -1875,34 +1899,49 @@ def unfunded_purchases(
     it, less what its own paired sale frees; a sale's surplus never pays for another purchase,
     as nothing makes the two depend on each other. Today's open purchases, not yet filled,
     failed or canceled, reserve their cash the same way, and a holding already funding one of
-    them can't fund another swap until it resolves.
+    them can't fund another swap until it resolves. Given the observed ``facts``, the open
+    purchases are the bound reservations, and given the normalized ``edges``, only a validated
+    pairing frees proceeds.
     """
     if run.mode != "live":
         return None
-    snapshot = snapshot or _starting_snapshot(conn, run)
+    snapshot = facts.snapshot if facts is not None else snapshot or _starting_snapshot(conn, run)
     weights = {
         position.ticker: position.market_value / snapshot.account_equity
         for position in snapshot.positions
     }
     reserved = 0.0
     committed: set[str] = set()
-    for ticker, target, sold, sale_target in conn.execute(
-        "SELECT o.ticker, json_extract(d.record_json, '$.final_target_weight'), sd.ticker, "
-        "json_extract(sd.record_json, '$.final_target_weight') FROM order_intents o "
-        "JOIN decision_records d ON d.decision_id=o.decision_id "
-        "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
-        "LEFT JOIN decision_records sd ON sd.decision_id=s.sell_decision_id "
-        "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='BUY' "
-        "AND julianday(o.created_at)>=julianday(?) AND NOT EXISTS (SELECT 1 FROM "
-        "broker_execution_events e WHERE e.order_intent_id=o.order_intent_id "
-        "AND e.status IN ('FILLED', 'FAILED', 'CANCELED'))",
-        (
-            run.execution_profile_id,
-            datetime.combine(
-                snapshot.captured_at.astimezone(NEW_YORK).date(), datetime.min.time(), NEW_YORK
-            ).isoformat(),
-        ),
-    ):
+    pending = (
+        [
+            (
+                reservation.ticker,
+                reservation.target,
+                reservation.sale_ticker,
+                reservation.sale_target,
+            )
+            for reservation in facts.baseline.reservations
+        ]
+        if facts is not None
+        else conn.execute(
+            "SELECT o.ticker, json_extract(d.record_json, '$.final_target_weight'), sd.ticker, "
+            "json_extract(sd.record_json, '$.final_target_weight') FROM order_intents o "
+            "JOIN decision_records d ON d.decision_id=o.decision_id "
+            "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
+            "LEFT JOIN decision_records sd ON sd.decision_id=s.sell_decision_id "
+            "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='BUY' "
+            "AND julianday(o.created_at)>=julianday(?) AND NOT EXISTS (SELECT 1 FROM "
+            "broker_execution_events e WHERE e.order_intent_id=o.order_intent_id "
+            "AND e.status IN ('FILLED', 'FAILED', 'CANCELED'))",
+            (
+                run.execution_profile_id,
+                datetime.combine(
+                    snapshot.captured_at.astimezone(NEW_YORK).date(), datetime.min.time(), NEW_YORK
+                ).isoformat(),
+            ),
+        ).fetchall()
+    )
+    for ticker, target, sold, sale_target in pending:
         proceeds = (
             max(0.0, weights.get(sold, 0.0) - (sale_target or 0.0)) if sold is not None else 0.0
         )
@@ -1925,6 +1964,13 @@ def unfunded_purchases(
         for candidate, incumbent in sorted(funders.items())
         if incumbent in committed
     ]
+    if edges is not None:
+        drafts = {item.decision_id: item for item in result.decisions}
+        funders = {
+            drafts[purchase].ticker: drafts[sale].ticker
+            for purchase, sale in edges.items()
+            if purchase in drafts and sale in drafts
+        }
     needed = sum(
         max(
             0.0,
@@ -1941,8 +1987,11 @@ def unfunded_purchases(
         if item.decision in {Decision.BUY, Decision.ADD}
     )
     free = snapshot.buying_power / snapshot.account_equity - reserved
-    # An earlier deficit bars more cash going out, not a review that spends none.
-    if needed > 0 and needed > free:
+    # An earlier deficit bars any purchase, even one its own sale pays for, but never a review
+    # that buys nothing.
+    if any(item.decision in {Decision.BUY, Decision.ADD} for item in result.decisions) and (
+        needed > free
+    ):
         problems.append(
             f"its purchases need {needed:.1%} of the account in cash beyond what their own "
             f"sales free, but only {max(0.0, free):.1%} is free after today's open purchases"
@@ -2146,7 +2195,12 @@ def _review_shortfall(
             conn, run, result, trading_open=trading_open, now=clock(), snapshot=snapshot
         ),
         "its purchases need more cash than the account can spare": unfunded_purchases(
-            conn, run, result, snapshot=snapshot
+            conn,
+            run,
+            result,
+            snapshot=snapshot,
+            facts=facts,
+            edges=normalized.edges if normalized is not None else None,
         ),
         "it left a held-back buy undecided": undecided_held_back_buys(conn, run, result),
     }
@@ -2516,11 +2570,21 @@ def execute_attempt(
                             ]
                         }
                     ),
-                    snapshot=facts.snapshot,
+                    facts=facts,
+                    edges=normalized.edges if normalized is not None else None,
                 )
                 is None
                 for purchase in purchases
-            ) + (unfunded_purchases(conn, judged, result, snapshot=facts.snapshot) is None,)
+            ) + (
+                unfunded_purchases(
+                    conn,
+                    judged,
+                    result,
+                    facts=facts,
+                    edges=normalized.edges if normalized is not None else None,
+                )
+                is None,
+            )
 
         feasible = funding_feasibility(captured) if captured is not None else ()
         set_aside: dict[str, str] = {}
@@ -2640,16 +2704,16 @@ def execute_attempt(
                         ),
                     )
                 snapshot_id = ""
-                if run.mode == "live":
-                    row = conn.execute(
-                        "SELECT portfolio_snapshot_id FROM live_portfolio_snapshots WHERE "
-                        "execution_profile_id=? AND julianday(captured_at)<=julianday(?) "
-                        "ORDER BY julianday(captured_at) DESC LIMIT 1",
-                        (run.execution_profile_id, now.isoformat()),
-                    ).fetchone()
-                    if row is None:
+                if bound is not None:
+                    # Every call is judged on the account Bind authorized; a newer snapshot
+                    # that has become current since means the review must be bound again.
+                    latest = _latest_snapshot(conn, run, now)
+                    if (
+                        latest is None
+                        or latest.portfolio_snapshot_id != bound.snapshot.portfolio_snapshot_id
+                    ):
                         raise RunnerFailure("snapshot_stale")
-                    snapshot_id = row[0]
+                    snapshot_id = bound.snapshot.portfolio_snapshot_id
                 funded = funding_sale is not None and record.decision in increasing
                 outcome = submit_decision(
                     conn,
@@ -3050,6 +3114,25 @@ def execute_attempt(
                             "exposure": result.exposure_decision.model_dump()
                             if result.exposure_decision
                             else None,
+                            # Maintainer decision 10: a sale not placed because an earlier one
+                            # still open answers what it owed names that sale.
+                            "answered_by_earlier_sale": [
+                                {
+                                    "decision_id": sale_id,
+                                    "ticker": obligation.ticker,
+                                    "episode_id": obligation.episode_id,
+                                    "cause": obligation.cause,
+                                    "answered_by": obligation.answer,
+                                }
+                                for sale_id in sorted(
+                                    normalized.suppressed if normalized is not None else {}
+                                )
+                                for obligation in (
+                                    normalized.obligations if normalized is not None else ()
+                                )
+                                if obligation.kind == "exit"
+                                and obligation.ticker == drafts[sale_id].ticker
+                            ],
                             "earnings": [
                                 earnings.model_dump(mode="json")
                                 for earnings in result.earnings_dates

@@ -179,7 +179,7 @@ def thesis_prices(
             conn, account_id, execution_profile_id, ticker, episode_id, as_of
         )
         if review.get("realization_price_low") is not None
-    ][:1] + [
+    ] + [
         (
             datetime.fromisoformat(created_at),
             record,
@@ -209,7 +209,7 @@ def thesis_prices(
                 "AND julianday(xe.occurred_at)>julianday(e.occurred_at) "
                 "AND julianday(xe.occurred_at)<=julianday(?) "
                 "AND julianday(xe.occurred_at)<=julianday(?))) "
-                "ORDER BY julianday(o.created_at) DESC LIMIT 1",
+                "ORDER BY julianday(o.created_at) DESC",
                 (
                     execution_profile_id,
                     ticker,
@@ -224,10 +224,22 @@ def thesis_prices(
     ]
     if not statements:
         return None
-    set_at, statement, approved = max(statements, key=lambda item: item[0])
+    statements.sort(key=lambda item: item[0], reverse=True)
+    set_at, statement, approved = statements[0]
+    # A boundary restated unchanged is as old as the statement that first set it, so a sale
+    # made since then still answers its breach.
+    bound_set_at = {}
+    for field in PRICE_FIELDS:
+        established = set_at
+        for earlier, record, _ in statements[1:]:
+            if record.get(field) != statement.get(field):
+                break
+            established = earlier
+        bound_set_at[field] = established.isoformat()
     return {
         **{field: statement.get(field) for field in STATEMENT_FIELDS},
         "set_at": set_at.isoformat(),
+        "bound_set_at": bound_set_at,
         "approved_for_publication": approved,
     }
 
@@ -268,32 +280,49 @@ def _sold_since(
     execution_profile_id: str,
     ticker: str,
     since: str,
+    until: datetime,
     session_open: datetime,
     *,
     outright: bool = False,
-) -> bool:
-    # A sale counts once it fills or while it is known to be able to: open at the broker, or
-    # not yet attempted in the session it was decided in (maintainer decisions 9 and 12). A
-    # failed, canceled or expired one doesn't, nor one whose submission was never reported.
-    return (
-        conn.execute(
-            "SELECT 1 FROM order_intents o LEFT JOIN broker_execution_records r "
-            "ON r.order_intent_id=o.order_intent_id LEFT JOIN decision_records d "
-            "ON d.decision_id=o.decision_id WHERE o.execution_mode='LIVE' "
-            "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
-            "AND (? OR (d.decision='SELL' "
-            "AND json_extract(d.record_json, '$.final_target_weight')=0)) "
-            "AND julianday(o.created_at)>=julianday(?) AND ("
-            "(r.broker_execution_record_id IS NULL "
-            "AND julianday(o.created_at)>=julianday(?)) OR "
-            "(SELECT e.status FROM broker_execution_events e "
-            "WHERE e.broker_execution_record_id=r.broker_execution_record_id "
-            "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1) "
-            "IN ('SUBMITTED', 'PARTIALLY_FILLED', 'FILLED'))",
-            (execution_profile_id, ticker, not outright, since, session_open.isoformat()),
-        ).fetchone()
-        is not None
-    )
+) -> str | None:
+    """The intent of a sale made between ``since`` and ``until`` that answers an obligation, as
+    of ``until``.
+
+    A sale counts while it is known to be able to fill: open at the broker, or not yet
+    attempted in the session it was decided in (maintainer decisions 9 and 12). A failed,
+    canceled or expired one doesn't, nor one whose submission was never reported. One that has
+    filled answers an obligation that arose before it, but not, through the ``outright``
+    exception, a crossing that came after it.
+    """
+    row = conn.execute(
+        "SELECT o.order_intent_id FROM order_intents o LEFT JOIN decision_records d "
+        "ON d.decision_id=o.decision_id WHERE o.execution_mode='LIVE' "
+        "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
+        "AND (? OR (d.decision='SELL' "
+        "AND json_extract(d.record_json, '$.final_target_weight')=0)) "
+        "AND julianday(o.created_at)>=julianday(?) AND julianday(o.created_at)<=julianday(?) "
+        "AND (COALESCE((SELECT e.status FROM broker_execution_events e "
+        "WHERE e.order_intent_id=o.order_intent_id AND julianday(e.occurred_at)<=julianday(?) "
+        "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1), "
+        "CASE WHEN EXISTS (SELECT 1 FROM broker_execution_records r "
+        "WHERE r.order_intent_id=o.order_intent_id "
+        "AND julianday(r.submitted_at)<=julianday(?)) THEN 'UNKNOWN' "
+        "WHEN julianday(o.created_at)>=julianday(?) THEN 'PENDING' END) "
+        "IN ('PENDING', 'SUBMITTED', 'PARTIALLY_FILLED', ?)) "
+        "ORDER BY julianday(o.created_at), o.order_intent_id LIMIT 1",
+        (
+            execution_profile_id,
+            ticker,
+            not outright,
+            since,
+            until.isoformat(),
+            until.isoformat(),
+            until.isoformat(),
+            session_open.isoformat(),
+            "PENDING" if outright else "FILLED",
+        ),
+    ).fetchone()
+    return str(row[0]) if row else None
 
 
 def latest_review_point(moment: datetime) -> datetime:
@@ -313,6 +342,7 @@ def holdings_due(
     prepared_at: datetime,
     *,
     crisis: bool = False,
+    answers: dict[tuple[str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Name every holding a review prepared at this instant must answer for, and why.
 
@@ -502,32 +532,46 @@ def holdings_due(
                 if limit is None:
                     continue
                 breached = _stretch_start(history, opened_at, limit=limit, above=above)
-                if (
-                    breached is not None
-                    and not _sold_since(
-                        conn,
-                        snapshot.execution_profile_id,
-                        ticker,
-                        breached.isoformat(),
-                        session_open,
-                    )
-                    and not _sold_since(
-                        conn,
-                        snapshot.execution_profile_id,
-                        ticker,
-                        stated["set_at"],
-                        session_open,
-                        outright=True,
-                    )
-                ):
+                if breached is None:
+                    continue
+                answer = _sold_since(
+                    conn,
+                    snapshot.execution_profile_id,
+                    ticker,
+                    breached.isoformat(),
+                    prepared_at,
+                    session_open,
+                ) or _sold_since(
+                    conn,
+                    snapshot.execution_profile_id,
+                    ticker,
+                    stated["bound_set_at"][
+                        "realization_price_high" if above else "invalidation_price"
+                    ],
+                    prepared_at,
+                    session_open,
+                    outright=True,
+                )
+                if answer is None:
                     reasons.append(reason)
+                elif answers is not None:
+                    answers[(ticker, reason)] = answer
         # A thesis judged invalidated owes its exit until a sale answers it; a later intact
         # verdict doesn't lift that.
         invalidated = next((review for review in reviews if review["state"] == "invalidated"), None)
-        if invalidated is not None and not _sold_since(
-            conn, snapshot.execution_profile_id, ticker, invalidated["reviewed_at"], session_open
-        ):
-            reasons.append("invalidated_without_exit")
+        if invalidated is not None:
+            answer = _sold_since(
+                conn,
+                snapshot.execution_profile_id,
+                ticker,
+                invalidated["reviewed_at"],
+                prepared_at,
+                session_open,
+            )
+            if answer is None:
+                reasons.append("invalidated_without_exit")
+            elif answers is not None:
+                answers[(ticker, "invalidated_without_exit")] = answer
         triggered = next(
             (
                 datetime.fromisoformat(review["reviewed_at"])

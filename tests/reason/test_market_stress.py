@@ -4394,3 +4394,175 @@ def test_an_earlier_open_outright_sale_answers_a_breach_that_came_after_it(
         assert (attempt.status, attempt.reason) == ("completed", None)
         assert new_intents == ([] if resold else [("AMD", "BUY")])
     conn.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["repeat", "omit", "future", "filled", "drift", "deficit", "fill", "old", "cancel"],
+)
+def test_implementation_round_1_reproductions(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.reason.worker as worker
+    from app.reason.worker import account_facts
+    from tests.reason.test_thesis_review_gate import _earlier_order
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Astra's 049b implementation round 1 (I1-I8, I10). NVDA's floor is $240 and it trades at
+    # $230, or the account holds NVDA and MU with $4 of cash and an earlier AVGO purchase open.
+    # - repeat: an earlier pending outright NVDA SELL answers the breach; the review restates
+    #   the range and sells NVDA again (I5, I10).
+    # - omit: as repeat, but with no thesis review (I4).
+    # - future: the only NVDA SELL is dated an hour after the review (I3).
+    # - filled: the outright SELL filled before NVDA crossed its floor (I6).
+    # - drift: a later snapshot, with MU added and no cash, becomes current just after Bind (I1).
+    # - deficit: the open AVGO purchase alone needs $6; AMD is fully funded by NVDA's required
+    #   exit (I7).
+    # - fill: the $3 AVGO purchase filled a second after the latest snapshot; AMD needs $2
+    #   beyond NVDA's required exit (I8).
+    # - old, cancel: the AVGO purchase is paired with an NVDA sale of a closed episode, or one
+    #   that was canceled; AMD swaps against a partial MU sale (I2).
+    conn = connect(tmp_path / "boustrategy.db")
+    hour = timedelta(hours=1)
+    later = WEDNESDAY_MIDDAY + timedelta(seconds=1)
+    cash = case in {"deficit", "fill", "old", "cancel"}
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - 3 * hour, {"NVDA": (0.1, 200, 250)})
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY, "codex")["NVDA"]["episode_id"]
+    if not cash:
+        review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - 3 * hour, prices=(300, 340, 240))
+        _sale(
+            conn,
+            "s",
+            "SELL",
+            0.0,
+            WEDNESDAY_MIDDAY + hour if case == "future" else WEDNESDAY_MIDDAY - hour,
+            "FILLED" if case == "filled" else None,
+        )
+    else:
+        _earlier_order(conn, "a", "AVGO", "BUY", 0.06 if case == "deficit" else 0.03)
+    if case in {"old", "cancel"}:
+        _sale(
+            conn,
+            "s",
+            "SELL",
+            0.0,
+            WEDNESDAY_MIDDAY - hour,
+            "CANCELED" if case == "cancel" else None,
+        )
+        conn.execute(
+            "INSERT INTO swap_pairs (buy_decision_id, sell_decision_id, created_at, "
+            "required_exit) VALUES ('a', 's', ?, 0)",
+            ((WEDNESDAY_MIDDAY - hour).isoformat(),),
+        )
+        if case == "old":
+            snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - hour / 2, {})
+    conn.commit()
+    run = live_review(conn, tmp_path, FULLY_INVESTED if cash else None)
+    save_run(conn, run)
+    now = WEDNESDAY_MIDDAY
+    if case == "drift":
+        snapshot_at(conn, tmp_path, later, {"NVDA": (0.1, 200, 230), "MU": (1, 75, 75)})
+        observe = worker.account_facts
+        observations = 0
+
+        def observe_then_advance(*args: Any, **kwargs: Any) -> Any:
+            # The second observation is Bind's; the later snapshot becomes current right after.
+            nonlocal now, observations
+            facts = observe(*args, **kwargs)
+            observations += 1
+            if observations == 2:
+                now = later
+            return facts
+
+        monkeypatch.setattr(worker, "account_facts", observe_then_advance)
+    if case == "fill":
+        now = later
+        conn.execute(
+            "INSERT INTO broker_execution_records VALUES ('r', 'oi_a', 'ep', 'codex', "
+            "'codex-agentic', ?, 'AVGO', 'BUY', 'SUBMITTED', 'rh', '{}')",
+            ((WEDNESDAY_MIDDAY - hour).isoformat(),),
+        )
+        conn.execute(
+            "INSERT INTO broker_execution_events VALUES ('b', 'r', 'oi_a', 'ep', 'codex', "
+            "'FILLED', ?, '', '{}')",
+            (later.isoformat(),),
+        )
+        conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=2)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        episodes = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY, "codex")
+        if case in {"old", "cancel"}:
+            swapped: AuthoredOutput = swap_author(
+                episodes,
+                [("AMD", "BUY", 0.05), ("MU", "SELL", 0.70)],
+                [("AMD", "MU", episodes["MU"]["episode_id"])],
+            )(prompt, **kwargs)
+            return swapped
+        if cash:
+            swapped = swap_author(
+                episodes,
+                [("AMD", "BUY", 0.05), ("NVDA", "SELL", 0.20 if case == "fill" else 0.0)],
+                [("AMD", "NVDA", episodes["NVDA"]["episode_id"])],
+            )(prompt, **kwargs)
+            swapped.thesis_reviews[0] = swapped.thesis_reviews[0].model_copy(
+                update={"state": "invalidated"}
+            )
+            return swapped
+        sells = case in {"repeat", "omit"}
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "NVDA", "SELL", 0.0)
+                if sells
+                else decision(namespace, "AMD", "BUY", 0.05)
+            ],
+            candidates_considered=[] if sells else [amd_clears_the_bar()],
+            thesis_reviews=[
+                complete_review(episode).model_copy(
+                    update={
+                        "realization_price_low": 300.0,
+                        "realization_price_high": 340.0,
+                        "invalidation_price": 240.0,
+                    }
+                )
+            ]
+            if case in {"repeat", "drift"}
+            else [],
+            public_summary="Reviewed NVDA.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: now,
+        log_root=tmp_path / "logs",
+    )
+    new = conn.execute(
+        "SELECT ticker, side FROM order_intents WHERE decision_id NOT IN ('a', 's') ORDER BY ticker"
+    ).fetchall()
+
+    expected: dict[str, tuple[tuple[str, str | None], list[tuple[str, str]]]] = {
+        "repeat": (("completed", None), []),
+        "omit": (("completed", None), []),
+        "future": (("failed", "insufficient_research"), []),
+        "filled": (("failed", "insufficient_research"), []),
+        "drift": (("blocked", "snapshot_stale"), []),
+        "deficit": (("completed", None), [("NVDA", "SELL")]),
+        "fill": (("completed", None), [("NVDA", "SELL")]),
+        "old": (("completed", None), []),
+        "cancel": (("completed", None), []),
+    }
+    assert ((attempt.status, attempt.reason), new) == expected[case]
+    if case == "repeat":
+        observed = account_facts(conn, run, lambda: WEDNESDAY_MIDDAY)
+        assert [holding["reasons"] for holding in observed.due] == []
+        (ledger,) = conn.execute("SELECT ledger_json FROM review_ledgers").fetchone()
+        answered = json.loads(ledger)["answered_by_earlier_sale"]
+        assert [(item["ticker"], item["cause"], item["answered_by"]) for item in answered] == [
+            ("NVDA", "breach", "oi_s")
+        ]
+    conn.close()

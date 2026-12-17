@@ -252,3 +252,16 @@ def test_an_exit_answered_only_by_a_rejected_sale_is_insufficient_research() -> 
             _normalized(obligations=(exit_owed,)),
             _settled([sale], rejected=frozenset({sale.decision_id})),
         )
+
+
+def test_a_funding_relationship_the_normalized_review_never_validated_is_blocked() -> None:
+    # Astra round 1, I9: a settled AMD -> H0 pairing with no normalized dependency would credit
+    # H0's slot.
+    buy, sale = _order("AMD", "BUY", 0.05), _order("H0", "SELL", 0.0)
+
+    with pytest.raises(ValueError, match="authorization failed"):
+        authorize(
+            _facts(FULL_BOOK),
+            _normalized(),
+            _settled([buy, sale], {buy.decision_id: sale.decision_id}),
+        )
