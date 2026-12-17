@@ -3316,9 +3316,6 @@ def test_history_added_for_a_closed_episode_doesnt_unbind_the_review(tmp_path: P
     conn.close()
 
 
-ROUND_2 = pytest.mark.xfail(strict=True, reason="049b round 2")
-
-
 @pytest.mark.parametrize("injected", [True, False])
 def test_a_statement_committed_just_after_capture_samples_its_clock_binds_the_review(
     tmp_path: Path, injected: bool
@@ -3694,7 +3691,7 @@ def test_a_trim_above_its_holdings_weight_never_answers_a_required_exit(tmp_path
     conn.close()
 
 
-@pytest.mark.parametrize("considered", [pytest.param("HOLD", marks=ROUND_2), "ADD"])
+@pytest.mark.parametrize("considered", ["HOLD", "ADD"])
 def test_a_discarded_add_answers_no_earlier_holdback_for_authorization_or_closure(
     tmp_path: Path, considered: str
 ) -> None:

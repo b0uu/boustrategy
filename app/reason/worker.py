@@ -1005,6 +1005,50 @@ def normalize(
     )
 
 
+Outcome = tuple[str, tuple[str, ...], bool, str | None]
+HOLDBACK_GAP = "it left a held-back buy undecided"
+
+
+@dataclass(frozen=True)
+class SettledReview:
+    """What the converged rehearsals leave of a review.
+
+    ``final`` is the calls as they are submitted, and ``outcomes`` each one's last rehearsed
+    (status, reasons, intent, evaluation). ``excluded`` gives each call kept out of the orders
+    its disposition, ``rejected`` each purchase policy rejected with its captured evaluation, and
+    ``funding`` each purchase with an intent and the sale it is paired with. ``holdback_closures``
+    are the earlier holdbacks the committed calls answer, the only ones Commit closes.
+    """
+
+    final: AuthoredOutput
+    outcomes: Mapping[str, Outcome]
+    excluded: Mapping[str, str]
+    rejected: Mapping[str, PolicyEvaluationRecord]
+    funding: Mapping[str, str]
+    holdback_closures: frozenset[str]
+
+
+def holdback_closures(
+    holdbacks: tuple[tuple[str, str], ...], authored: AuthoredOutput, committed: set[str]
+) -> frozenset[str]:
+    """The earlier holdbacks, by decision ID, that a review's committed calls answer.
+
+    A committed call on the ticker answers one, an order or not, a purchase's recorded policy
+    rejection and the watchlist entry a held-back purchase becomes included. Only when the
+    review authored no call on the ticker at all does a researched verdict that isn't a purchase
+    answer it: a call that was set aside answers nothing and closes that route as well.
+    """
+    drafted = {decision.ticker for decision in authored.decisions}
+    verdicts = {
+        candidate.ticker
+        for candidate in authored.candidates_considered
+        if candidate.outcome not in {Decision.BUY, Decision.ADD} and candidate.ticker not in drafted
+    }
+    return frozenset(
+        decision_id for decision_id, ticker in holdbacks if ticker in committed | verdicts
+    )
+
+
 def _review_gap(review: AuthoredThesisReview) -> str | None:
     if not review.summary:
         return "its review needs a summary"
@@ -2350,6 +2394,7 @@ def execute_attempt(
         # Every authorization after Bind runs on the bound account.
         account = reviewed
         bound = captured
+        holdbacks: tuple[tuple[str, str], ...] = ()
         with immediate(conn):
             validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
             if captured is not None:
@@ -2370,6 +2415,42 @@ def execute_attempt(
                 ):
                     raise ValueError("snapshot_stale")
                 account = bound.snapshot
+            holdbacks = (
+                bound.holdbacks
+                if bound is not None
+                else tuple(
+                    conn.execute(
+                        "SELECT decision_id, ticker FROM held_back_buys WHERE account_id=? "
+                        "AND decided_at IS NULL AND julianday(held_at) < julianday(?) "
+                        "ORDER BY decision_id",
+                        (run.account_id, run.prepared_at.isoformat()),
+                    ).fetchall()
+                )
+            )
+
+            def gaps_beside(output: AuthoredOutput) -> dict[str, str]:
+                """The gaps that hold purchases back beside this set of calls, with an earlier
+                holdback open unless the calls it would commit answer it."""
+                gaps = _review_shortfall(
+                    conn, judged, output, activity, required, trading_open, clock, crisis, bound
+                )[1]
+                gaps.pop(HOLDBACK_GAP, None)
+                closed = holdback_closures(
+                    holdbacks,
+                    result,
+                    {item.ticker for item in output.decisions}
+                    | {item.ticker for item in result.decisions if item.decision_id in rejected},
+                )
+                left = sorted(
+                    {ticker for decision_id, ticker in holdbacks if decision_id not in closed}
+                )
+                if left:
+                    gaps[HOLDBACK_GAP] = (
+                        ", ".join(left) + " was held back in an earlier review and this one "
+                        "commits no call that decides it"
+                    )
+                return gaps
+
             # Converge: each rehearsal can only take purchases out of order eligibility. A
             # rejected one keeps its rejection and never comes back, however the rest change.
             actionable = sum(item.decision in _PRICED_ACTIONS for item in result.decisions)
@@ -2405,9 +2486,7 @@ def execute_attempt(
                         changed = True
                 if changed:
                     continue
-                gaps_now = _review_shortfall(
-                    conn, judged, output, activity, required, trading_open, clock, crisis, bound
-                )[1]
+                gaps_now = gaps_beside(output)
                 pending = [
                     item.decision_id for item in output.decisions if item.decision in increasing
                 ]
@@ -2419,6 +2498,24 @@ def execute_attempt(
             else:
                 raise ValueError("authorization did not converge")
             final = assemble()
+            settled = SettledReview(
+                final=final,
+                outcomes=rehearsed,
+                excluded={**set_aside, **held_back}
+                | {decision_id: "policy_rejected" for decision_id in rejected},
+                rejected=rejected,
+                funding={
+                    buy: sale.decision_id
+                    for buy, sale in funding.items()
+                    if rehearsed.get(buy, ("", (), False, None))[2]
+                },
+                holdback_closures=holdback_closures(
+                    holdbacks,
+                    result,
+                    {item.ticker for item in final.decisions}
+                    | {item.ticker for item in result.decisions if item.decision_id in rejected},
+                ),
+            )
             # Authorize, from the final set alone: every obligation answered by an approved
             # call, no excluded call back in, no purchase beside a gap, and every purchase
             # funded.
@@ -2433,9 +2530,10 @@ def execute_attempt(
                     "decisions": [item for item in final.decisions if item.decision_id in approved]
                 }
             )
-            owed, gaps_left = _review_shortfall(
+            owed = _review_shortfall(
                 conn, judged, answered, activity, required, trading_open, clock, crisis, bound
-            )
+            )[0]
+            gaps_left = gaps_beside(settled.final)
             if owed is not None:
                 raise RunnerFailure("insufficient_research")
             ordered = {item for item, (_, _, intent, _) in rehearsed.items() if intent}
@@ -2606,22 +2704,18 @@ def execute_attempt(
             ]
             # A review short of a page per review saves none; a range change that can't stand
             # keeps the statement it would have replaced, with that statement's publication.
-            enough_opens = activity.get("opens", 0) >= len(result.thesis_reviews)
-            unsupported_changes = (
-                unsupported_ranges(conn, judged, result, reviewed) if reviewed is not None else {}
-            )
             standing_reviews: list[AuthoredThesisReview] = []
             for draft_review in result.thesis_reviews:
-                if run.mode == "live" and (
-                    not enough_opens
-                    or current_episodes is None
-                    or current_episodes.get(draft_review.ticker) != draft_review.episode_id
-                    or _review_gap(draft_review)
-                ):
+                outcome = (
+                    normalized.outcomes.get(draft_review.episode_id)
+                    if normalized is not None
+                    else "replacement"
+                )
+                if outcome not in {"replacement", "restored"}:
                     continue
-                unsupported = unsupported_changes.get(draft_review.episode_id)
-                if unsupported:
-                    stated = unsupported[0]
+                if outcome == "restored" and bound is not None:
+                    stated = bound.stated[draft_review.episode_id]
+                    assert stated is not None
                     draft_review = draft_review.model_copy(
                         update={
                             **{field: stated[field] for field in STATEMENT_FIELDS},
@@ -2647,27 +2741,14 @@ def execute_attempt(
             ]
             if len(summary) > 4000:
                 raise ValueError("invalid public completion metadata")
-            # A kept call answers an earlier holdback, and so does a researched verdict that
-            # isn't a purchase; a purchase claimed with no record answers nothing.
-            answered_tickers = set(kept) | {
-                candidate.ticker
-                for candidate in result.candidates_considered
-                if candidate.outcome not in increasing and candidate.ticker not in authored_calls
-            }
             result = final.model_copy(
                 update={"public_summary": summary, "candidates_considered": candidates}
             )
             conn.executemany(
-                "UPDATE held_back_buys SET decided_at=? WHERE account_id=? AND ticker=? "
-                "AND decided_at IS NULL AND julianday(held_at) < julianday(?)",
+                "UPDATE held_back_buys SET decided_at=? WHERE decision_id=? AND decided_at IS NULL",
                 [
-                    (
-                        clock().isoformat(),
-                        run.account_id,
-                        ticker,
-                        run.prepared_at.isoformat(),
-                    )
-                    for ticker in sorted(answered_tickers)
+                    (clock().isoformat(), decision_id)
+                    for decision_id in sorted(settled.holdback_closures)
                 ],
             )
             conn.execute(
