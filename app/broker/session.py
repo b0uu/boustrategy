@@ -207,6 +207,9 @@ def run_broker_session[T: BaseModel](
             raise BrokerSessionFailure("session_launch_failed") from error
         _write_log(log_path, completed.stdout, completed.stderr, f"exit {completed.returncode}")
         if completed.returncode != 0:
+            output = (completed.stdout or b"") + (completed.stderr or b"")
+            if b"usage limit" in output.lower():
+                raise BrokerSessionFailure("session_usage_limit")
             raise BrokerSessionFailure(f"session_exit_{completed.returncode}")
         if not last_message.is_file():
             raise BrokerSessionFailure("session_no_output")
