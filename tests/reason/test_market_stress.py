@@ -3319,7 +3319,7 @@ def test_history_added_for_a_closed_episode_doesnt_unbind_the_review(tmp_path: P
 ROUND_2 = pytest.mark.xfail(strict=True, reason="049b round 2")
 
 
-@pytest.mark.parametrize("injected", [pytest.param(True, marks=ROUND_2), False])
+@pytest.mark.parametrize("injected", [True, False])
 def test_a_statement_committed_just_after_capture_samples_its_clock_binds_the_review(
     tmp_path: Path, injected: bool
 ) -> None:
@@ -3400,7 +3400,6 @@ def test_a_statement_committed_just_after_capture_samples_its_clock_binds_the_re
     conn.close()
 
 
-@ROUND_2
 def test_a_statement_another_connection_commits_after_capture_binds_the_review(
     tmp_path: Path,
 ) -> None:
@@ -3546,7 +3545,7 @@ def test_only_a_replacement_that_can_stand_sets_the_floor_a_sale_answers(
     conn.close()
 
 
-@pytest.mark.parametrize("before_refresh", [pytest.param("YELLOW", marks=ROUND_2), "GREEN"])
+@pytest.mark.parametrize("before_refresh", ["YELLOW", "GREEN"])
 def test_a_regime_that_recovers_during_the_first_refresh_restores_the_hunt(
     tmp_path: Path, before_refresh: str
 ) -> None:
@@ -4229,6 +4228,55 @@ def test_an_earlier_sale_answers_a_later_invalidation_only_while_it_is_known_to_
     else:
         assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
         assert new == []
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("earlier", "state", "same_episode"),
+    [
+        ("pending_in_its_own_session", "pending", True),
+        ("open_broker_order_from_an_earlier_session", "open", True),
+        ("sale_of_an_earlier_episode", "pending", False),
+        ("canceled_order", "none", True),
+        ("expired_unsubmitted_intent", "none", True),
+        ("order_of_unknown_state", "none", True),
+    ],
+)
+def test_the_observed_account_records_each_earlier_sale_with_its_episode_and_state(
+    tmp_path: Path, earlier: str, state: str, same_episode: bool
+) -> None:
+    from app.reason.worker import account_facts
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Maintainer decision 9, read where authorization reads it: the same earlier NVDA sales as
+    # the matrix above, observed at 17:00.
+    conn = connect(tmp_path / "boustrategy.db")
+    yesterday = WEDNESDAY_MIDDAY - timedelta(days=1)
+    snapshot_at(conn, tmp_path, yesterday - timedelta(hours=1), {"NVDA": (0.1, 200, 230)})
+    if earlier == "sale_of_an_earlier_episode":
+        _sale(conn, "d_sell", "SELL", 0.0, WEDNESDAY_MIDDAY - timedelta(hours=2))
+        snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - timedelta(minutes=90), {})
+    elif earlier == "pending_in_its_own_session":
+        _sale(conn, "d_sell", "SELL", 0.0, WEDNESDAY_MIDDAY - timedelta(hours=1))
+    elif earlier == "open_broker_order_from_an_earlier_session":
+        _sale(conn, "d_sell", "SELL", 0.0, yesterday, broker_status="SUBMITTED")
+    elif earlier == "canceled_order":
+        _sale(conn, "d_sell", "SELL", 0.0, WEDNESDAY_MIDDAY - timedelta(hours=1), "CANCELED")
+    elif earlier == "expired_unsubmitted_intent":
+        _sale(conn, "d_sell", "SELL", 0.0, yesterday)
+    else:
+        _sale(conn, "d_sell", "SELL", 0.0, yesterday, broker_status="REVIEWED")
+    conn.commit()
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    conn.commit()
+
+    facts = account_facts(conn, run, lambda: WEDNESDAY_MIDDAY)
+
+    (sale,) = facts.sales
+    assert (sale.decision_id, sale.state, sale.outright) == ("d_sell", state, True)
+    assert (sale.episode_id == facts.holdings["NVDA"].episode_id) is same_episode
+    assert not conn.in_transaction
     conn.close()
 
 

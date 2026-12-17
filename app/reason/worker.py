@@ -7,10 +7,12 @@ import sqlite3
 import subprocess
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from datetime import time as clock_time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -50,6 +52,7 @@ from app.storage.crisis import crisis_reasons, exposure_check, market_relative_m
 from app.storage.holding_reviews import (
     MIN_INITIAL_POSITION,
     STATEMENT_FIELDS,
+    attached_reviews,
     holdings_due,
     live_holding_episodes,
     reward_to_risk,
@@ -569,66 +572,364 @@ def _latest_snapshot(
     return get_live_portfolio_snapshot(conn, row[0]) if row else None
 
 
-def _authorization_facts(
-    conn: sqlite3.Connection, run: RuntimeRun, snapshot: LivePortfolioSnapshot, now: datetime
-) -> tuple[object, ...]:
-    """Everything a review's authorization rests on besides its own output.
+@dataclass(frozen=True)
+class Holding:
+    ticker: str
+    episode_id: str
+    quantity: str | None
+    market_value: float
+    price: float | None
+    weight: float
+    primary_theme_id: str | None
 
-    Taken before authoring and again under the submission lock: any difference means the review
-    was written against an account, an obligation or a reservation that no longer stands.
-    Obligation-bearing reviews (priced or not), the fills that state a range, open orders and
-    their pairings, short calls, the crisis verdict and the exposure trigger each count.
+
+@dataclass(frozen=True)
+class SaleEvidence:
+    """An earlier sale or trim of the profile, and whether it is known to be able to fill.
+
+    ``pending`` is an intent of this session the executor hasn't reported on; ``open`` one whose
+    latest broker event says it is working, from any session. Anything else, an order of
+    unknown state included, is ``none`` and answers nothing (maintainer decision 9).
     """
-    episodes = live_holding_episodes(
-        conn, run.account_id, snapshot.captured_at, run.execution_profile_id
-    )
-    quantities = {
-        position.ticker: str(position.quantity)
-        for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
-    }
-    session_start = datetime.combine(
-        now.astimezone(NEW_YORK).date(), datetime.min.time(), NEW_YORK
-    ).isoformat()
-    return (
-        sorted(
-            (
-                position.ticker,
-                episodes[position.ticker]["episode_id"],
-                quantities.get(position.ticker),
+
+    intent_id: str
+    decision_id: str
+    side: str
+    ticker: str
+    target: float
+    outright: bool
+    episode_id: str | None
+    created_at: datetime
+    submitted_at: datetime | None
+    state: Literal["pending", "open", "none"]
+    reservation_owner: str | None
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """An open purchase of this session, and the sale its swap pairs it with, if any."""
+
+    decision_id: str
+    ticker: str
+    primary_theme_id: str | None
+    target: float
+    sale_decision_id: str | None
+    sale_ticker: str | None
+    sale_target: float | None
+    full_sale: bool
+
+
+@dataclass(frozen=True)
+class AccountFacts:
+    """Everything a live review's authorization rests on besides its own output.
+
+    Read once within one database snapshot and filtered to one observation instant, so the
+    inventory and the obligations it creates can't disagree. Capture reads it before authoring
+    and Bind again under the write lock; any difference in ``key`` means the review was written
+    against an account, an obligation or a reservation that no longer stands.
+    """
+
+    observed_at: datetime
+    snapshot: LivePortfolioSnapshot
+    holdings: Mapping[str, Holding]
+    statements: Mapping[str, tuple[tuple[object, ...], ...]]
+    stated: Mapping[str, Mapping[str, Any] | None]
+    due: tuple[dict[str, Any], ...]
+    fills: tuple[str, ...]
+    sales: tuple[SaleEvidence, ...]
+    reservations: tuple[Reservation, ...]
+    crisis: bool
+    exposure: Mapping[str, Any]
+    market_moves: Mapping[str, float | None]
+    holdbacks: tuple[tuple[str, str], ...]
+    short_calls: tuple[tuple[object, ...], ...]
+
+    def key(self) -> tuple[object, ...]:
+        """The facts with raw prices, values and weights left out: what must not change."""
+        return (
+            sorted(
+                (holding.ticker, holding.episode_id, holding.quantity, holding.primary_theme_id)
+                for holding in self.holdings.values()
+            ),
+            sorted(self.statements.items()),
+            sorted(
+                (
+                    episode,
+                    None
+                    if stated is None
+                    else tuple(
+                        stated[field]
+                        for field in (*STATEMENT_FIELDS, "set_at", "approved_for_publication")
+                    ),
+                )
+                for episode, stated in self.stated.items()
+            ),
+            self.fills,
+            self.sales,
+            self.reservations,
+            self.crisis,
+            bool(self.exposure["over_exposed"]),
+            self.holdbacks,
+            self.short_calls,
+        )
+
+
+def _session_open(moment: datetime) -> datetime:
+    return datetime.combine(moment.astimezone(NEW_YORK).date(), clock_time(9, 30), NEW_YORK)
+
+
+def account_facts(
+    conn: sqlite3.Connection, run: RuntimeRun, clock: Callable[[], datetime]
+) -> AccountFacts:
+    """Observe the live account once: the first read fixes the database snapshot, and only then
+    is the clock sampled, so every source is read in one snapshot as of one instant.
+
+    Bind calls it inside its own write transaction; anywhere else it reads in a deferred one of
+    its own.
+    """
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN")
+    try:
+        conn.execute("SELECT COUNT(*) FROM live_portfolio_snapshots").fetchone()
+        observed_at = clock()
+        snapshot = _latest_snapshot(conn, run, observed_at)
+        if snapshot is None:
+            raise RunnerFailure("snapshot_stale")
+        profile = run.execution_profile_id
+        episodes = live_holding_episodes(conn, run.account_id, snapshot.captured_at, profile)
+        reported = {
+            position.ticker: position
+            for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
+        }
+        holdings = {
+            position.ticker: Holding(
+                ticker=position.ticker,
+                episode_id=episodes[position.ticker]["episode_id"],
+                quantity=str(reported[position.ticker].quantity)
+                if position.ticker in reported
+                else None,
+                market_value=position.market_value,
+                price=float(price)
+                if position.ticker in reported
+                and (price := reported[position.ticker].price) is not None
+                else None,
+                weight=position.market_value / snapshot.account_equity,
+                primary_theme_id=position.primary_theme_id,
             )
             for position in snapshot.positions
             if position.market_value > 0
-        ),
-        # Only reviews of the episodes now held can bind it; history of a closed one can't.
-        [
-            row[0]
-            for row in conn.execute(
-                "SELECT review_id, episode_id FROM thesis_reviews WHERE mode='live' "
-                "AND account_id=? ORDER BY review_id",
-                (run.account_id,),
+        }
+        statements = {
+            holding.episode_id: tuple(
+                (
+                    review["review_id"],
+                    review["state"],
+                    review["reviewed_at"],
+                    review.get("realization_price_low"),
+                    review.get("realization_price_high"),
+                    review.get("invalidation_price"),
+                    bool(review.get("approved_for_publication")),
+                )
+                for review in attached_reviews(
+                    conn,
+                    run.account_id,
+                    profile,
+                    holding.ticker,
+                    holding.episode_id,
+                    observed_at,
+                )
             )
-            if row[1] in {episode["episode_id"] for episode in episodes.values()}
-        ],
-        [
-            row[0]
-            for row in conn.execute(
-                "SELECT broker_event_id FROM broker_execution_events WHERE "
-                "execution_profile_id=? AND status IN ('FILLED', 'PARTIALLY_FILLED') "
-                "ORDER BY broker_event_id",
-                (run.execution_profile_id,),
+            for holding in holdings.values()
+        }
+        stated = {
+            holding.episode_id: thesis_prices(
+                conn, run.account_id, profile, holding.ticker, holding.episode_id, observed_at
             )
-        ],
-        conn.execute(
-            "SELECT o.order_intent_id, s.sell_decision_id FROM order_intents o "
-            "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
-            "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? "
-            "AND julianday(o.created_at)>=julianday(?) ORDER BY o.order_intent_id",
-            (run.execution_profile_id, session_start),
-        ).fetchall(),
-        repr(short_watchlist_history(conn, "LIVE", run.execution_profile_id)),
-        bool(crisis_reasons(conn, snapshot, now)),
-        exposure_check(conn, snapshot, run.prepared_at)["over_exposed"],
-    )
+            for holding in holdings.values()
+        }
+        crisis = bool(crisis_reasons(conn, snapshot, observed_at))
+        session_open = _session_open(observed_at)
+        sales = []
+        for (
+            intent_id,
+            decision_id,
+            side,
+            ticker,
+            target,
+            created_at,
+            submitted_at,
+            latest,
+            owner,
+        ) in conn.execute(
+            "SELECT o.order_intent_id, o.decision_id, d.decision, o.ticker, "
+            "json_extract(d.record_json, '$.final_target_weight'), o.created_at, "
+            "r.submitted_at, (SELECT e.status FROM broker_execution_events e "
+            "WHERE e.order_intent_id=o.order_intent_id AND julianday(e.occurred_at)<=julianday(?) "
+            "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1), "
+            "(SELECT s.buy_decision_id FROM swap_pairs s WHERE s.sell_decision_id=o.decision_id) "
+            "FROM order_intents o JOIN decision_records d ON d.decision_id=o.decision_id "
+            "LEFT JOIN broker_execution_records r ON r.order_intent_id=o.order_intent_id "
+            "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='SELL' "
+            "AND julianday(o.created_at)<=julianday(?) ORDER BY o.order_intent_id",
+            (observed_at.isoformat(), profile, observed_at.isoformat()),
+        ):
+            created = datetime.fromisoformat(created_at)
+            holding = holdings.get(ticker)
+            opened = datetime.fromisoformat(episodes[ticker]["opened_at"]) if holding else None
+            sales.append(
+                SaleEvidence(
+                    intent_id=intent_id,
+                    decision_id=decision_id,
+                    side=side,
+                    ticker=ticker,
+                    target=target,
+                    outright=side == "SELL" and target == 0,
+                    episode_id=holding.episode_id
+                    if holding is not None and opened is not None and created >= opened
+                    else None,
+                    created_at=created,
+                    submitted_at=datetime.fromisoformat(submitted_at) if submitted_at else None,
+                    state="open"
+                    if latest in {"SUBMITTED", "PARTIALLY_FILLED"}
+                    else "pending"
+                    if submitted_at is None and latest is None and created >= session_open
+                    else "none",
+                    reservation_owner=owner,
+                )
+            )
+        session_start = datetime.combine(
+            observed_at.astimezone(NEW_YORK).date(), clock_time.min, NEW_YORK
+        )
+        # A purchase reserves its cash, slot and theme weight until it fails, is canceled, or
+        # has filled into the snapshot.
+        reservations = tuple(
+            Reservation(
+                decision_id=decision_id,
+                ticker=ticker,
+                primary_theme_id=theme,
+                target=target,
+                sale_decision_id=sale_id,
+                sale_ticker=sale_ticker,
+                sale_target=sale_target,
+                full_sale=sale_decision == "SELL" and sale_target == 0 and sale_order is not None,
+            )
+            for (
+                decision_id,
+                ticker,
+                theme,
+                target,
+                sale_id,
+                sale_ticker,
+                sale_decision,
+                sale_target,
+                sale_order,
+            ) in conn.execute(
+                "SELECT o.decision_id, o.ticker, "
+                "json_extract(d.record_json, '$.primary_theme_id'), "
+                "json_extract(d.record_json, '$.final_target_weight'), s.sell_decision_id, "
+                "sd.ticker, sd.decision, json_extract(sd.record_json, '$.final_target_weight'), "
+                "(SELECT so.order_intent_id FROM order_intents so "
+                "WHERE so.decision_id=s.sell_decision_id) "
+                "FROM order_intents o JOIN decision_records d ON d.decision_id=o.decision_id "
+                "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
+                "LEFT JOIN decision_records sd ON sd.decision_id=s.sell_decision_id "
+                "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='BUY' "
+                "AND julianday(o.created_at)>=julianday(?) "
+                "AND julianday(o.created_at)<=julianday(?) AND NOT EXISTS ("
+                "SELECT 1 FROM broker_execution_events e "
+                "WHERE e.order_intent_id=o.order_intent_id "
+                "AND (e.status IN ('FAILED', 'CANCELED') "
+                "AND julianday(e.occurred_at)<=julianday(?) "
+                "OR e.status='FILLED' AND julianday(e.occurred_at)<=julianday(?))) "
+                "ORDER BY o.decision_id",
+                (
+                    profile,
+                    session_start.isoformat(),
+                    observed_at.isoformat(),
+                    observed_at.isoformat(),
+                    snapshot.captured_at.isoformat(),
+                ),
+            )
+        )
+        on_date = observed_at.astimezone(NEW_YORK).date()
+        short_calls = []
+        for call in short_watchlist_history(conn, "LIVE", profile):
+            if call.removed_at is not None:
+                continue
+            bars = get_daily_prices(conn, call.ticker, end=on_date)
+            short_calls.append(
+                (
+                    call.ticker,
+                    repr(call.declarations),
+                    tuple(
+                        short_removal_status(
+                            call,
+                            bars[-1].close if bars else None,
+                            on_date,
+                            close_date=bars[-1].bar_date if bars else None,
+                        )
+                    ),
+                )
+            )
+        return AccountFacts(
+            observed_at=observed_at,
+            snapshot=snapshot,
+            holdings=holdings,
+            statements=statements,
+            stated=stated,
+            due=tuple(holdings_due(conn, snapshot, observed_at, crisis=crisis)),
+            fills=tuple(
+                row[0]
+                for row in conn.execute(
+                    "SELECT broker_event_id FROM broker_execution_events WHERE "
+                    "execution_profile_id=? AND status IN ('FILLED', 'PARTIALLY_FILLED') "
+                    "AND julianday(occurred_at)<=julianday(?) ORDER BY broker_event_id",
+                    (profile, observed_at.isoformat()),
+                )
+            ),
+            sales=tuple(sales),
+            reservations=reservations,
+            crisis=crisis,
+            exposure=exposure_check(conn, snapshot, observed_at),
+            market_moves={
+                ticker: market_relative_move(conn, snapshot, ticker, observed_at)[
+                    "excess_move_percent"
+                ]
+                for ticker in holdings
+            },
+            holdbacks=tuple(
+                conn.execute(
+                    "SELECT decision_id, ticker FROM held_back_buys WHERE account_id=? "
+                    "AND decided_at IS NULL AND julianday(held_at)<=julianday(?) "
+                    "ORDER BY decision_id",
+                    (run.account_id, observed_at.isoformat()),
+                ).fetchall()
+            ),
+            short_calls=tuple(short_calls),
+        )
+    finally:
+        if own_transaction:
+            conn.rollback()
+
+
+def requirements(
+    configured_minimum: int,
+    configured_timeout: float,
+    slot: str,
+    facts: AccountFacts,
+    stale_fallback: bool,
+) -> tuple[int, float, bool]:
+    """The hunt minimum, the authoring time budget and crisis mode a live review answers to.
+
+    Both start from the configured values and are judged once, on the refreshed account: a
+    regime that recovered during the refresh restores the hunt and the ordinary budget. A
+    review left on a stale account is there only because crisis mode let it sell.
+    """
+    crisis = stale_fallback or facts.crisis
+    minimum = 0 if crisis or slot not in HUNT_SLOTS else configured_minimum
+    timeout = max(configured_timeout, CRISIS_TIMEOUT_SECONDS) if crisis else configured_timeout
+    return minimum, timeout, crisis
 
 
 def _review_gap(review: AuthoredThesisReview) -> str | None:
@@ -726,6 +1027,7 @@ def unreviewed_holdings(
     crisis: bool = False,
     snapshot: LivePortfolioSnapshot | None = None,
     mandatory_only: bool = False,
+    due: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Say which holdings this review left unanswered, if any.
 
@@ -757,7 +1059,8 @@ def unreviewed_holdings(
         for review in result.thesis_reviews
         if review.episode_id not in open_episodes
     ]
-    due = holdings_due(conn, snapshot, run.prepared_at, crisis=crisis)
+    if due is None:
+        due = holdings_due(conn, snapshot, run.prepared_at, crisis=crisis)
     for holding in due:
         review = reviews.get(holding["episode_id"])
         label = (
@@ -1241,7 +1544,7 @@ def _review_shortfall(
     trading_open: bool,
     clock: Callable[[], datetime],
     crisis: bool = False,
-    snapshot: LivePortfolioSnapshot | None = None,
+    facts: AccountFacts | None = None,
 ) -> tuple[str | None, dict[str, str]]:
     """What the trusted worker demands of a review, as (required, holdings gaps).
 
@@ -1251,6 +1554,8 @@ def _review_shortfall(
     the dashboard gives for it: a review with one is still accepted, without its new buys.
     Reviews short of a page each can't move a range, so the stated one decides every breach.
     """
+    snapshot = facts.snapshot if facts is not None else None
+    due = list(facts.due) if facts is not None else None
     held = frozenset(
         [position.ticker for position in (snapshot or _starting_snapshot(conn, run)).positions]
         if run.mode == "live"
@@ -1294,6 +1599,7 @@ def _review_shortfall(
             crisis=crisis,
             snapshot=snapshot,
             mandatory_only=True,
+            due=due,
         ),
         f"the invalidation of {', '.join(sorted(unsaved_invalidations))} can't be saved without "
         "a complete review and a page opened for each review, and while the market is closed "
@@ -1306,7 +1612,13 @@ def _review_shortfall(
             result, activity, required
         ),
         "it left a holding's review unanswered": unreviewed_holdings(
-            conn, run, standing, trading_open=trading_open, crisis=crisis, snapshot=snapshot
+            conn,
+            run,
+            standing,
+            trading_open=trading_open,
+            crisis=crisis,
+            snapshot=snapshot,
+            due=due,
         ),
         "it left a challenger to a holding unanswered": unanswered_challengers(
             conn, run, result, trading_open=trading_open, crisis=crisis, snapshot=snapshot
@@ -1379,15 +1691,11 @@ def execute_attempt(
     # attempt failed: the model it reports is the one the attempt is attributed to.
     answer_log = log_root / attempt.attempt_id
     try:
+        # Before the refresh, crisis mode only decides whether a review whose refresh fails may
+        # still sell on the last snapshot; the review answers to the refreshed account.
         crisis = run.mode == "live" and bool(
             crisis_reasons(conn, _starting_snapshot(conn, run), clock())
         )
-        if run.mode == "live" and (crisis or run.slot not in HUNT_SLOTS):
-            required = 0
-        if crisis:
-            timeout_seconds = max(timeout_seconds, CRISIS_TIMEOUT_SECONDS)
-        # In crisis mode a failed account refresh doesn't stop the review from selling: it runs
-        # on a snapshot up to 30 minutes old, and only its sales are submitted.
         stale_fallback = False
 
         def keep_alive() -> object:
@@ -1417,39 +1725,24 @@ def execute_attempt(
             if run.mode == "live"
             else None
         )
-        # The review is judged on the account as it stands once refreshed, and only a holding's
-        # current episode, under its own ticker, can be reviewed or challenged.
-        reviewed = (
-            (_latest_snapshot(conn, run, clock()) or _starting_snapshot(conn, run))
-            if run.mode == "live"
-            else None
-        )
+        # Capture: the review is judged on the account as observed once refreshed, and only a
+        # holding's current episode, under its own ticker, can be reviewed or challenged.
+        captured = account_facts(conn, run, clock) if run.mode == "live" else None
+        reviewed = captured.snapshot if captured is not None else None
         current_episodes = (
-            {
-                ticker: episode["episode_id"]
-                for ticker, episode in live_holding_episodes(
-                    conn, run.account_id, reviewed.captured_at, run.execution_profile_id
-                ).items()
-            }
-            if reviewed is not None
+            {ticker: holding.episode_id for ticker, holding in captured.holdings.items()}
+            if captured is not None
             else None
         )
-        captured_at = clock()
-        captured = (
-            _authorization_facts(conn, run, reviewed, captured_at) if reviewed is not None else None
-        )
-        # Capture: everything recorded up to this moment binds the review, statements after
-        # preparation included, and the crisis verdict is the refreshed account's.
         judged = (
-            run.model_copy(update={"prepared_at": max(run.prepared_at, captured_at)})
-            if reviewed is not None
+            run.model_copy(update={"prepared_at": captured.observed_at})
+            if captured is not None
             else run
         )
-        if reviewed is not None and not stale_fallback:
-            crisis = bool(crisis_reasons(conn, reviewed, captured_at))
-            if crisis:
-                required = 0
-                timeout_seconds = max(timeout_seconds, CRISIS_TIMEOUT_SECONDS)
+        if captured is not None:
+            required, timeout_seconds, crisis = requirements(
+                required, timeout_seconds, run.slot, captured, stale_fallback
+            )
         path = Path(run.intake_path)
         if not path.is_file():
             raise RunnerFailure("intake_missing")
@@ -1538,7 +1831,7 @@ def execute_attempt(
         result = author(prompt, attempt_log, timeout_seconds)
         activity = research_activity(attempt_log)
         shortfall, gaps = _review_shortfall(
-            conn, judged, result, activity, required, trading_open, clock, crisis, reviewed
+            conn, judged, result, activity, required, trading_open, clock, crisis, captured
         )
         passes: list[dict[str, Any]] = [
             {"activity": activity, "shortfall": shortfall, "review_gap": "; ".join(gaps.values())}
@@ -1572,7 +1865,7 @@ def execute_attempt(
             # The retry amends the first answer, so pages either session opened count toward it.
             activity = {key: activity[key] + retry_activity[key] for key in activity}
             shortfall, gaps = _review_shortfall(
-                conn, judged, result, activity, required, trading_open, clock, crisis, reviewed
+                conn, judged, result, activity, required, trading_open, clock, crisis, captured
             )
             passes.append(
                 {
@@ -1595,7 +1888,7 @@ def execute_attempt(
         due_reasons: dict[str, list[str]] = {}
         triaged: list[AuthoredXTriage] = []
         if reviewed is not None:
-            due = holdings_due(conn, reviewed, judged.prepared_at, crisis=crisis)
+            due = list(captured.due) if captured is not None else []
             listed = {
                 (headline["post_id"], holding["ticker"])
                 for holding in due
@@ -1698,7 +1991,7 @@ def execute_attempt(
             and named.count(swaps[decision.ticker]) == 1
         }
 
-        def exits_required(account: LivePortfolioSnapshot | None) -> frozenset[str]:
+        def exits_required(account: AccountFacts | None) -> frozenset[str]:
             """The sales the review couldn't stand without, judged on this account."""
             return frozenset(
                 ticker
@@ -1719,7 +2012,7 @@ def execute_attempt(
                 is not None
             )
 
-        def funding_feasibility(account: LivePortfolioSnapshot) -> tuple[bool, ...]:
+        def funding_feasibility(facts: AccountFacts) -> tuple[bool, ...]:
             """Whether each purchase, with its own sale, and all of them together fit the cash."""
             purchases = [item for item in result.decisions if item.decision in increasing]
             return tuple(
@@ -1735,14 +2028,14 @@ def execute_attempt(
                             ]
                         }
                     ),
-                    snapshot=account,
+                    snapshot=facts.snapshot,
                 )
                 is None
                 for purchase in purchases
-            ) + (unfunded_purchases(conn, judged, result, snapshot=account) is None,)
+            ) + (unfunded_purchases(conn, judged, result, snapshot=facts.snapshot) is None,)
 
-        required_exits = exits_required(reviewed)
-        feasible = funding_feasibility(reviewed) if reviewed is not None else ()
+        required_exits = exits_required(captured)
+        feasible = funding_feasibility(captured) if captured is not None else ()
         funding_sales = {
             sales[incumbent].decision_id for _, incumbent in authored_swaps if incumbent in sales
         }
@@ -1921,14 +2214,14 @@ def execute_attempt(
         # decides in a new namespace, so it could place the same trade again.
         # Every authorization after Bind runs on the bound account.
         account = reviewed
+        bound = captured
         with immediate(conn):
             validate_fence(conn, attempt.attempt_id, attempt.fence, clock())
             if captured is not None:
                 # Bind: the review stands only on the account, obligations and reservations it
                 # was written against, and on the same verdicts and funding judged afresh.
-                now = clock()
-                bound = _latest_snapshot(conn, run, now)
-                if bound is None or _authorization_facts(conn, run, bound, now) != captured:
+                bound = account_facts(conn, run, clock)
+                if bound.key() != captured.key():
                     raise ValueError("snapshot_stale")
                 bound_shortfall, bound_gaps = _review_shortfall(
                     conn, judged, authored, activity, required, trading_open, clock, crisis, bound
@@ -1940,7 +2233,7 @@ def execute_attempt(
                     or funding_feasibility(bound) != feasible
                 ):
                     raise ValueError("snapshot_stale")
-                account = bound
+                account = bound.snapshot
             # Converge: each rehearsal can only take purchases out of order eligibility. A
             # rejected one keeps its rejection and never comes back, however the rest change.
             actionable = sum(item.decision in _PRICED_ACTIONS for item in result.decisions)
@@ -1977,7 +2270,7 @@ def execute_attempt(
                 if changed:
                     continue
                 gaps_now = _review_shortfall(
-                    conn, judged, output, activity, required, trading_open, clock, crisis, account
+                    conn, judged, output, activity, required, trading_open, clock, crisis, bound
                 )[1]
                 pending = [
                     item.decision_id for item in output.decisions if item.decision in increasing
@@ -2005,7 +2298,7 @@ def execute_attempt(
                 }
             )
             owed, gaps_left = _review_shortfall(
-                conn, judged, answered, activity, required, trading_open, clock, crisis, account
+                conn, judged, answered, activity, required, trading_open, clock, crisis, bound
             )
             if owed is not None:
                 raise RunnerFailure("insufficient_research")
