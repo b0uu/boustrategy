@@ -712,3 +712,25 @@ def test_a_triage_row_marks_its_runs_activity_changed(tmp_path: Path) -> None:
         ("runtime", "run-1")
     ]
     conn.close()
+
+
+def test_initializing_a_current_public_store_writes_nothing_while_a_reader_holds_it(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "public.db"
+    initialize(path).close()
+    reader = sqlite3.connect(path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT revision FROM publication_meta").fetchone()
+    version = reader.execute("PRAGMA data_version").fetchone()
+
+    conn = initialize(path)
+    conn.close()
+
+    assert reader.execute("PRAGMA data_version").fetchone() == version
+    reader.rollback()
+    reader.close()
+    fresh = initialize(tmp_path / "fresh.db")
+    tables = {row[0] for row in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    fresh.close()
+    assert {"publication_meta", "public_decisions", "public_policy", "public_short_calls"} <= tables

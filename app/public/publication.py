@@ -48,6 +48,8 @@ _PUBLIC_LIFECYCLE = {
 }
 _PUBLIC_SOURCE_TYPES = {"SEC", "COMPANY_IR", "NEWS", "X", "PRICE_DATA", "MACRO", "ETF_ISSUER"}
 
+# Bump whenever the public schema below or its migrations in initialize() change.
+_SCHEMA_VERSION = 1
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS publication_meta (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -112,8 +114,12 @@ CREATE TABLE IF NOT EXISTS public_portfolios (
 def initialize(path: str | Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    # The publisher opens the store every few seconds while the health check reads it, so a
+    # current store is opened without writing.
+    conn = sqlite3.connect(path, timeout=30)
     try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+            return conn
         conn.executescript(_SCHEMA)
         conn.executescript(activity._SCHEMA)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(public_decisions)")}
@@ -130,6 +136,7 @@ def initialize(path: str | Path) -> sqlite3.Connection:
             "CREATE TABLE IF NOT EXISTS public_short_calls "
             "(portfolio_id TEXT PRIMARY KEY, content TEXT NOT NULL)"
         )
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         conn.commit()
     except BaseException:
         conn.close()
