@@ -374,7 +374,7 @@ def test_operator_view_counts_linked_decisions_after_successful_retry(tmp_path: 
     from app.schemas.runtime import AuthoredOutput
     from app.storage.records import save_live_portfolio_snapshot
     from app.storage.runtime import save_run
-    from tests.fixtures.decision_records import valid_decision_record_data
+    from tests.fixtures.decision_records import watchlist_decision_record_data
     from tests.reason.test_live_submit import _profile
     from tests.reason.test_runtime import NOW as RUNTIME_NOW
     from tests.reason.test_runtime import live_run
@@ -389,9 +389,11 @@ def test_operator_view_counts_linked_decisions_after_successful_retry(tmp_path: 
     def blocked_author(prompt: str, **kwargs: Any) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "one"}
         )
-        conflict = record.model_copy(update={"public_summary": "Conflicting immutable record"})
+        conflict = record.model_copy(
+            update={"decision_id": "elsewhere_one", "public_summary": "Outside its namespace"}
+        )
         return AuthoredOutput(decisions=[record, conflict], public_summary="Two outputs.")
 
     first = execute_attempt(
@@ -421,7 +423,7 @@ def test_operator_view_counts_linked_decisions_after_successful_retry(tmp_path: 
     def retry_author(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "retry"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "retry"}
         )
         return AuthoredOutput(decisions=[record], public_summary="Fresh snapshot review.")
 

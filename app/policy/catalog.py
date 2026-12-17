@@ -52,6 +52,9 @@ RULE_LABELS = {
     "no_upside_to_realization": (
         "A BUY or ADD needs upside left before its thesis is fully priced in."
     ),
+    "emergent_theme_not_vetted": (
+        "An emergent theme hasn't been vetted, so it can't carry a BUY or ADD."
+    ),
 }
 
 
@@ -195,6 +198,14 @@ RULES = {
             True,
             "eq",
             "boolean",
+            "decision",
+        ),
+        (
+            "emergent_theme_not_vetted",
+            "Unvetted theme tags",
+            0,
+            "eq",
+            "count",
             "decision",
         ),
     )

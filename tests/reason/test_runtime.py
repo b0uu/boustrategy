@@ -3,6 +3,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,7 +24,11 @@ from app.storage.runtime import (
     save_run,
 )
 from app.storage.schedules import observe, planned_preview, preview, record_due, save_schedule
-from tests.fixtures.decision_records import valid_decision_record_data
+from tests.fixtures.decision_records import (
+    submittable_decision_record_data,
+    valid_decision_record_data,
+    watchlist_decision_record_data,
+)
 
 NOW = datetime(2026, 6, 10, 21, 45, tzinfo=UTC)
 
@@ -80,9 +85,15 @@ def test_a_failure_mid_submission_rolls_back_the_whole_review_and_a_retry_starts
     def first_runner(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         first = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**submittable_decision_record_data(), "decision_id": namespace + "one"}
         )
-        second = first.model_copy(update={"public_summary": "Conflicting immutable record"})
+        second = first.model_copy(
+            update={
+                "ticker": "AMD",
+                "decision_id": "elsewhere_two",
+                "public_summary": "Outside its namespace",
+            }
+        )
         return AuthoredOutput(decisions=[first, second], public_summary="Two candidates reviewed.")
 
     failed = execute_attempt(
@@ -105,7 +116,7 @@ def test_a_failure_mid_submission_rolls_back_the_whole_review_and_a_retry_starts
     def second_runner(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "two"}
+            {**submittable_decision_record_data(), "decision_id": namespace + "two"}
         )
         return AuthoredOutput(decisions=[record], public_summary="One new candidate reviewed.")
 
@@ -509,14 +520,16 @@ def test_live_attempt_rechecks_snapshot_after_authoring_and_preserves_failed_ret
         nonlocal current
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "one"}
         )
         if failure == "stale":
             for _ in range(12):
                 current += timedelta(seconds=30)
                 kwargs["pulse"]()
             return AuthoredOutput(decisions=[record], public_summary="Candidate reviewed.")
-        conflict = record.model_copy(update={"public_summary": "Conflicting immutable record"})
+        conflict = record.model_copy(
+            update={"decision_id": "elsewhere_one", "public_summary": "Outside its namespace"}
+        )
         return AuthoredOutput(decisions=[record, conflict], public_summary="Two outputs.")
 
     first = execute_attempt(
@@ -547,7 +560,7 @@ def test_live_attempt_rechecks_snapshot_after_authoring_and_preserves_failed_ret
     def retry_author(prompt: str, **kwargs: object) -> AuthoredOutput:
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "retry"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "retry"}
         )
         return AuthoredOutput(decisions=[record], public_summary="Fresh snapshot review.")
 
@@ -623,7 +636,7 @@ def test_live_attempt_refreshes_snapshot_through_collector(tmp_path: Path) -> No
             kwargs["pulse"]()
         namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
         record = InvestmentDecisionRecord.model_validate(
-            {**valid_decision_record_data(), "decision_id": namespace + "one"}
+            {**watchlist_decision_record_data(), "decision_id": namespace + "one"}
         )
         return AuthoredOutput(decisions=[record], public_summary="Collected review.")
 
@@ -1281,4 +1294,111 @@ def test_a_runner_with_a_positional_only_reasoning_effort_authors_and_records_no
 
     assert (attempt.status, attempt.reasoning_effort) == ("no_action", None)
     assert conn.execute("SELECT attempt_id FROM runtime_leases").fetchall() == [(None,)]
+    conn.close()
+
+
+def test_a_policy_outcome_that_differs_from_its_rehearsal_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.policy import decision_policy
+    from app.state import pipeline
+
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+    evaluated: list[str] = []
+
+    def drifting(record: Any, *args: Any, **kwargs: Any) -> decision_policy.PolicyResult:
+        outcome = decision_policy.evaluate_decision_policy(record, *args, **kwargs)
+        evaluated.append(record.decision_id)
+        # Approved when rehearsed, rejected when submitted for real.
+        if evaluated.count(record.decision_id) == 2:
+            return outcome.model_copy(update={"approved": False, "reasons": ["injected"]})
+        return outcome
+
+    monkeypatch.setattr(pipeline, "evaluate_decision_policy", drifting)
+
+    def author(prompt: str, **kwargs: object) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        watch = InvestmentDecisionRecord.model_validate(
+            {**watchlist_decision_record_data(), "decision_id": namespace + "watch"}
+        )
+        return AuthoredOutput(decisions=[watch], public_summary="Watching NVDA.")
+
+    attempt = execute_attempt(
+        conn, run.run_id, "model", log_root=tmp_path / "logs", runner=author, clock=lambda: NOW
+    )
+
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    assert conn.execute("SELECT COUNT(*) FROM decision_records").fetchone() == (0,)
+    conn.close()
+
+
+def test_a_paper_swap_sells_its_holding_beside_its_purchase(tmp_path: Path) -> None:
+    from datetime import date
+
+    from app.paper.broker import settle
+    from app.prices.cache import upsert_daily_prices
+    from app.schemas.runtime import AuthoredChallenger
+    from tests.paper.test_paper import _bar, _intent
+
+    # Round 1 #58: a paper MU position, sold to fund an AMD buy the review swaps it for.
+    conn = connect(tmp_path / "source.db")
+    run = paper_run(conn, tmp_path)
+    _intent(conn, "mu", "BUY", 0.10, date(2026, 6, 8), ticker="MU")
+    upsert_daily_prices(conn, [_bar("MU", date(2026, 6, 8), 50), _bar("MU", date(2026, 6, 9), 50)])
+    settle(conn)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                InvestmentDecisionRecord.model_validate(
+                    {
+                        **submittable_decision_record_data(),
+                        "decision_id": namespace + "amd",
+                        "ticker": "AMD",
+                        "final_target_weight": 0.10,
+                        "proposed_target_weight": 0.10,
+                    }
+                ),
+                InvestmentDecisionRecord.model_validate(
+                    {
+                        **submittable_decision_record_data(),
+                        "decision_id": namespace + "mu",
+                        "ticker": "MU",
+                        "decision": "SELL",
+                        "final_target_weight": 0.0,
+                        "proposed_target_weight": 0.0,
+                    }
+                ),
+            ],
+            challenger_reviews=[
+                AuthoredChallenger(
+                    candidate="AMD",
+                    incumbent="MU",
+                    incumbent_episode_id="paper",
+                    why_weakest="The weakest holding.",
+                    verdict="swap",
+                    reasoning="More upside at today's price.",
+                )
+            ],
+            public_summary="Swapped MU for AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: NOW,
+    )
+
+    assert attempt.status == "completed"
+    assert sorted(
+        row[0]
+        for row in conn.execute(
+            "SELECT ticker FROM order_intents WHERE decision_id LIKE ?", (run.run_id + "%",)
+        )
+    ) == ["AMD", "MU"]
     conn.close()

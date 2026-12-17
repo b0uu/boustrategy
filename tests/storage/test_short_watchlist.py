@@ -1,7 +1,9 @@
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from app.policy.decision_policy import PortfolioContext
 from app.prices.cache import upsert_daily_prices
@@ -297,4 +299,239 @@ def test_report_dates_an_evening_call_by_its_new_york_day() -> None:
     (report,) = short_call_report(conn, "PAPER", None, date(2026, 9, 10))
 
     assert (report["declared_at"], report["days_listed"]) == ("2026-09-01", 9)
+    conn.close()
+
+
+def test_a_renewal_the_worker_sets_aside_does_not_answer_a_due_short_call(tmp_path: Path) -> None:
+    from app.reason.worker import execute_attempt
+
+    conn = connect(tmp_path / "source.db")
+    due_at = datetime(2026, 10, 2, 15, tzinfo=UTC)
+    run = paper_run(conn, tmp_path, session_date=due_at.date(), prepared_at=due_at)
+    process_decision(
+        conn,
+        short_call("s1", "SHORT_WATCHLIST", 1, 120.0),
+        paper_context(conn),
+        received_at=RECEIVED,
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        # A renewal with fresh conditions but no price read from a quote page.
+        renewal = short_call(
+            namespace + "renew",
+            "SHORT_WATCHLIST",
+            2,
+            118.0,
+            created_at=due_at,
+            reference_price=None,
+            reference_price_at=None,
+            short_removal_conditions={
+                "cover_below": 90.0,
+                "stop_above": 150.0,
+                "review_by": "2026-10-20",
+            },
+        )
+        return AuthoredOutput(
+            decisions=[InvestmentDecisionRecord.model_validate(renewal)],
+            public_summary="Renewed the short call.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: due_at,
+    )
+
+    assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+    # The original call is still the only declaration, and still outstanding.
+    (call,) = short_watchlist_history(conn, "PAPER")
+    assert [item.decision_id for item in call.declarations] == ["s1"]
+    assert call.removed_at is None
+    conn.close()
+
+
+def test_a_renewal_policy_rejects_does_not_answer_a_due_short_call(tmp_path: Path) -> None:
+    from app.reason.worker import execute_attempt
+    from tests.fixtures.decision_records import public_story
+
+    conn = connect(tmp_path / "source.db")
+    due_at = datetime(2026, 10, 2, 15, tzinfo=UTC)
+    run = paper_run(conn, tmp_path, session_date=due_at.date(), prepared_at=due_at)
+    process_decision(
+        conn,
+        short_call("s1", "SHORT_WATCHLIST", 1, 120.0),
+        paper_context(conn),
+        received_at=RECEIVED,
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        # Fresh conditions and a full story, but a review date past the 30-day horizon.
+        renewal = short_call(
+            namespace + "renew",
+            "SHORT_WATCHLIST",
+            2,
+            118.0,
+            created_at=due_at,
+            reference_price_at=due_at,
+            public_narrative=public_story(),
+            short_removal_conditions={
+                "cover_below": 90.0,
+                "stop_above": 150.0,
+                "review_by": "2026-12-20",
+            },
+        )
+        return AuthoredOutput(
+            decisions=[InvestmentDecisionRecord.model_validate(renewal)],
+            public_summary="Renewed the short call.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: due_at,
+    )
+
+    assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+    # The original call is still the only declaration, and still outstanding.
+    (call,) = short_watchlist_history(conn, "PAPER")
+    assert [item.decision_id for item in call.declarations] == ["s1"]
+    assert call.removed_at is None
+    conn.close()
+
+
+@pytest.mark.parametrize("regime", ["GREEN", "RED"])
+def test_only_a_removal_policy_approves_answers_a_due_short_call(
+    tmp_path: Path, regime: str
+) -> None:
+    from app.reason.worker import execute_attempt
+    from tests.fixtures.decision_records import public_story
+
+    conn = connect(tmp_path / "source.db")
+    due_at = datetime(2026, 10, 2, 15, tzinfo=UTC)
+    run = paper_run(conn, tmp_path, session_date=due_at.date(), prepared_at=due_at)
+    process_decision(
+        conn,
+        short_call("s1", "SHORT_WATCHLIST", 1, 120.0),
+        paper_context(conn),
+        received_at=RECEIVED,
+    )
+    # The published regime the removal's stated regime is checked against.
+    conn.execute(
+        "INSERT INTO regime_snapshots VALUES "
+        "('2026-10-01', 'GREEN', 'GREEN', 5, '{}', '2026-10-01T21:00:00+00:00')"
+    )
+    conn.commit()
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        # A RED regime state contradicts the published regime, so policy rejects the removal.
+        removal = short_call(
+            namespace + "remove",
+            "SHORT_WATCHLIST_REMOVE",
+            2,
+            118.0,
+            created_at=due_at,
+            reference_price_at=due_at,
+            public_narrative=public_story(),
+            regime_state=regime,
+        )
+        return AuthoredOutput(
+            decisions=[InvestmentDecisionRecord.model_validate(removal)],
+            public_summary="Removed the short call.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: due_at,
+    )
+
+    assert (attempt.status, attempt.reason) == (
+        ("completed", None) if regime == "GREEN" else ("failed", "insufficient_research")
+    )
+    (call,) = short_watchlist_history(conn, "PAPER")
+    assert (call.removed_at is None) == (regime == "RED")
+    conn.close()
+
+
+def test_a_removal_approved_in_rehearsal_and_rejected_at_submission_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from app.reason.worker import execute_attempt
+    from tests.fixtures.decision_records import public_story
+
+    conn = connect(tmp_path / "source.db")
+    due_at = datetime(2026, 10, 2, 15, tzinfo=UTC)
+    run = paper_run(conn, tmp_path, session_date=due_at.date(), prepared_at=due_at)
+    process_decision(
+        conn,
+        short_call("s1", "SHORT_WATCHLIST", 1, 120.0),
+        paper_context(conn),
+        received_at=RECEIVED,
+    )
+    # GREEN through the 1st; a RED observation for the 2nd becomes visible at 15:00:01.
+    conn.executemany(
+        "INSERT INTO regime_snapshots VALUES (?, ?, ?, 5, '{}', ?)",
+        [
+            ("2026-10-01", "GREEN", "GREEN", "2026-10-01T21:00:00+00:00"),
+            ("2026-10-02", "RED", "RED", "2026-10-02T15:00:01+00:00"),
+        ],
+    )
+    conn.commit()
+    now = due_at
+
+    # The clock crosses 15:00:01 right after the rehearsal is rolled back, as Astra reproduced.
+    def advance_after_rehearsal(statement: str) -> None:
+        nonlocal now
+        if statement.upper().startswith("ROLLBACK TO"):
+            now = due_at + timedelta(seconds=2)
+
+    conn.set_trace_callback(advance_after_rehearsal)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        removal = short_call(
+            namespace + "remove",
+            "SHORT_WATCHLIST_REMOVE",
+            2,
+            118.0,
+            created_at=due_at,
+            reference_price_at=due_at,
+            public_narrative=public_story(),
+            regime_state="GREEN",
+        )
+        return AuthoredOutput(
+            decisions=[InvestmentDecisionRecord.model_validate(removal)],
+            public_summary="Removed the short call.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "model",
+        log_root=tmp_path / "logs",
+        runner=author,
+        clock=lambda: now,
+    )
+    conn.set_trace_callback(None)
+
+    assert (attempt.status, attempt.reason) == ("blocked", "submission_blocked")
+    (call,) = short_watchlist_history(conn, "PAPER")
+    assert call.removed_at is None
+    assert conn.execute(
+        "SELECT COUNT(*) FROM decision_records WHERE decision_id != 's1'"
+    ).fetchone() == (0,)
     conn.close()

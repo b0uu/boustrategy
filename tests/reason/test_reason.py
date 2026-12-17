@@ -1004,6 +1004,7 @@ def test_submit_passes_record_ticker_to_portfolio_context(monkeypatch: pytest.Mo
         received_at: datetime,
         input_identity: object,
         commit: bool,
+        recorded_rejection: object,
     ) -> ProcessOutcome:
         captured["portfolio"] = portfolio
         captured["execution_mode"] = execution_mode

@@ -58,7 +58,7 @@ def test_run_filter_retry_detail_and_private_identity_never_leak(tmp_path: Path)
     from app.reason.worker import execute_attempt
     from app.schemas.decision_record import InvestmentDecisionRecord
     from app.schemas.runtime import AuthoredOutput, CandidateConsidered
-    from tests.fixtures.decision_records import valid_decision_record_data
+    from tests.fixtures.decision_records import submittable_decision_record_data
 
     source, public = tmp_path / "source.db", tmp_path / "public.db"
     conn = connect(source)
@@ -70,8 +70,9 @@ def test_run_filter_retry_detail_and_private_identity_never_leak(tmp_path: Path)
             decisions=[
                 InvestmentDecisionRecord.model_validate(
                     {
-                        **valid_decision_record_data(),
+                        **submittable_decision_record_data(),
                         "decision_id": namespace + str(index),
+                        "ticker": ("NVDA", "AMD")[index],
                     }
                 )
                 for index in range(2)

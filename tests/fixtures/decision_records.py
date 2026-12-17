@@ -57,6 +57,46 @@ def valid_decision_record_data() -> dict[str, Any]:
     }
 
 
+def public_story() -> dict[str, Any]:
+    """A complete, approved public narrative that the dashboard would publish in full."""
+    return {
+        "approved_for_publication": True,
+        "company_name": "NVIDIA Corporation",
+        "stages": [
+            {"stage": stage, "summary": f"Public summary of the {stage.replace('_', ' ')}."}
+            for stage in (
+                "initial_thesis",
+                "counter_thesis",
+                "adversarial_refinement",
+                "refined_thesis",
+                "what_is_priced_in",
+            )
+        ],
+        "conviction_rationale": "Filed results confirm the demand the thesis depends on.",
+        "conditions": {"invalidation": ["Next-quarter guidance falls below $100B."]},
+    }
+
+
+def submittable_decision_record_data() -> dict[str, Any]:
+    """The fixture BUY as the trusted worker submits it: priced from a quote page, publicly told."""
+    return {
+        **valid_decision_record_data(),
+        "reference_price": 200.0,
+        "reference_price_at": datetime(2026, 6, 10, 11, 55, tzinfo=UTC),
+        "public_narrative": public_story(),
+    }
+
+
+def watchlist_decision_record_data() -> dict[str, Any]:
+    """The fixture idea put on the watchlist, as a live review after the close records it."""
+    return {
+        **submittable_decision_record_data(),
+        "decision": "WATCHLIST",
+        "proposed_target_weight": 0.0,
+        "final_target_weight": 0.0,
+    }
+
+
 def valid_decision_record() -> InvestmentDecisionRecord:
     return InvestmentDecisionRecord.model_validate(valid_decision_record_data())
 

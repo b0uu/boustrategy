@@ -56,12 +56,16 @@ STATEMENT_FIELDS = (*PRICE_FIELDS, "range_basis")
 
 
 def live_holding_episodes(
-    conn: sqlite3.Connection, account_id: str, as_of: datetime
+    conn: sqlite3.Connection,
+    account_id: str,
+    as_of: datetime,
+    execution_profile_id: str | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Open episodes by ticker.
+    """Open episodes by ticker, of one execution profile or, for presentation, the account.
 
     An episode opens at the first snapshot that holds a ticker after one that didn't. A sale
-    and rebuy between two snapshots reads as one episode.
+    and rebuy between two snapshots reads as one episode. Each profile holds its own book, so
+    another profile's snapshot never opens or closes one of this profile's episodes.
     """
     opened: dict[str, datetime] = {}
     # Every snapshot the account ever took is read here, so only the fields an episode needs are
@@ -70,8 +74,9 @@ def live_holding_episodes(
         "SELECT json_extract(snapshot_json, '$.captured_at'), "
         "json_extract(snapshot_json, '$.positions') FROM live_portfolio_snapshots "
         "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
+        "AND (? IS NULL OR execution_profile_id=?) "
         "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
-        (account_id, as_of.isoformat()),
+        (account_id, execution_profile_id, execution_profile_id, as_of.isoformat()),
     ):
         captured = datetime.fromisoformat(captured_at)
         opened = {
@@ -89,6 +94,62 @@ def live_holding_episodes(
     }
 
 
+def attached_reviews(
+    conn: sqlite3.Connection,
+    account_id: str,
+    execution_profile_id: str,
+    ticker: str,
+    episode_id: str,
+    as_of: datetime,
+) -> list[dict[str, Any]]:
+    """The live thesis reviews that bind this profile's episode of a ticker, newest first.
+
+    Two profiles can open an episode at the same instant and so share its name, which therefore
+    can't say whose a review is. An agent's review binds the profile its run executed for, read
+    from its attempt's run or else its reasoning run and that run's bound snapshot, and only the
+    episode it names; links that disagree bind nothing. An operator's review has no profile: it
+    binds every profile that held the ticker when it was made, whatever episode it was saved
+    under.
+    """
+    opened_at = episode_id.split(":", 3)[3]
+    attached = []
+    for (
+        saved_episode,
+        record_json,
+        attempt_link,
+        attempt_profile,
+        run_link,
+        run_profile,
+    ) in conn.execute(
+        "SELECT t.episode_id, t.record_json, "
+        "json_extract(t.record_json, '$.runtime_attempt_id'), "
+        "(SELECT rr.execution_profile_id FROM runtime_attempts a JOIN runtime_runs rr "
+        "ON rr.run_id=a.run_id WHERE a.attempt_id="
+        "json_extract(t.record_json, '$.runtime_attempt_id')), "
+        "json_extract(t.record_json, '$.reasoning_run_id'), "
+        "(SELECT r.execution_profile_id FROM reasoning_runs r JOIN live_portfolio_snapshots s "
+        "ON s.portfolio_snapshot_id=r.portfolio_snapshot_id WHERE r.reasoning_run_id="
+        "json_extract(t.record_json, '$.reasoning_run_id') "
+        "AND s.execution_profile_id=r.execution_profile_id) "
+        "FROM thesis_reviews t WHERE t.mode='live' AND t.account_id=? "
+        "AND json_extract(t.record_json, '$.ticker')=? "
+        "AND julianday(t.reviewed_at)>=julianday(?) AND julianday(t.reviewed_at)<=julianday(?) "
+        "ORDER BY julianday(t.reviewed_at) DESC",
+        (account_id, ticker, opened_at, as_of.isoformat()),
+    ):
+        record = json.loads(record_json)
+        if record["author"] != "operator":
+            profiles = {
+                profile
+                for link, profile in ((attempt_link, attempt_profile), (run_link, run_profile))
+                if link is not None
+            }
+            if saved_episode != episode_id or profiles != {execution_profile_id}:
+                continue
+        attached.append(record)
+    return attached
+
+
 def thesis_prices(
     conn: sqlite3.Connection,
     account_id: str,
@@ -99,26 +160,25 @@ def thesis_prices(
 ) -> dict[str, Any] | None:
     """A holding's current realization range and invalidation price, and when they were set.
 
-    The latest statement wins: a thesis review of this episode, or a BUY or ADD of the ticker.
-    Whether that statement was approved for publication rides along, so a public page can hold
-    back a withheld range without falling back to an older approved one.
+    The latest statement wins: a thesis review of this episode, or a BUY or ADD of the ticker
+    with a fill recorded by ``as_of``. A partial fill counts: it opened or added to the
+    position all the same. The fill decides the episode: the buy that opened this one filled
+    after the last snapshot before it, which didn't hold the ticker, and no outright sale (a
+    SELL to zero) filled between that fill and the episode's opening. Whether
+    that statement was approved for publication rides along, so a public page can hold back a
+    withheld range without falling back to an older approved one.
     """
+    opened_at = episode_id.split(":", 3)[3]
     statements = [
         (
             datetime.fromisoformat(review["reviewed_at"]),
             review,
             bool(review.get("approved_for_publication")),
         )
-        for review in (
-            json.loads(row[0])
-            for row in conn.execute(
-                "SELECT record_json FROM thesis_reviews WHERE mode='live' AND account_id=? "
-                "AND episode_id=? AND julianday(reviewed_at)<=julianday(?) "
-                "AND json_extract(record_json, '$.realization_price_low') IS NOT NULL "
-                "ORDER BY julianday(reviewed_at) DESC LIMIT 1",
-                (account_id, episode_id, as_of.isoformat()),
-            )
+        for review in attached_reviews(
+            conn, account_id, execution_profile_id, ticker, episode_id, as_of
         )
+        if review.get("realization_price_low") is not None
     ] + [
         (
             datetime.fromisoformat(created_at),
@@ -133,17 +193,53 @@ def thesis_prices(
                 "AND o.execution_profile_id=? AND o.ticker=? AND d.decision IN ('BUY', 'ADD') "
                 "AND julianday(o.created_at)<=julianday(?) "
                 "AND json_extract(d.record_json, '$.realization_price_low') IS NOT NULL "
-                "ORDER BY julianday(o.created_at) DESC LIMIT 1",
-                (execution_profile_id, ticker, as_of.isoformat()),
+                "AND EXISTS (SELECT 1 FROM broker_execution_events e "
+                "WHERE e.order_intent_id=o.order_intent_id "
+                "AND e.status IN ('FILLED', 'PARTIALLY_FILLED') "
+                "AND julianday(e.occurred_at)<=julianday(?) "
+                "AND julianday(e.occurred_at)>COALESCE(julianday((SELECT MAX(captured_at) "
+                "FROM live_portfolio_snapshots WHERE execution_profile_id=o.execution_profile_id "
+                "AND captured_at<?)), 0) "
+                "AND NOT EXISTS (SELECT 1 FROM order_intents x JOIN decision_records xd "
+                "ON xd.decision_id=x.decision_id JOIN broker_execution_events xe "
+                "ON xe.order_intent_id=x.order_intent_id WHERE x.execution_mode='LIVE' "
+                "AND x.execution_profile_id=o.execution_profile_id AND x.ticker=o.ticker "
+                "AND xd.decision='SELL' AND xe.status='FILLED' "
+                "AND json_extract(xd.record_json, '$.final_target_weight')=0 "
+                "AND julianday(xe.occurred_at)>julianday(e.occurred_at) "
+                "AND julianday(xe.occurred_at)<=julianday(?) "
+                "AND julianday(xe.occurred_at)<=julianday(?))) "
+                "ORDER BY julianday(o.created_at) DESC",
+                (
+                    execution_profile_id,
+                    ticker,
+                    as_of.isoformat(),
+                    as_of.isoformat(),
+                    opened_at,
+                    opened_at,
+                    as_of.isoformat(),
+                ),
             )
         )
     ]
     if not statements:
         return None
-    set_at, statement, approved = max(statements, key=lambda item: item[0])
+    statements.sort(key=lambda item: item[0], reverse=True)
+    set_at, statement, approved = statements[0]
+    # A boundary restated unchanged is as old as the statement that first set it, so a sale
+    # made since then still answers its breach.
+    bound_set_at = {}
+    for field in PRICE_FIELDS:
+        established = set_at
+        for earlier, record, _ in statements[1:]:
+            if record.get(field) != statement.get(field):
+                break
+            established = earlier
+        bound_set_at[field] = established.isoformat()
     return {
         **{field: statement.get(field) for field in STATEMENT_FIELDS},
         "set_at": set_at.isoformat(),
+        "bound_set_at": bound_set_at,
         "approved_for_publication": approved,
     }
 
@@ -184,26 +280,52 @@ def _sold_since(
     execution_profile_id: str,
     ticker: str,
     since: str,
+    until: datetime,
     session_open: datetime,
-) -> bool:
-    # A sale counts once it fills or while it can still fill: at the broker, or not yet
-    # attempted in the session it was decided in. A failed or expired one doesn't.
-    return (
-        conn.execute(
-            "SELECT 1 FROM order_intents o LEFT JOIN broker_execution_records r "
-            "ON r.order_intent_id=o.order_intent_id WHERE o.execution_mode='LIVE' "
-            "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
-            "AND julianday(o.created_at)>=julianday(?) AND ("
-            "(r.broker_execution_record_id IS NULL "
-            "AND julianday(o.created_at)>=julianday(?)) OR "
-            "(SELECT e.status FROM broker_execution_events e "
-            "WHERE e.broker_execution_record_id=r.broker_execution_record_id "
-            "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1) "
-            "NOT IN ('FAILED', 'CANCELED'))",
-            (execution_profile_id, ticker, since, session_open.isoformat()),
-        ).fetchone()
-        is not None
-    )
+    *,
+    outright: bool = False,
+) -> str | None:
+    """The intent of a sale made between ``since`` and ``until`` that answers an obligation, as
+    of ``until``.
+
+    A sale counts while it is known to be able to fill: open at the broker, or not yet
+    attempted in the session it was decided in (maintainer decisions 9 and 12). A failed,
+    canceled or expired one doesn't, nor one whose submission was never reported. One that has
+    filled answers an obligation that arose before it, but not, through the ``outright``
+    exception, a crossing that came after it.
+    """
+    # A sale still working is preferred to one that filled, so that it is the answer a further
+    # sale is judged redundant against.
+    row = conn.execute(
+        "SELECT intent_id FROM (SELECT o.order_intent_id AS intent_id, o.created_at, "
+        "COALESCE((SELECT e.status FROM broker_execution_events e "
+        "WHERE e.order_intent_id=o.order_intent_id AND julianday(e.occurred_at)<=julianday(?) "
+        "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1), "
+        "CASE WHEN EXISTS (SELECT 1 FROM broker_execution_records r "
+        "WHERE r.order_intent_id=o.order_intent_id "
+        "AND julianday(r.submitted_at)<=julianday(?)) THEN 'UNKNOWN' "
+        "WHEN julianday(o.created_at)>=julianday(?) THEN 'PENDING' END) AS status "
+        "FROM order_intents o LEFT JOIN decision_records d "
+        "ON d.decision_id=o.decision_id WHERE o.execution_mode='LIVE' "
+        "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
+        "AND (? OR (d.decision='SELL' "
+        "AND json_extract(d.record_json, '$.final_target_weight')=0)) "
+        "AND julianday(o.created_at)>=julianday(?) AND julianday(o.created_at)<=julianday(?)) "
+        "WHERE status IN ('PENDING', 'SUBMITTED', 'PARTIALLY_FILLED', ?) "
+        "ORDER BY status='FILLED', julianday(created_at), intent_id LIMIT 1",
+        (
+            until.isoformat(),
+            until.isoformat(),
+            session_open.isoformat(),
+            execution_profile_id,
+            ticker,
+            not outright,
+            since,
+            until.isoformat(),
+            "PENDING" if outright else "FILLED",
+        ),
+    ).fetchone()
+    return str(row[0]) if row else None
 
 
 def latest_review_point(moment: datetime) -> datetime:
@@ -223,6 +345,7 @@ def holdings_due(
     prepared_at: datetime,
     *,
     crisis: bool = False,
+    answers: dict[tuple[str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Name every holding a review prepared at this instant must answer for, and why.
 
@@ -252,8 +375,9 @@ def holdings_due(
         "json_extract(snapshot_json, '$.positions'), "
         "json_extract(snapshot_json, '$.reporting.positions') FROM live_portfolio_snapshots "
         "WHERE json_extract(snapshot_json, '$.broker_account_fingerprint')=? "
+        "AND execution_profile_id=? "
         "AND julianday(captured_at)<=julianday(?) ORDER BY julianday(captured_at)",
-        (account_id, snapshot.captured_at.isoformat()),
+        (account_id, snapshot.execution_profile_id, snapshot.captured_at.isoformat()),
     ):
         captured = datetime.fromisoformat(captured_at)
         opened = {
@@ -284,15 +408,14 @@ def holdings_due(
             "ticker": ticker,
             "opened_at": opened_at.isoformat(),
         }
-        reviews = [
-            json.loads(row[0])
-            for row in conn.execute(
-                "SELECT record_json FROM thesis_reviews WHERE mode='live' AND account_id=? "
-                "AND episode_id=? AND julianday(reviewed_at)<=julianday(?) "
-                "ORDER BY julianday(reviewed_at) DESC",
-                (account_id, episode["episode_id"], prepared_at.isoformat()),
-            )
-        ]
+        reviews = attached_reviews(
+            conn,
+            account_id,
+            snapshot.execution_profile_id,
+            ticker,
+            episode["episode_id"],
+            prepared_at,
+        )
         last_reviewed = datetime.fromisoformat(reviews[0]["reviewed_at"]) if reviews else None
         since = last_reviewed or opened_at
         reasons = []
@@ -403,24 +526,63 @@ def holdings_due(
             )
             if reached is not None and since < reached:
                 reasons.append("realization_reached")
-            price = history[-1][1]
-            beyond = []
-            if price >= stated["realization_price_high"]:
-                beyond.append("above_realization_range")
-            if stated["invalidation_price"] is not None and price <= stated["invalidation_price"]:
-                beyond.append("below_invalidation_price")
-            if beyond and not _sold_since(
-                conn, snapshot.execution_profile_id, ticker, stated["set_at"], session_open
+            # Only a sale since the price crossed the line answers it, or an outright sale
+            # since the range was set: a trim made before the breach answered something else.
+            for limit, above, reason in (
+                (stated["realization_price_high"], True, "above_realization_range"),
+                (stated["invalidation_price"], False, "below_invalidation_price"),
             ):
-                reasons.extend(beyond)
-        if (
-            reviews
-            and reviews[0]["state"] == "invalidated"
-            and not _sold_since(
-                conn, snapshot.execution_profile_id, ticker, reviews[0]["reviewed_at"], session_open
+                if limit is None:
+                    continue
+                # A boundary breaches from when it was stated, never earlier, and a sale made
+                # before this episode opened answers nothing in it.
+                set_at = max(
+                    opened_at,
+                    datetime.fromisoformat(
+                        stated["bound_set_at"][
+                            "realization_price_high" if above else "invalidation_price"
+                        ]
+                    ),
+                )
+                breached = _stretch_start(history, set_at, limit=limit, above=above)
+                if breached is None:
+                    continue
+                answer = _sold_since(
+                    conn,
+                    snapshot.execution_profile_id,
+                    ticker,
+                    breached.isoformat(),
+                    prepared_at,
+                    session_open,
+                ) or _sold_since(
+                    conn,
+                    snapshot.execution_profile_id,
+                    ticker,
+                    set_at.isoformat(),
+                    prepared_at,
+                    session_open,
+                    outright=True,
+                )
+                if answer is None:
+                    reasons.append(reason)
+                elif answers is not None:
+                    answers[(ticker, reason)] = answer
+        # A thesis judged invalidated owes its exit until a sale answers it; a later intact
+        # verdict doesn't lift that.
+        invalidated = next((review for review in reviews if review["state"] == "invalidated"), None)
+        if invalidated is not None:
+            answer = _sold_since(
+                conn,
+                snapshot.execution_profile_id,
+                ticker,
+                invalidated["reviewed_at"],
+                prepared_at,
+                session_open,
             )
-        ):
-            reasons.append("invalidated_without_exit")
+            if answer is None:
+                reasons.append("invalidated_without_exit")
+            elif answers is not None:
+                answers[(ticker, "invalidated_without_exit")] = answer
         triggered = next(
             (
                 datetime.fromisoformat(review["reviewed_at"])
