@@ -263,6 +263,8 @@ def test_a_session_that_hits_the_codex_usage_limit_is_named_apart_from_other_fai
         # Research that merely mentions usage limits, then an unrelated failure.
         'import sys; print(\'{"type":"item.completed","item":{"type":"agent_message",'
         '"text":"Subscribers hit your usage limit sooner on Plus."}}\'); sys.exit(1)',
+        # A malformed event quoting the phrase.
+        'import sys; print(\'{"type":[],"message":"hit your usage limit"}\'); sys.exit(1)',
         # The phrase split across the two streams.
         "import sys; sys.stdout.write('hit your usage '); sys.stderr.write('limit'); sys.exit(1)",
     ],

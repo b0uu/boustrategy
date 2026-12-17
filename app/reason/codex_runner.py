@@ -355,7 +355,7 @@ def run_codex(
                     except json.JSONDecodeError:
                         continue
                     exhausted = exhausted or (
-                        isinstance(event, dict) and event.get("type") in {"error", "turn.failed"}
+                        isinstance(event, dict) and event.get("type") in ("error", "turn.failed")
                     )
             raise RunnerFailure("runner_usage_limit" if exhausted else "runner_failed")
         if cleanup_failure is not None:
