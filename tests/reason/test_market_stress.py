@@ -4566,3 +4566,196 @@ def test_implementation_round_1_reproductions(
             ("NVDA", "breach", "oi_s")
         ]
     conn.close()
+
+
+_ROUND_2 = pytest.mark.xfail(strict=True, reason="049b implementation round 2")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("invalid", marks=_ROUND_2),
+        pytest.param("broker", marks=_ROUND_2),
+        pytest.param("new", marks=_ROUND_2),
+        pytest.param("trim", marks=_ROUND_2),
+        "control",
+        "short-now",
+        pytest.param("short-future", marks=_ROUND_2),
+        pytest.param("cancel", marks=_ROUND_2),
+        pytest.param("old", marks=_ROUND_2),
+    ],
+)
+def test_implementation_round_2_reproductions(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.reason.worker as worker
+    from app.reason.worker import account_facts
+    from app.schemas.order_intent import ExecutionMode
+    from app.state.pipeline import process_decision
+    from tests.storage.test_holding_reviews import decided_order, snapshot_at
+    from tests.storage.test_short_watchlist import short_call
+
+    # Astra's 049b implementation round 2 (R2-1 to R2-7). NVDA is held from three hours before
+    # the review, with an earlier NVDA sale or trim two hours before it.
+    # - invalid: an operator invalidation answered by a pending SELL; the review sells again
+    #   (R2-3).
+    # - broker: the pending SELL's broker submission is dated an hour after the review (R2-5).
+    # - new: NVDA at $230 was above its $200 floor when the trim was made; a $240 floor stated
+    #   an hour before the review creates the breach after it (R2-2).
+    # - trim: a pending trim made after NVDA fell below its $240 floor answers the breach; the
+    #   review restates the unchanged range and sells again (R2-4). control: the same without
+    #   the restatement.
+    # - short-now, short-future: a TSLA short call due today, and the same with a removal
+    #   dated tomorrow (R2-6).
+    # - cancel: the trim's stored cancellation becomes current just after Bind (R2-7).
+    # - old: a pending outright SELL of an episode that closed; an earlier ADD reopened NVDA,
+    #   which now trades above its range (R2-1).
+    conn = connect(tmp_path / "boustrategy.db")
+    hour = timedelta(hours=1)
+    later = WEDNESDAY_MIDDAY + timedelta(seconds=1)
+    low = case in {"trim", "new", "control", "cancel"}
+    snapshot_at(
+        conn, tmp_path, WEDNESDAY_MIDDAY - 3 * hour, {"NVDA": (0.1, 200, 230 if low else 250)}
+    )
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY, "codex")["NVDA"]["episode_id"]
+    invalid = case == "invalid"
+    review(
+        conn,
+        episode,
+        "NVDA",
+        WEDNESDAY_MIDDAY - 3 * hour,
+        state="invalidated" if invalid else "intact",
+        prices=(300, 340, 200 if invalid or case == "new" else 240),
+    )
+    _sale(
+        conn,
+        "s",
+        "TRIM" if low else "SELL",
+        0.15 if low else 0.0,
+        WEDNESDAY_MIDDAY - 2 * hour,
+        "SUBMITTED" if case == "broker" else None,
+    )
+    if case == "broker":
+        conn.execute(
+            "UPDATE broker_execution_records SET submitted_at=?",
+            ((WEDNESDAY_MIDDAY + hour).isoformat(),),
+        )
+        conn.execute(
+            "UPDATE broker_execution_events SET occurred_at=?",
+            ((WEDNESDAY_MIDDAY + hour).isoformat(),),
+        )
+    if case == "new":
+        review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - hour, prices=(300, 340, 240))
+    if case == "cancel":
+        conn.execute(
+            "INSERT INTO broker_execution_records VALUES ('r', 'oi_s', 'ep', 'codex', "
+            "'codex-agentic', ?, 'NVDA', 'SELL', 'SUBMITTED', 'rh', '{}')",
+            ((WEDNESDAY_MIDDAY - hour).isoformat(),),
+        )
+        for status, at in [("SUBMITTED", WEDNESDAY_MIDDAY - hour), ("CANCELED", later)]:
+            conn.execute(
+                "INSERT INTO broker_execution_events VALUES "
+                "(?, 'r', 'oi_s', 'ep', 'codex', ?, ?, '', '{}')",
+                (status, status, at.isoformat()),
+            )
+    if case.startswith("short"):
+        for day, side in [(21, "SHORT_WATCHLIST"), (24, "SHORT_WATCHLIST_REMOVE")][
+            : 2 if case == "short-future" else 1
+        ]:
+            call = short_call("id" + str(day), side, day, 120.0, ticker="TSLA")
+            if day == 21:
+                call["short_removal_conditions"]["review_by"] = "2026-09-23"
+            process_decision(
+                conn,
+                call,
+                received_at=call["created_at"],
+                execution_mode=ExecutionMode.LIVE,
+                execution_profile_id="codex",
+            )
+    if case == "old":
+        decided_order(conn, "add", "ADD", WEDNESDAY_MIDDAY - 2.5 * hour, low=180, target=0.23)
+        conn.execute(
+            "UPDATE broker_execution_events SET occurred_at=? WHERE order_intent_id='add'",
+            ((WEDNESDAY_MIDDAY - hour).isoformat(),),
+        )
+        snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - 1.5 * hour, {})
+        snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - hour / 2, {"NVDA": (0.1, 200, 210)})
+        episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY, "codex")["NVDA"][
+            "episode_id"
+        ]
+        review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - hour / 2, prices=(180, 220, 1))
+    conn.commit()
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+    now = WEDNESDAY_MIDDAY
+    buys = case in {"new", "cancel", "old"} or case.startswith("short")
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[
+                decision(namespace, "AMD", "BUY", 0.05)
+                if buys
+                else decision(namespace, "NVDA", "SELL", 0.0)
+            ],
+            candidates_considered=[amd_clears_the_bar()] if buys else [],
+            thesis_reviews=[
+                complete_review(episode).model_copy(
+                    update={
+                        "realization_price_low": 300.0,
+                        "realization_price_high": 340.0,
+                        "invalidation_price": 240.0,
+                    }
+                )
+            ]
+            if case == "trim"
+            else [],
+            public_summary="Reviewed.",
+        )
+
+    if case == "cancel":
+        observe = worker.account_facts
+
+        def observe_then_advance(*args: Any, **kwargs: Any) -> Any:
+            # Bind observes inside its write transaction; the cancellation is current after it.
+            nonlocal now
+            facts = observe(*args, **kwargs)
+            if args[0].in_transaction:
+                now = later
+            return facts
+
+        monkeypatch.setattr(worker, "account_facts", observe_then_advance)
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: now,
+        log_root=tmp_path / "logs",
+    )
+
+    new = conn.execute(
+        "SELECT ticker, side FROM order_intents WHERE decision_id NOT IN ('s', 'add') "
+        "ORDER BY ticker"
+    ).fetchall()
+    research = ("failed", "insufficient_research")
+    expected: dict[str, tuple[str, str | None]] = {
+        "invalid": ("completed", None),
+        "broker": ("completed", None),
+        "new": research,
+        "trim": ("completed", None),
+        "control": ("completed", None),
+        "short-now": research,
+        "short-future": research,
+        "cancel": ("blocked", "snapshot_stale"),
+        "old": research,
+    }
+    assert ((attempt.status, attempt.reason), new) == (expected[case], [])
+    if case == "cancel":
+        assert [holding["reasons"] for holding in account_facts(conn, run, lambda: later).due] == [
+            ["below_invalidation_price"]
+        ]
+    conn.close()
