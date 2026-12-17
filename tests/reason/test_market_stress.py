@@ -2,7 +2,7 @@ import json
 import sqlite3
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -4799,4 +4799,52 @@ def test_a_working_sale_answers_a_breach_ahead_of_a_filled_one(tmp_path: Path) -
     answered = json.loads(ledger)["answered_by_earlier_sale"]
     assert (attempt.status, new) == ("completed", [])
     assert [(item["cause"], item["answered_by"]) for item in answered] == [("breach", "oi_working")]
+    conn.close()
+
+
+@pytest.mark.parametrize("prior", ["intact", "invalidated"])
+def test_a_filled_trim_never_answers_a_fresh_invalidation(
+    tmp_path: Path, prior: Literal["intact", "invalidated"]
+) -> None:
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Astra's 049b implementation round 3 (R3-1). A morning review judged NVDA intact or
+    # invalidated and its trim filled; the midday review invalidates NVDA again, sells nothing
+    # and buys AMD. The filled trim answered the morning, not this new invalidation.
+    conn = connect(tmp_path / "boustrategy.db")
+    hour = timedelta(hours=1)
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - 3 * hour, {"NVDA": (0.08, 200, 230)})
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY, "codex")["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - 2 * hour, state=prior, prices=(299, 345, 161))
+    _sale(conn, "trim", "TRIM", 0.115, WEDNESDAY_MIDDAY - hour, "FILLED")
+    run = live_review(conn, tmp_path, {"NVDA": (0.05, 200, 230)})
+    save_run(conn, run)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=4)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "AMD", "BUY", 0.05)],
+            candidates_considered=[amd_clears_the_bar(), candidate("TSM"), candidate("AVGO")],
+            thesis_reviews=[
+                complete_review(episode).model_copy(
+                    update={"state": "invalidated", "summary": "The thesis has broken."}
+                )
+            ],
+            public_summary="Bought AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+        hunt_minimum=3,
+    )
+
+    new = conn.execute("SELECT ticker FROM order_intents WHERE decision_id != 'trim'").fetchall()
+    assert ((attempt.status, attempt.reason), new) == (("failed", "insufficient_research"), [])
     conn.close()

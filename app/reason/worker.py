@@ -1047,8 +1047,13 @@ def normalize(
             or "invalidated_without_exit" in recorded
             or (review is not None and review.state == "invalidated")
         ):
+            # A filled sale answered the invalidation it followed, never one authored now.
             owed["invalidation"] = (
-                working[0].intent_id if working else recorded.get("invalidated_without_exit")
+                working[0].intent_id
+                if working
+                else None
+                if review is not None and review.state == "invalidated"
+                else recorded.get("invalidated_without_exit")
             )
         observed = facts.stated[holding.episode_id]
         authored = review is not None and outcomes.get(review.episode_id) == "replacement"
