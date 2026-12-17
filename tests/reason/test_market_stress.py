@@ -3466,7 +3466,7 @@ def test_a_statement_another_connection_commits_after_capture_binds_the_review(
     conn.close()
 
 
-@pytest.mark.parametrize("complete", [pytest.param(False, marks=ROUND_2), True])
+@pytest.mark.parametrize("complete", [False, True])
 def test_only_a_replacement_that_can_stand_sets_the_floor_a_sale_answers(
     tmp_path: Path, complete: bool
 ) -> None:
@@ -3615,7 +3615,6 @@ def test_a_regime_that_recovers_during_the_first_refresh_restores_the_hunt(
     conn.close()
 
 
-@ROUND_2
 def test_an_add_below_its_holdings_weight_never_counts_as_a_reduction(tmp_path: Path) -> None:
     # Round 2 #63: GREEN, NVDA is 23% of the account, the review answers "reduce" with an NVDA
     # ADD to 10% and an AMD BUY; both orders would buy.
@@ -3653,7 +3652,6 @@ def test_an_add_below_its_holdings_weight_never_counts_as_a_reduction(tmp_path: 
     conn.close()
 
 
-@ROUND_2
 def test_a_trim_above_its_holdings_weight_never_answers_a_required_exit(tmp_path: Path) -> None:
     from tests.reason.test_thesis_review_gate import _earlier_order
 
@@ -4023,7 +4021,6 @@ def _sale(
         )
 
 
-@ROUND_2
 @pytest.mark.parametrize("challenged", [True, False])
 def test_an_earlier_pending_sale_answers_the_invalidation_and_no_purchase_reuses_its_holding(
     tmp_path: Path, challenged: bool
@@ -4162,8 +4159,8 @@ def test_a_required_exit_still_goes_when_the_purchase_it_would_have_funded_is_re
 @pytest.mark.parametrize(
     "earlier",
     [
-        pytest.param("pending_in_its_own_session", marks=ROUND_2),
-        pytest.param("open_broker_order_from_an_earlier_session", marks=ROUND_2),
+        "pending_in_its_own_session",
+        "open_broker_order_from_an_earlier_session",
         "sale_of_an_earlier_episode",
         "canceled_order",
         "expired_unsubmitted_intent",
@@ -4335,8 +4332,8 @@ def test_an_earlier_open_trim_never_answers_a_breach_that_came_after_it(tmp_path
 @pytest.mark.parametrize(
     ("resold", "broker_status"),
     [
-        pytest.param(True, None, marks=ROUND_2),
-        pytest.param(False, None, marks=ROUND_2),
+        (True, None),
+        (False, None),
         (False, "CANCELED"),
     ],
 )

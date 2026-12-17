@@ -877,6 +877,134 @@ def requirements(
     return minimum, timeout, crisis
 
 
+@dataclass(frozen=True)
+class NormalizedReview:
+    """What a review's output means on the observed account, decided once.
+
+    ``outcomes`` gives each reviewed current episode's persistence outcome: ``replacement``,
+    ``restored`` (complete, but a risky range change that can't stand), ``discarded`` or
+    ``unsaveable_invalidation``. ``misdirected`` names each order whose side can't move its
+    holding the way its target says. ``answered`` holds the (ticker, invalidation or breach)
+    exits an earlier sale already answers, and ``suppressed`` each new sale or trim that would
+    only repeat such an answer, with the earlier sale's intent. ``owned`` holds the holdings an
+    open purchase's swap already sells.
+    """
+
+    outcomes: Mapping[str, str]
+    misdirected: Mapping[str, str]
+    answered: frozenset[tuple[str, str]]
+    suppressed: Mapping[str, str]
+    owned: frozenset[str]
+
+
+def normalize(
+    run: RuntimeRun, result: AuthoredOutput, facts: AccountFacts, activity: dict[str, int]
+) -> NormalizedReview:
+    """Settle what the output means on the observed account, reading only ``facts``."""
+    enough_opens = activity.get("opens", 0) >= len(result.thesis_reviews)
+    unsupported = unsupported_ranges(None, run, result, facts.snapshot, facts)
+    reviews = {review.ticker: review for review in result.thesis_reviews}
+    outcomes = {
+        review.episode_id: (
+            "unsaveable_invalidation" if review.state == "invalidated" else "discarded"
+        )
+        if not enough_opens or _review_gap(review)
+        else "restored"
+        if review.episode_id in unsupported
+        else "replacement"
+        for review in result.thesis_reviews
+    }
+    misdirected: dict[str, str] = {}
+    for decision in result.decisions:
+        if decision.decision not in _PRICED_ACTIONS:
+            continue
+        holding = facts.holdings.get(decision.ticker)
+        target = decision.final_target_weight
+        weight = holding.weight if holding is not None else None
+        valid = (
+            weight is None and target > 0
+            if decision.decision == Decision.BUY
+            else (weight is None and target > 0) or (weight is not None and target > weight)
+            if decision.decision == Decision.ADD
+            else weight is not None and 0 < target < weight
+            if decision.decision == Decision.TRIM
+            # A SELL that keeps part of the position is a trim by another name.
+            else weight is not None and target < weight
+        )
+        if not valid:
+            misdirected[decision.decision_id] = (
+                f"{decision.decision} {decision.ticker} to {target:.1%} can't move "
+                + (f"a {weight:.1%} holding" if weight is not None else "a ticker not held")
+                + " that way: a BUY opens a holding, an ADD raises one, a TRIM or SELL lowers "
+                "one; restate it with the side and target you mean"
+            )
+    answered: set[tuple[str, str]] = set()
+    suppressed: dict[str, str] = {}
+    due = {holding["ticker"]: holding["reasons"] for holding in facts.due}
+    for ticker, holding in facts.holdings.items():
+        # Maintainer decisions 6, 9 and 12: an earlier sale of this episode answers its exit
+        # while it is pending in its own session or known to be open at the broker.
+        working = [
+            sale
+            for sale in facts.sales
+            if sale.episode_id == holding.episode_id and sale.state in {"pending", "open"}
+        ]
+        review = reviews.get(ticker)
+        owed: dict[str, str | None] = {}
+        if "invalidated_without_exit" in due.get(ticker, []) or (
+            review is not None and review.state == "invalidated"
+        ):
+            owed["invalidation"] = working[0].intent_id if working else None
+        observed = facts.stated[holding.episode_id]
+        authored = review is not None and outcomes.get(review.episode_id) == "replacement"
+        price = holding.price
+        for field, above in (("realization_price_high", True), ("invalidation_price", False)):
+            bound = (
+                getattr(review, field)
+                if authored and review is not None
+                else observed[field]
+                if observed is not None
+                else None
+            )
+            if bound is None or price is None or (price < bound if above else price > bound):
+                continue
+            # The breached bound was set when it was first stated at its current value: a
+            # replacement restating it leaves it as old as the statement it repeats.
+            set_at = (
+                datetime.fromisoformat(observed["set_at"])
+                if observed is not None and (not authored or observed[field] == bound)
+                else facts.observed_at
+            )
+            answer = next(
+                (sale.intent_id for sale in working if sale.outright and sale.created_at >= set_at),
+                None,
+            )
+            if owed.get("breach") is None:
+                owed["breach"] = answer
+        answered.update((ticker, kind) for kind, answer in owed.items() if answer is not None)
+        if owed and all(answer is not None for answer in owed.values()):
+            suppressed.update(
+                {
+                    decision.decision_id: next(answer for answer in owed.values() if answer)
+                    for decision in result.decisions
+                    if decision.ticker == ticker
+                    and decision.decision in {Decision.SELL, Decision.TRIM}
+                    and decision.decision_id not in misdirected
+                }
+            )
+    return NormalizedReview(
+        outcomes=outcomes,
+        misdirected=misdirected,
+        answered=frozenset(answered),
+        suppressed=suppressed,
+        owned=frozenset(
+            reservation.sale_ticker
+            for reservation in facts.baseline.reservations
+            if reservation.sale_ticker is not None
+        ),
+    )
+
+
 def _review_gap(review: AuthoredThesisReview) -> str | None:
     if not review.summary:
         return "its review needs a summary"
@@ -899,10 +1027,11 @@ def _review_gap(review: AuthoredThesisReview) -> str | None:
 
 
 def unsupported_ranges(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection | None,
     run: RuntimeRun,
     result: AuthoredOutput,
     snapshot: LivePortfolioSnapshot,
+    facts: AccountFacts | None = None,
 ) -> dict[str, tuple[dict[str, Any], list[str]]]:
     """Each thesis review whose range change won't stand, by episode: the range it would
     replace, and why.
@@ -910,11 +1039,18 @@ def unsupported_ranges(
     Raising the realization range or lowering the invalidation price needs range_change_evidence
     naming the new fact, and a looser range blamed on the market needs the holding to have moved
     roughly with it. Only the numbers can make a move the market's. The same verdict decides
-    whether a breach of the old range still stands and which range a saved review keeps.
+    whether a breach of the old range still stands and which range a saved review keeps. Given
+    the observed ``facts``, it reads only them.
     """
-    episodes = live_holding_episodes(
-        conn, run.account_id, snapshot.captured_at, run.execution_profile_id
-    )
+    if facts is None:
+        assert conn is not None
+        episodes = live_holding_episodes(
+            conn, run.account_id, snapshot.captured_at, run.execution_profile_id
+        )
+    else:
+        episodes = {
+            ticker: {"episode_id": holding.episode_id} for ticker, holding in facts.holdings.items()
+        }
     found: dict[str, tuple[dict[str, Any], list[str]]] = {}
     for review in result.thesis_reviews:
         low, high, floor = (
@@ -925,14 +1061,19 @@ def unsupported_ranges(
         episode = episodes.get(review.ticker)
         if low is None or high is None or floor is None or episode is None:
             continue
-        stated = thesis_prices(
-            conn,
-            run.account_id,
-            run.execution_profile_id,
-            review.ticker,
-            episode["episode_id"],
-            run.prepared_at,
-        )
+        if facts is not None:
+            observed = facts.stated[episode["episode_id"]]
+            stated = dict(observed) if observed is not None else None
+        else:
+            assert conn is not None
+            stated = thesis_prices(
+                conn,
+                run.account_id,
+                run.execution_profile_id,
+                review.ticker,
+                episode["episode_id"],
+                run.prepared_at,
+            )
         if stated is None or not (
             low > stated["realization_price_low"]
             or high > stated["realization_price_high"]
@@ -941,8 +1082,13 @@ def unsupported_ranges(
             continue
         reasons = []
         if review.move_attribution == "market":
-            relative = market_relative_move(conn, snapshot, review.ticker, run.prepared_at)
-            excess = relative["excess_move_percent"]
+            if facts is not None:
+                excess = facts.market_moves.get(review.ticker)
+            else:
+                assert conn is not None
+                excess = market_relative_move(conn, snapshot, review.ticker, run.prepared_at)[
+                    "excess_move_percent"
+                ]
             if excess is None or abs(excess) > MARKET_EXCESS_TOLERANCE:
                 reasons.append(
                     f"{review.ticker} moved "
@@ -972,7 +1118,8 @@ def unreviewed_holdings(
     crisis: bool = False,
     snapshot: LivePortfolioSnapshot | None = None,
     mandatory_only: bool = False,
-    due: list[dict[str, Any]] | None = None,
+    facts: AccountFacts | None = None,
+    answered: frozenset[tuple[str, str]] = frozenset(),
 ) -> str | None:
     """Say which holdings this review left unanswered, if any.
 
@@ -981,11 +1128,13 @@ def unreviewed_holdings(
     judged invalidated must be sold or trimmed in the first review that can trade, whether it
     was judged so now or earlier; a later intact verdict doesn't lift that. ``mandatory_only``
     keeps only the answers the mandate can't wait on: a holding 40% under cost or past either
-    end of its range, and an exit owed to an invalidated thesis.
+    end of its range, and an exit owed to an invalidated thesis. Given the observed ``facts`` it
+    judges the review on them, and an exit an earlier sale already answers (``answered``, as
+    (ticker, invalidation or breach)) is owed no second sale.
     """
     if run.mode != "live":
         return None
-    snapshot = snapshot or _starting_snapshot(conn, run)
+    snapshot = facts.snapshot if facts is not None else snapshot or _starting_snapshot(conn, run)
     mandatory: list[str] = []
     episodes = live_holding_episodes(
         conn, run.account_id, snapshot.captured_at, run.execution_profile_id
@@ -1004,8 +1153,11 @@ def unreviewed_holdings(
         for review in result.thesis_reviews
         if review.episode_id not in open_episodes
     ]
-    if due is None:
-        due = holdings_due(conn, snapshot, run.prepared_at, crisis=crisis)
+    due = (
+        list(facts.due)
+        if facts is not None
+        else holdings_due(conn, snapshot, run.prepared_at, crisis=crisis)
+    )
     for holding in due:
         review = reviews.get(holding["episode_id"])
         label = (
@@ -1035,6 +1187,7 @@ def unreviewed_holdings(
             "invalidated_without_exit" in holding["reasons"]
             and trading_open
             and holding["ticker"] not in exits
+            and (holding["ticker"], "invalidation") not in answered
         ):
             mandatory.append(
                 f"holding {holding['ticker']} was judged invalidated and hasn't been sold or "
@@ -1047,13 +1200,14 @@ def unreviewed_holdings(
         and review.episode_id in open_episodes
         and trading_open
         and review.ticker not in exits
+        and (review.ticker, "invalidation") not in answered
     )
     prices = {
         position.ticker: float(position.price)
         for position in (snapshot.reporting.positions or [] if snapshot.reporting else [])
         if position.price is not None
     }
-    unsupported_changes = unsupported_ranges(conn, run, result, snapshot)
+    unsupported_changes = unsupported_ranges(conn, run, result, snapshot, facts)
     for review in result.thesis_reviews:
         low, high, floor = (
             review.realization_price_low,
@@ -1086,6 +1240,7 @@ def unreviewed_holdings(
             and trading_open
             and price is not None
             and review.ticker not in exits
+            and (review.ticker, "breach") not in answered
             and (
                 price >= stated["realization_price_high"]
                 or (
@@ -1101,7 +1256,13 @@ def unreviewed_holdings(
             )
         # A replacement that can't stand states no boundary of its own: only the range it would
         # have replaced decides a breach.
-        if not unsupported and trading_open and price is not None and review.ticker not in exits:
+        if (
+            not unsupported
+            and trading_open
+            and price is not None
+            and review.ticker not in exits
+            and (review.ticker, "breach") not in answered
+        ):
             if price >= high:
                 mandatory.append(
                     f"{review.ticker} trades at {price:.2f}, at or above its overpriced bound "
@@ -1500,37 +1661,49 @@ def _review_shortfall(
     Reviews short of a page each can't move a range, so the stated one decides every breach.
     """
     snapshot = facts.snapshot if facts is not None else None
-    due = list(facts.due) if facts is not None else None
+    normalized = normalize(run, result, facts, activity) if facts is not None else None
+    answered = normalized.answered if normalized is not None else frozenset()
     held = frozenset(
         [position.ticker for position in (snapshot or _starting_snapshot(conn, run)).positions]
         if run.mode == "live"
         else position_tickers(conn)
     )
-    standing = (
-        result
-        if activity.get("opens", 0) >= len(result.thesis_reviews)
-        else result.model_copy(
-            update={
-                "thesis_reviews": [
-                    review.model_copy(
-                        update={
-                            "realization_price_low": None,
-                            "realization_price_high": None,
-                            "invalidation_price": None,
-                            "range_basis": None,
-                        }
-                    )
-                    for review in result.thesis_reviews
-                ]
-            }
+    # Only a review that can be saved states a range, so beside a discarded one the stated
+    # range decides every breach.
+    discarded = {
+        review.episode_id
+        for review in result.thesis_reviews
+        if activity.get("opens", 0) < len(result.thesis_reviews)
+        or _review_gap(review)
+        or (
+            normalized is not None
+            and normalized.outcomes.get(review.episode_id)
+            in {"discarded", "unsaveable_invalidation"}
         )
+    }
+    standing = result.model_copy(
+        update={
+            "thesis_reviews": [
+                review.model_copy(
+                    update={
+                        "realization_price_low": None,
+                        "realization_price_high": None,
+                        "invalidation_price": None,
+                        "range_basis": None,
+                    }
+                )
+                if review.episode_id in discarded
+                else review
+                for review in result.thesis_reviews
+            ]
+        }
     )
     # A closed market defers an exit to the next review that can trade, but only a saved
     # invalidation is still there for it to find.
     unsaved_invalidations = [
         review.ticker
         for review in result.thesis_reviews
-        if review.state == "invalidated" and (standing is not result or _review_gap(review))
+        if review.state == "invalidated" and review.episode_id in discarded
     ]
     parts = [
         hunt_shortfall(result, activity, required, trading_open=trading_open, held=held),
@@ -1544,8 +1717,10 @@ def _review_shortfall(
             crisis=crisis,
             snapshot=snapshot,
             mandatory_only=True,
-            due=due,
+            facts=facts,
+            answered=answered,
         ),
+        "; ".join(normalized.misdirected.values()) if normalized is not None else None,
         f"the invalidation of {', '.join(sorted(unsaved_invalidations))} can't be saved without "
         "a complete review and a page opened for each review, and while the market is closed "
         "nothing else carries it to the next review"
@@ -1563,7 +1738,8 @@ def _review_shortfall(
             trading_open=trading_open,
             crisis=crisis,
             snapshot=snapshot,
-            due=due,
+            facts=facts,
+            answered=answered,
         ),
         "it left a challenger to a holding unanswered": unanswered_challengers(
             conn, run, result, trading_open=trading_open, crisis=crisis, snapshot=snapshot
@@ -1829,6 +2005,9 @@ def execute_attempt(
         if shortfall:
             raise RunnerFailure("insufficient_research")
         authored, authored_gaps = result, frozenset(gaps)
+        normalized = (
+            normalize(judged, authored, captured, activity) if captured is not None else None
+        )
         due: list[dict[str, Any]] = []
         due_reasons: dict[str, list[str]] = {}
         triaged: list[AuthoredXTriage] = []
@@ -1925,6 +2104,8 @@ def execute_attempt(
                 if challenger.verdict == "swap"
                 and challenged.count(challenger.candidate) == 1
                 and current_episodes.get(challenger.incumbent) == challenger.incumbent_episode_id
+                # A holding an open swap already sells funds no second purchase.
+                and (normalized is None or challenger.incumbent not in normalized.owned)
             }
         )
         named = [incumbent for incumbent in swaps.values() if incumbent in sales]
@@ -2000,6 +2181,13 @@ def execute_attempt(
             ):
                 # No rotation during a panic: a swap's purchase waits like any other.
                 set_aside[decision.decision_id] = "crisis mode is on"
+        # Maintainer decisions 10 and 12: a sale or trim that would only repeat what an earlier
+        # one still open already answers is not placed, and a purchase it alone funded waits.
+        for sale_id, earlier in (normalized.suppressed if normalized is not None else {}).items():
+            set_aside[sale_id] = f"an earlier sale ({earlier}) still open already answers it"
+        for decision_id, sale in funding.items():
+            if sale.decision_id in set_aside and decision_id not in set_aside:
+                set_aside[decision_id] = "the sale that was to fund it was set aside"
         rejected: dict[str, PolicyEvaluationRecord] = {}
         held_back: dict[str, str] = {}
         gap_causes: list[str] = []
@@ -2175,6 +2363,7 @@ def execute_attempt(
                 )
                 if (
                     bound_shortfall is not None
+                    or normalize(judged, authored, bound, activity) != normalized
                     or frozenset(bound_gaps) != authored_gaps
                     or exits_required(bound) != required_exits
                     or funding_feasibility(bound) != feasible
@@ -2570,7 +2759,10 @@ def execute_attempt(
                 attempt.attempt_id,
                 attempt.fence,
                 clock(),
-                status="completed" if count else "no_action",
+                # A call an earlier sale already answers was still made, without a record.
+                status="completed"
+                if count or (normalized is not None and normalized.suppressed)
+                else "no_action",
                 public_summary=result.public_summary,
                 commit=False,
                 observed_model=observed_model_from_events(answer_log),
