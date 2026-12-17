@@ -4231,3 +4231,73 @@ def test_an_earlier_open_trim_never_answers_a_breach_that_came_after_it(tmp_path
         "SELECT COUNT(*) FROM order_intents WHERE order_intent_id != 'oi_d_trim'"
     ).fetchone() == (0,)
     conn.close()
+
+
+@pytest.mark.parametrize(
+    ("resold", "broker_status"),
+    [
+        pytest.param(True, None, marks=ROUND_2),
+        pytest.param(False, None, marks=ROUND_2),
+        (False, "CANCELED"),
+    ],
+)
+def test_an_earlier_open_outright_sale_answers_a_breach_that_came_after_it(
+    tmp_path: Path, resold: bool, broker_status: str | None
+) -> None:
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # Maintainer decision 12: as above, but the earlier sale sells all of NVDA and is still
+    # pending when NVDA trades at $230. It answers the breach, so a purchase may go, and a
+    # second NVDA sale authored now is suppressed. A canceled one answers nothing.
+    conn = connect(tmp_path / "boustrategy.db")
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - timedelta(hours=3), {"NVDA": (0.1, 200, 250)})
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY - timedelta(hours=3))["NVDA"][
+        "episode_id"
+    ]
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - timedelta(hours=3), prices=(300, 340, 240))
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - timedelta(hours=1), {"NVDA": (0.1, 200, 250)})
+    _sale(conn, "d_exit", "SELL", 0.0, WEDNESDAY_MIDDAY - timedelta(hours=1), broker_status)
+    conn.commit()
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "NVDA", "SELL", 0.0)]
+            if resold
+            else [decision(namespace, "AMD", "BUY", 0.05)],
+            thesis_reviews=[
+                complete_review(episode).model_copy(
+                    update={
+                        "realization_price_low": 300.0,
+                        "realization_price_high": 340.0,
+                        "invalidation_price": 240.0,
+                    }
+                )
+            ],
+            candidates_considered=[] if resold else [amd_clears_the_bar()],
+            public_summary="Sold NVDA." if resold else "Bought AMD.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    new_intents = conn.execute(
+        "SELECT ticker, side FROM order_intents WHERE order_intent_id != 'oi_d_exit'"
+    ).fetchall()
+    if broker_status == "CANCELED":
+        assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
+        assert new_intents == []
+    else:
+        assert (attempt.status, attempt.reason) == ("completed", None)
+        assert new_intents == ([] if resold else [("AMD", "BUY")])
+    conn.close()
