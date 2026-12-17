@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime
 from datetime import time as clock_time
 from pathlib import Path
@@ -20,7 +21,7 @@ from pydantic import ValidationError
 from app.broker.session import SESSION_TIMEOUT_SECONDS, BrokerSessionFailure
 from app.broker.valuation import session_window
 from app.paper.context import position_tickers
-from app.policy.catalog import MAX_HOLDINGS
+from app.policy.catalog import MAX_HOLDINGS, MAX_PRIMARY_THEME_WEIGHT
 from app.prices.cache import get_daily_prices
 from app.public.explanations import narrative_projection
 from app.reason.codex_runner import (
@@ -72,7 +73,11 @@ from app.storage.runtime import (
     immediate,
     validate_fence,
 )
-from app.storage.short_watchlist import short_removal_status, short_watchlist_history
+from app.storage.short_watchlist import (
+    ShortCall,
+    short_removal_status,
+    short_watchlist_history,
+)
 from app.x.calendar import NEW_YORK
 
 _AUTHORING_CONTRACT = """Every review is a research session. Research by default with your web
@@ -607,6 +612,16 @@ class SaleEvidence:
 
 
 @dataclass(frozen=True)
+class OpenShortCall:
+    """A short call still on the watchlist, its latest close, and the conditions it has met."""
+
+    call: ShortCall
+    close: float | None
+    close_date: date | None
+    due: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AccountFacts:
     """Everything a live review's authorization rests on besides its own output.
 
@@ -629,7 +644,7 @@ class AccountFacts:
     exposure: Mapping[str, Any]
     market_moves: Mapping[str, float | None]
     holdbacks: tuple[tuple[str, str], ...]
-    short_calls: tuple[tuple[object, ...], ...]
+    short_calls: tuple[OpenShortCall, ...]
 
     def key(self) -> tuple[object, ...]:
         """The facts with raw prices, values and weights left out: what must not change."""
@@ -657,7 +672,10 @@ class AccountFacts:
             self.crisis,
             bool(self.exposure["over_exposed"]),
             self.holdbacks,
-            self.short_calls,
+            tuple(
+                (item.call.ticker, repr(item.call.declarations), item.due)
+                for item in self.short_calls
+            ),
         )
 
 
@@ -803,18 +821,14 @@ def account_facts(
             if call.removed_at is not None:
                 continue
             bars = get_daily_prices(conn, call.ticker, end=on_date)
+            close = bars[-1].close if bars else None
+            close_date = bars[-1].bar_date if bars else None
             short_calls.append(
-                (
-                    call.ticker,
-                    repr(call.declarations),
-                    tuple(
-                        short_removal_status(
-                            call,
-                            bars[-1].close if bars else None,
-                            on_date,
-                            close_date=bars[-1].bar_date if bars else None,
-                        )
-                    ),
+                OpenShortCall(
+                    call=call,
+                    close=close,
+                    close_date=close_date,
+                    due=tuple(short_removal_status(call, close, on_date, close_date=close_date)),
                 )
             )
         return AccountFacts(
@@ -878,6 +892,39 @@ def requirements(
 
 
 @dataclass(frozen=True)
+class Obligation:
+    """Something the review must answer, and the drafts fixed here as able to answer it.
+
+    ``kind`` is ``exit`` (an invalidation or a breach, ``cause``), ``review`` (a holding a
+    protective trigger makes due, answered by its own review standing or being restored),
+    ``short_call`` (a due call, answered by its removal or a valid renewal) or ``reduction``
+    (an authored reduce). ``answer`` is the intent of an earlier sale that already answers an
+    exit; ``episode_id`` is the holding's current episode.
+    """
+
+    kind: Literal["exit", "review", "short_call", "reduction"]
+    ticker: str
+    cause: str
+    eligible: frozenset[str]
+    answer: str | None = None
+    episode_id: str | None = None
+
+
+def _moves_holding(decision: InvestmentDecisionRecord, weight: float | None) -> bool:
+    """Whether an order's side moves its holding the way its target says: a BUY opens a
+    holding, an ADD opens or raises one, a TRIM lowers one, and a SELL lowers one to any
+    weight, since a SELL that keeps part of the position is a trim by another name."""
+    target = decision.final_target_weight
+    if decision.decision == Decision.BUY:
+        return weight is None and target > 0
+    if decision.decision == Decision.ADD:
+        return target > 0 if weight is None else target > weight
+    if decision.decision == Decision.TRIM:
+        return weight is not None and 0 < target < weight
+    return weight is not None and target < weight
+
+
+@dataclass(frozen=True)
 class NormalizedReview:
     """What a review's output means on the observed account, decided once.
 
@@ -887,7 +934,10 @@ class NormalizedReview:
     holding the way its target says. ``answered`` holds the (ticker, invalidation or breach)
     exits an earlier sale already answers, and ``suppressed`` each new sale or trim that would
     only repeat such an answer, with the earlier sale's intent. ``owned`` holds the holdings an
-    open purchase's swap already sells.
+    open purchase's swap already sells. ``obligations`` are typed with the drafts able to answer
+    each. ``edges`` pair each purchase with the one sale a valid swap funds it by, among the
+    ``funding_sales`` authored swaps name, and ``required_exits`` are the tickers whose exit no
+    earlier sale answers: their sale goes on its own, whatever it was to fund.
     """
 
     outcomes: Mapping[str, str]
@@ -895,10 +945,20 @@ class NormalizedReview:
     answered: frozenset[tuple[str, str]]
     suppressed: Mapping[str, str]
     owned: frozenset[str]
+    obligations: tuple[Obligation, ...] = ()
+    edges: Mapping[str, str] = dataclass_field(default_factory=dict)
+    funding_sales: frozenset[str] = frozenset()
+    required_exits: frozenset[str] = frozenset()
 
 
 def normalize(
-    run: RuntimeRun, result: AuthoredOutput, facts: AccountFacts, activity: dict[str, int]
+    run: RuntimeRun,
+    result: AuthoredOutput,
+    facts: AccountFacts,
+    activity: dict[str, int],
+    *,
+    trading_open: bool = True,
+    crisis: bool = False,
 ) -> NormalizedReview:
     """Settle what the output means on the observed account, reading only ``facts``."""
     enough_opens = activity.get("opens", 0) >= len(result.thesis_reviews)
@@ -914,32 +974,29 @@ def normalize(
         else "replacement"
         for review in result.thesis_reviews
     }
-    misdirected: dict[str, str] = {}
-    for decision in result.decisions:
-        if decision.decision not in _PRICED_ACTIONS:
-            continue
-        holding = facts.holdings.get(decision.ticker)
-        target = decision.final_target_weight
-        weight = holding.weight if holding is not None else None
-        valid = (
-            weight is None and target > 0
-            if decision.decision == Decision.BUY
-            else (weight is None and target > 0) or (weight is not None and target > weight)
-            if decision.decision == Decision.ADD
-            else weight is not None and 0 < target < weight
-            if decision.decision == Decision.TRIM
-            # A SELL that keeps part of the position is a trim by another name.
-            else weight is not None and target < weight
-        )
-        if not valid:
-            misdirected[decision.decision_id] = (
-                f"{decision.decision} {decision.ticker} to {target:.1%} can't move "
-                + (f"a {weight:.1%} holding" if weight is not None else "a ticker not held")
-                + " that way: a BUY opens a holding, an ADD raises one, a TRIM or SELL lowers "
-                "one; restate it with the side and target you mean"
+    misdirected = {
+        decision.decision_id: (
+            f"{decision.decision} {decision.ticker} to {decision.final_target_weight:.1%} "
+            "can't move "
+            + (
+                f"a {holding.weight:.1%} holding"
+                if (holding := facts.holdings.get(decision.ticker)) is not None
+                else "a ticker not held"
             )
+            + " that way: a BUY opens a holding, an ADD raises one, a TRIM or SELL lowers one; "
+            "restate it with the side and target you mean"
+        )
+        for decision in result.decisions
+        if decision.decision in _PRICED_ACTIONS
+        and not _moves_holding(
+            decision,
+            facts.holdings[decision.ticker].weight if decision.ticker in facts.holdings else None,
+        )
+    }
     answered: set[tuple[str, str]] = set()
     suppressed: dict[str, str] = {}
+    obligations: list[Obligation] = []
+    required_exits: set[str] = set()
     due = {holding["ticker"]: holding["reasons"] for holding in facts.due}
     for ticker, holding in facts.holdings.items():
         # Maintainer decisions 6, 9 and 12: an earlier sale of this episode answers its exit
@@ -968,6 +1025,12 @@ def normalize(
             )
             if bound is None or price is None or (price < bound if above else price > bound):
                 continue
+            # The stated range's breach stands only while the due list, which counts a sale
+            # made since the crossing, still names it.
+            if not authored and (
+                "above_realization_range" if above else "below_invalidation_price"
+            ) not in due.get(ticker, []):
+                continue
             # The breached bound was set when it was first stated at its current value: a
             # replacement restating it leaves it as old as the statement it repeats.
             set_at = (
@@ -975,33 +1038,155 @@ def normalize(
                 if observed is not None and (not authored or observed[field] == bound)
                 else facts.observed_at
             )
-            answer = next(
+            owed["breach"] = next(
                 (sale.intent_id for sale in working if sale.outright and sale.created_at >= set_at),
                 None,
             )
-            if owed.get("breach") is None:
-                owed["breach"] = answer
         answered.update((ticker, kind) for kind, answer in owed.items() if answer is not None)
+        exits = frozenset(
+            decision.decision_id
+            for decision in result.decisions
+            if decision.ticker == ticker
+            and decision.decision in {Decision.SELL, Decision.TRIM}
+            and decision.decision_id not in misdirected
+        )
         if owed and all(answer is not None for answer in owed.values()):
             suppressed.update(
                 {
-                    decision.decision_id: next(answer for answer in owed.values() if answer)
-                    for decision in result.decisions
-                    if decision.ticker == ticker
-                    and decision.decision in {Decision.SELL, Decision.TRIM}
-                    and decision.decision_id not in misdirected
+                    decision_id: next(answer for answer in owed.values() if answer)
+                    for decision_id in exits
                 }
             )
+        if trading_open:
+            obligations.extend(
+                Obligation(
+                    kind="exit",
+                    ticker=ticker,
+                    cause=cause,
+                    eligible=exits - suppressed.keys(),
+                    answer=answer,
+                    episode_id=holding.episode_id,
+                )
+                for cause, answer in owed.items()
+            )
+            if any(answer is None for answer in owed.values()):
+                required_exits.add(ticker)
+        if (PROTECTIVE_REASONS | {"above_realization_range"}) & set(due.get(ticker, [])):
+            obligations.append(
+                Obligation(
+                    kind="review",
+                    ticker=ticker,
+                    cause="protective_review",
+                    eligible=frozenset(),
+                    episode_id=holding.episode_id,
+                )
+            )
+    on_date = facts.observed_at.astimezone(NEW_YORK).date()
+    for item in facts.short_calls:
+        if not item.due:
+            continue
+        renewable = len(item.call.declarations) < 2
+        obligations.append(
+            Obligation(
+                kind="short_call",
+                ticker=item.call.ticker,
+                cause="due_short_call",
+                eligible=frozenset(
+                    decision.decision_id
+                    for decision in result.decisions
+                    if decision.ticker == item.call.ticker
+                    and (
+                        decision.decision == Decision.SHORT_WATCHLIST_REMOVE
+                        or decision.decision == Decision.SHORT_WATCHLIST
+                        and renewable
+                        and not short_removal_status(
+                            item.call.model_copy(
+                                update={
+                                    "declarations": [
+                                        *item.call.declarations[:-1],
+                                        item.call.declarations[-1].model_copy(
+                                            update={
+                                                "removal_conditions": (
+                                                    decision.short_removal_conditions
+                                                )
+                                            }
+                                        ),
+                                    ]
+                                }
+                            ),
+                            item.close,
+                            on_date,
+                            close_date=item.close_date,
+                        )
+                    )
+                ),
+            )
+        )
+    if (
+        trading_open
+        and result.exposure_decision is not None
+        and result.exposure_decision.action == "reduce"
+    ):
+        obligations.append(
+            Obligation(
+                kind="reduction",
+                ticker="",
+                cause="reduce",
+                eligible=frozenset(
+                    decision.decision_id
+                    for decision in result.decisions
+                    if decision.decision in _PRICED_ACTIONS
+                ),
+            )
+        )
+    owned = frozenset(
+        reservation.sale_ticker
+        for reservation in facts.baseline.reservations
+        if reservation.sale_ticker is not None
+    )
+    sales = {
+        decision.ticker: decision
+        for decision in result.decisions
+        if decision.decision in {Decision.SELL, Decision.TRIM}
+    }
+    swaps = [challenger for challenger in result.challenger_reviews if challenger.verdict == "swap"]
+    candidates = [challenger.candidate for challenger in swaps]
+    # Crisis mode pairs no swap. Otherwise a single challenge of a current holding pairs its
+    # sale with the candidate's purchase, unless another challenge names the same sale or an
+    # open swap already sells that holding.
+    valid = {
+        challenger.candidate: sales[challenger.incumbent]
+        for challenger in swaps
+        if not crisis
+        and candidates.count(challenger.candidate) == 1
+        and challenger.incumbent in facts.holdings
+        and facts.holdings[challenger.incumbent].episode_id == challenger.incumbent_episode_id
+        and challenger.incumbent not in owned
+        and challenger.incumbent in sales
+        and sales[challenger.incumbent].decision_id not in misdirected
+    }
+    named = [sale.decision_id for sale in valid.values()]
     return NormalizedReview(
         outcomes=outcomes,
         misdirected=misdirected,
         answered=frozenset(answered),
         suppressed=suppressed,
-        owned=frozenset(
-            reservation.sale_ticker
-            for reservation in facts.baseline.reservations
-            if reservation.sale_ticker is not None
+        owned=owned,
+        obligations=tuple(obligations),
+        edges={
+            decision.decision_id: valid[decision.ticker].decision_id
+            for decision in result.decisions
+            if decision.decision in {Decision.BUY, Decision.ADD}
+            and decision.decision_id not in misdirected
+            and decision.ticker in valid
+            and named.count(valid[decision.ticker].decision_id) == 1
+        },
+        funding_sales=frozenset(
+            sales[challenger.incumbent].decision_id
+            for challenger in swaps
+            if challenger.incumbent in sales
         ),
+        required_exits=frozenset(required_exits),
     )
 
 
@@ -1017,7 +1202,8 @@ class SettledReview:
     (status, reasons, intent, evaluation). ``excluded`` gives each call kept out of the orders
     its disposition, ``rejected`` each purchase policy rejected with its captured evaluation, and
     ``funding`` each purchase with an intent and the sale it is paired with. ``holdback_closures``
-    are the earlier holdbacks the committed calls answer, the only ones Commit closes.
+    are the earlier holdbacks the committed calls answer, the only ones Commit closes, and
+    ``gaps`` what still holds purchases back beside the final calls.
     """
 
     final: AuthoredOutput
@@ -1026,6 +1212,7 @@ class SettledReview:
     rejected: Mapping[str, PolicyEvaluationRecord]
     funding: Mapping[str, str]
     holdback_closures: frozenset[str]
+    gaps: Mapping[str, str] = dataclass_field(default_factory=dict)
 
 
 def holdback_closures(
@@ -1047,6 +1234,169 @@ def holdback_closures(
     return frozenset(
         decision_id for decision_id, ticker in holdbacks if ticker in committed | verdicts
     )
+
+
+def authorize(bound: AccountFacts, normalized: NormalizedReview, settled: SettledReview) -> None:
+    """Verify the exact orders a live review will place, from its three results alone.
+
+    Nothing here is selected or looked up: each check recomputes arithmetic or a relationship
+    the results already fix. An obligation left unanswered raises ``insufficient_research``;
+    any other failure, ``submission_blocked``. Cash, holding slots and theme weight are judged
+    only when the orders raise exposure, so an excess the account already carries never blocks
+    a sale.
+    """
+    drafts = {decision.decision_id: decision for decision in settled.final.decisions}
+    ordered = {
+        decision_id
+        for decision_id, (_, _, intent, _) in settled.outcomes.items()
+        if intent and decision_id in drafts
+    }
+    approved = {
+        decision_id
+        for decision_id, (status, _, _, _) in settled.outcomes.items()
+        if status in _APPROVED_STATUSES
+    }
+    weights = {ticker: holding.weight for ticker, holding in bound.holdings.items()}
+    orders = [drafts[decision_id] for decision_id in sorted(ordered)]
+    increasing = [order for order in orders if order.decision in {Decision.BUY, Decision.ADD}]
+    blocked = ValueError("authorization failed")
+    if ordered & settled.excluded.keys():
+        raise blocked
+    # A sale or trim must be of a holding the bound account has, in its current episode.
+    if any(
+        order.decision in {Decision.SELL, Decision.TRIM} and order.ticker not in bound.holdings
+        for order in orders
+    ):
+        raise blocked
+    if any(not _moves_holding(order, weights.get(order.ticker)) for order in orders):
+        raise blocked
+    for obligation in normalized.obligations:
+        if obligation.kind == "exit":
+            answered = obligation.answer is not None or bool(
+                obligation.eligible & ordered & approved
+            )
+        elif obligation.kind == "review":
+            answered = normalized.outcomes.get(obligation.episode_id or "") in {
+                "replacement",
+                "restored",
+            }
+        elif obligation.kind == "short_call":
+            answered = bool(obligation.eligible & approved)
+        else:
+            legs = [drafts[item] for item in sorted(obligation.eligible & ordered & approved)]
+            answered = any(leg.decision in {Decision.SELL, Decision.TRIM} for leg in legs) and (
+                sum(leg.final_target_weight - weights.get(leg.ticker, 0.0) for leg in legs) < 0
+            )
+        if not answered:
+            raise RunnerFailure("insufficient_research")
+    if settled.gaps and increasing:
+        raise blocked
+    # Each purchase keeps the exact sale its dependency names, and a sale kept only to fund a
+    # purchase goes only with it. One holding funds one purchase, open ones included.
+    for purchase, sale in normalized.edges.items():
+        if purchase in ordered and (
+            settled.funding.get(purchase) != sale or sale not in ordered & approved
+        ):
+            raise blocked
+    funded_sales = [
+        settled.funding[order.decision_id]
+        for order in increasing
+        if order.decision_id in settled.funding
+    ]
+    if len(funded_sales) != len(set(funded_sales)) or any(
+        drafts[sale].ticker in normalized.owned for sale in funded_sales
+    ):
+        raise blocked
+    if any(
+        order.decision_id in normalized.funding_sales
+        and order.ticker not in normalized.required_exits
+        and order.decision_id not in funded_sales
+        for order in orders
+    ):
+        raise blocked
+    if not increasing:
+        return
+
+    def proceeds(ticker: str | None, target: float | None) -> float:
+        return max(0.0, weights.get(ticker or "", 0.0) - (target or 0.0)) if ticker else 0.0
+
+    reservations = bound.baseline.reservations
+    reserved = sum(
+        max(
+            0.0,
+            reservation.target
+            - weights.get(reservation.ticker, 0.0)
+            - proceeds(reservation.sale_ticker, reservation.sale_target),
+        )
+        for reservation in reservations
+    )
+    needed = sum(
+        max(
+            0.0,
+            order.final_target_weight
+            - weights.get(order.ticker, 0.0)
+            - (
+                proceeds(
+                    drafts[settled.funding[order.decision_id]].ticker,
+                    drafts[settled.funding[order.decision_id]].final_target_weight,
+                )
+                if order.decision_id in settled.funding
+                else 0.0
+            ),
+        )
+        for order in increasing
+    )
+    if (
+        needed > 0
+        and needed + reserved > bound.snapshot.buying_power / bound.snapshot.account_equity
+    ):
+        raise blocked
+    entrants = {reservation.ticker for reservation in reservations} | {
+        order.ticker for order in increasing
+    }
+    entrants -= weights.keys()
+    # A holding sold outright under a pending entrant frees one slot for that entrant alone.
+    outgoing: dict[str, set[str]] = {}
+    for reservation in reservations:
+        if reservation.full_sale and reservation.sale_ticker in weights:
+            outgoing.setdefault(reservation.ticker, set()).add(reservation.sale_ticker or "")
+    for order in increasing:
+        paired = drafts.get(settled.funding.get(order.decision_id, ""))
+        if (
+            paired is not None
+            and paired.decision == Decision.SELL
+            and paired.final_target_weight == 0
+            and paired.ticker in weights
+        ):
+            outgoing.setdefault(order.ticker, set()).add(paired.ticker)
+    credited: set[str] = set()
+    for incoming in sorted(entrants):
+        free = sorted(outgoing.get(incoming, set()) - credited)
+        if free:
+            credited.add(free[0])
+    if len(weights) - len(credited) + len(entrants) > MAX_HOLDINGS:
+        raise blocked
+    themes = {ticker: holding.primary_theme_id for ticker, holding in bound.holdings.items()}
+    projected: dict[str | None, float] = {}
+    for ticker, weight in weights.items():
+        projected[themes[ticker]] = projected.get(themes[ticker], 0.0) + weight
+    for reservation in reservations:
+        projected[reservation.primary_theme_id] = projected.get(
+            reservation.primary_theme_id, 0.0
+        ) + max(0.0, reservation.target - weights.get(reservation.ticker, 0.0))
+    for order in orders:
+        if order.decision_id not in approved:
+            continue
+        theme = themes.get(order.ticker, order.primary_theme_id)
+        projected[theme] = (
+            projected.get(theme, 0.0) + order.final_target_weight - weights.get(order.ticker, 0.0)
+        )
+    if any(
+        projected.get(themes.get(order.ticker, order.primary_theme_id), 0.0)
+        > MAX_PRIMARY_THEME_WEIGHT
+        for order in increasing
+    ):
+        raise blocked
 
 
 def _review_gap(review: AuthoredThesisReview) -> str | None:
@@ -1705,7 +2055,11 @@ def _review_shortfall(
     Reviews short of a page each can't move a range, so the stated one decides every breach.
     """
     snapshot = facts.snapshot if facts is not None else None
-    normalized = normalize(run, result, facts, activity) if facts is not None else None
+    normalized = (
+        normalize(run, result, facts, activity, trading_open=trading_open, crisis=crisis)
+        if facts is not None
+        else None
+    )
     answered = normalized.answered if normalized is not None else frozenset()
     held = frozenset(
         [position.ticker for position in (snapshot or _starting_snapshot(conn, run)).positions]
@@ -2050,7 +2404,11 @@ def execute_attempt(
             raise RunnerFailure("insufficient_research")
         authored, authored_gaps = result, frozenset(gaps)
         normalized = (
-            normalize(judged, authored, captured, activity) if captured is not None else None
+            normalize(
+                judged, authored, captured, activity, trading_open=trading_open, crisis=crisis
+            )
+            if captured is not None
+            else None
         )
         due: list[dict[str, Any]] = []
         due_reasons: dict[str, list[str]] = {}
@@ -2125,62 +2483,22 @@ def execute_attempt(
             else set()
         )
         unsubmittable = unsubmittable_calls(result, trading_open=trading_open)
-        sales = {
-            decision.ticker: decision
-            for decision in result.decisions
-            if decision.decision in {Decision.SELL, Decision.TRIM}
-        }
         # Every sale a swap challenge names only funds its purchase, whether or not the
-        # challenge holds up. Crisis mode pairs no swap, and only a single, valid challenge of a
-        # current holding pairs one; a sale two challenges name funds neither.
+        # challenge holds up; the normalized review pairs each purchase with its one valid sale.
         authored_swaps = [
             (challenger.candidate, challenger.incumbent)
             for challenger in result.challenger_reviews
             if challenger.verdict == "swap" and run.mode == "live"
         ]
         challenged = [candidate for candidate, _ in authored_swaps]
-        swaps = (
-            {}
-            if crisis or current_episodes is None
-            else {
-                challenger.candidate: challenger.incumbent
-                for challenger in result.challenger_reviews
-                if challenger.verdict == "swap"
-                and challenged.count(challenger.candidate) == 1
-                and current_episodes.get(challenger.incumbent) == challenger.incumbent_episode_id
-                # A holding an open swap already sells funds no second purchase.
-                and (normalized is None or challenger.incumbent not in normalized.owned)
-            }
+        drafts = {decision.decision_id: decision for decision in result.decisions}
+        funding = (
+            {purchase: drafts[sale] for purchase, sale in normalized.edges.items()}
+            if normalized is not None
+            else {}
         )
-        named = [incumbent for incumbent in swaps.values() if incumbent in sales]
-        funding = {
-            decision.decision_id: sales[swaps[decision.ticker]]
-            for decision in result.decisions
-            if decision.decision in increasing
-            and swaps.get(decision.ticker) in sales
-            and named.count(swaps[decision.ticker]) == 1
-        }
-
-        def exits_required(account: AccountFacts | None) -> frozenset[str]:
-            """The sales the review couldn't stand without, judged on this account."""
-            return frozenset(
-                ticker
-                for ticker, sale in sales.items()
-                if _review_shortfall(
-                    conn,
-                    judged,
-                    result.model_copy(
-                        update={"decisions": [item for item in result.decisions if item != sale]}
-                    ),
-                    activity,
-                    required,
-                    trading_open,
-                    clock,
-                    crisis,
-                    account,
-                )[0]
-                is not None
-            )
+        required_exits = normalized.required_exits if normalized is not None else frozenset()
+        funding_sales = set(normalized.funding_sales) if normalized is not None else set()
 
         def funding_feasibility(facts: AccountFacts) -> tuple[bool, ...]:
             """Whether each purchase, with its own sale, and all of them together fit the cash."""
@@ -2204,11 +2522,7 @@ def execute_attempt(
                 for purchase in purchases
             ) + (unfunded_purchases(conn, judged, result, snapshot=facts.snapshot) is None,)
 
-        required_exits = exits_required(captured)
         feasible = funding_feasibility(captured) if captured is not None else ()
-        funding_sales = {
-            sales[incumbent].decision_id for _, incumbent in authored_swaps if incumbent in sales
-        }
         set_aside: dict[str, str] = {}
         for decision in result.decisions:
             if decision.decision_id in unsubmittable:
@@ -2392,7 +2706,6 @@ def execute_attempt(
         # partway would otherwise leave some of its live orders for the executor, and a retry
         # decides in a new namespace, so it could place the same trade again.
         # Every authorization after Bind runs on the bound account.
-        account = reviewed
         bound = captured
         holdbacks: tuple[tuple[str, str], ...] = ()
         with immediate(conn):
@@ -2408,13 +2721,19 @@ def execute_attempt(
                 )
                 if (
                     bound_shortfall is not None
-                    or normalize(judged, authored, bound, activity) != normalized
+                    or normalize(
+                        judged,
+                        authored,
+                        bound,
+                        activity,
+                        trading_open=trading_open,
+                        crisis=crisis,
+                    )
+                    != normalized
                     or frozenset(bound_gaps) != authored_gaps
-                    or exits_required(bound) != required_exits
                     or funding_feasibility(bound) != feasible
                 ):
                     raise ValueError("snapshot_stale")
-                account = bound.snapshot
             holdbacks = (
                 bound.holdbacks
                 if bound is not None
@@ -2515,86 +2834,41 @@ def execute_attempt(
                     {item.ticker for item in final.decisions}
                     | {item.ticker for item in result.decisions if item.decision_id in rejected},
                 ),
+                gaps=gaps_beside(final),
             )
-            # Authorize, from the final set alone: every obligation answered by an approved
-            # call, no excluded call back in, no purchase beside a gap, and every purchase
-            # funded.
-            approved = {
-                decision_id
-                for decision_id, (status, _, intent, _) in rehearsed.items()
-                if status
-                in {DecisionStatus.POLICY_APPROVED.value, DecisionStatus.ORDER_INTENT_CREATED.value}
-            }
-            answered = final.model_copy(
-                update={
-                    "decisions": [item for item in final.decisions if item.decision_id in approved]
+            if bound is not None and normalized is not None:
+                authorize(bound, normalized, settled)
+            else:
+                # A paper review places no live order, but it still owes its answers to approved
+                # calls, and nothing kept out goes back in or buys beside a gap.
+                approved = {
+                    decision_id
+                    for decision_id, (status, _, _, _) in rehearsed.items()
+                    if status in _APPROVED_STATUSES
                 }
-            )
-            owed = _review_shortfall(
-                conn, judged, answered, activity, required, trading_open, clock, crisis, bound
-            )[0]
-            gaps_left = gaps_beside(settled.final)
-            if owed is not None:
-                raise RunnerFailure("insufficient_research")
-            ordered = {item for item, (_, _, intent, _) in rehearsed.items() if intent}
-            weights = (
-                {
-                    position.ticker: position.market_value / account.account_equity
-                    for position in account.positions
-                    if position.market_value > 0
-                }
-                if account is not None
-                else {}
-            )
-            # An authored reduction is a promise to lower invested weight, owed or not: the
-            # orders that survive must do it, from the bound weights to their targets.
-            if (
-                account is not None
-                and result.exposure_decision is not None
-                and result.exposure_decision.action == "reduce"
-                and sum(
-                    item.final_target_weight - weights.get(item.ticker, 0.0)
-                    for item in final.decisions
-                    if item.decision_id in ordered
+                answered = final.model_copy(
+                    update={
+                        "decisions": [
+                            item for item in final.decisions if item.decision_id in approved
+                        ]
+                    }
                 )
-                >= 0
-            ):
-                raise RunnerFailure("insufficient_research")
-            buy_of = {sale.decision_id: buy for buy, sale in funding.items()}
-            if (
-                ordered & set(rejected)
-                # A live sale or trim must be of a holding the bound account has, in its current
-                # episode.
-                or any(
-                    item.decision in {Decision.SELL, Decision.TRIM}
-                    and item.decision_id in ordered
-                    and (
-                        item.ticker not in weights
-                        or current_episodes is None
-                        or item.ticker not in current_episodes
-                    )
-                    for item in final.decisions
-                    if run.mode == "live"
-                )
-                or (
-                    gaps_left
+                if (
+                    _review_shortfall(
+                        conn, judged, answered, activity, required, trading_open, clock, crisis
+                    )[0]
+                    is not None
+                ):
+                    raise RunnerFailure("insufficient_research")
+                ordered = {item for item, (_, _, intent, _) in rehearsed.items() if intent}
+                if ordered & settled.excluded.keys() or (
+                    settled.gaps
                     and any(
                         item.decision in increasing and item.decision_id in ordered
                         for item in final.decisions
                     )
-                )
-                or any(
-                    sale in ordered
-                    and buy_of[sale] not in ordered
-                    and sales_ticker not in required_exits
-                    for sale, sales_ticker in (
-                        (item.decision_id, item.ticker) for item in final.decisions
-                    )
-                    if sale in buy_of
-                )
-                or unfunded_purchases(conn, judged, answered, snapshot=account)
-            ):
-                raise ValueError("authorization failed")
+                ):
+                    raise ValueError("authorization failed")
             # Commit: the real submission must match the last rehearsal call for call.
             committed = submit_all(final)
             if {key: value[:3] for key, value in committed.items()} != {
