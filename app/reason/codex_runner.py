@@ -294,6 +294,7 @@ def run_codex(
         started = time.monotonic()
         last_pulse = started - 10
         cleanup_failure: RunnerFailure | None = None
+        exited_with_error = False
         try:
             if sys.platform == "win32":
                 tree = WindowsProcessTree(process.pid)
@@ -310,8 +311,7 @@ def run_codex(
                     pulse()
                     last_pulse = current
                 time.sleep(0.05)
-            if process.returncode != 0:
-                raise RunnerFailure("runner_failed")
+            exited_with_error = process.returncode != 0
         finally:
             if tree is not None:
                 tree.close()
@@ -331,6 +331,17 @@ def run_codex(
                 if reader.is_alive():
                     cleanup_failure = RunnerFailure("subprocess_pipe_cleanup_failed")
             prompt_stream.close()
+        if exited_with_error:
+            # Codex reports an exhausted account only in its output; every review until the
+            # reset would fail the same way, so it's named apart from a transient failure.
+            output = b"".join(
+                path.read_bytes()
+                for path in (log_dir / "events.jsonl", log_dir / "stderr.log")
+                if path.is_file()
+            )
+            raise RunnerFailure(
+                "runner_usage_limit" if b"usage limit" in output.lower() else "runner_failed"
+            )
         if cleanup_failure is not None:
             raise cleanup_failure
         if reader_errors:

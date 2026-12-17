@@ -334,6 +334,7 @@ def finish(
         "intake_too_large",
         "runner_timeout",
         "runner_failed",
+        "usage_limit",
         "log_write_failed",
         "subprocess_pipe_cleanup_failed",
         "operator_canceled",
