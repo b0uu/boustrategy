@@ -1553,6 +1553,7 @@ def execute_attempt(
             "runner_timeout": ("timed_out", "runner_timeout"),
             "runner_canceled": ("canceled", "operator_canceled"),
             "runner_failed": ("failed", "runner_failed"),
+            "runner_usage_limit": ("failed", "usage_limit"),
             "subprocess_pipe_cleanup_failed": ("failed", "subprocess_pipe_cleanup_failed"),
             "log_write_failed": ("failed", "log_write_failed"),
             "output_too_large": ("failed", "invalid_output"),

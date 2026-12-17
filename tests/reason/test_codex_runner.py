@@ -228,3 +228,82 @@ def test_observed_model_skips_a_lone_surrogate_and_keeps_the_earlier_report(
 
     assert observed_model_from_events(earlier) == "reported-model"
     assert observed_model_from_events(alone) is None
+
+
+@pytest.mark.parametrize(
+    ("stream", "message", "reason"),
+    [
+        ("stdout", '{"type":"error","message":"You’ve hit your usage limit."}', "usage"),
+        ("stderr", "ERROR: You've hit your usage limit. Try again later.", "usage"),
+        ("stderr", "ERROR: something else broke", "other"),
+    ],
+)
+def test_a_session_that_hits_the_codex_usage_limit_is_named_apart_from_other_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: str, message: str, reason: str
+) -> None:
+    script = tmp_path / "fake.py"
+    script.write_text(
+        f"import sys; sys.{stream}.buffer.write({message.encode()!r} + b'\\n'); sys.exit(1)",
+        encoding="utf-8",
+    )
+    real_popen = subprocess.Popen
+
+    def fake(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        return real_popen([sys.executable, str(script)], **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr("app.reason.codex_runner.subprocess.Popen", fake)
+    expected = "^runner_usage_limit$" if reason == "usage" else "^runner_failed$"
+    with pytest.raises(RunnerFailure, match=expected):
+        run_codex("intake", model="model", log_dir=tmp_path / "logs")
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # Research that merely mentions usage limits, then an unrelated failure.
+        'import sys; print(\'{"type":"item.completed","item":{"type":"agent_message",'
+        '"text":"Subscribers hit your usage limit sooner on Plus."}}\'); sys.exit(1)',
+        # A malformed event quoting the phrase.
+        'import sys; print(\'{"type":[],"message":"hit your usage limit"}\'); sys.exit(1)',
+        # The phrase split across the two streams.
+        "import sys; sys.stdout.write('hit your usage '); sys.stderr.write('limit'); sys.exit(1)",
+    ],
+)
+def test_a_failure_beside_text_about_usage_limits_is_not_called_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    fake_script = tmp_path / "fake.py"
+    fake_script.write_text(script, encoding="utf-8")
+    real_popen = subprocess.Popen
+
+    def fake(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        return real_popen([sys.executable, str(fake_script)], **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr("app.reason.codex_runner.subprocess.Popen", fake)
+    with pytest.raises(RunnerFailure, match="^runner_failed$"):
+        run_codex("intake", model="model", log_dir=tmp_path / "logs")
+
+
+def test_an_unreadable_event_log_still_lets_stderr_name_the_usage_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_script = tmp_path / "fake.py"
+    fake_script.write_text(
+        'import sys; sys.stderr.write("ERROR: You\'ve hit your usage limit."); sys.exit(1)',
+        encoding="utf-8",
+    )
+    real_popen = subprocess.Popen
+    real_read = Path.read_bytes
+
+    def fake(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        return real_popen([sys.executable, str(fake_script)], **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    def read_bytes(path: Path) -> bytes:
+        if path.name == "events.jsonl":
+            raise PermissionError("log unavailable")
+        return real_read(path)
+
+    monkeypatch.setattr("app.reason.codex_runner.subprocess.Popen", fake)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    with pytest.raises(RunnerFailure, match="^runner_usage_limit$"):
+        run_codex("intake", model="model", log_dir=tmp_path / "logs")

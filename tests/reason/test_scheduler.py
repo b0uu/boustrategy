@@ -1003,3 +1003,38 @@ def test_a_prepared_live_review_waits_on_a_newer_digest_in_flight_before_authori
     conn.commit()
     assert [item["status"] for item in tick(NOW + timedelta(minutes=3))] == ["no_action"]
     conn.close()
+
+
+def test_a_review_that_hits_the_codex_usage_limit_is_recorded_so_and_never_auto_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "limit.db")
+    _, receipt_path = _scheduled_paper(conn, tmp_path, "limit-close")
+    monkeypatch.setattr(scheduler, "_completed_digest_runs", lambda *args, **kwargs: ["digest"])
+    prompts: list[str] = []
+
+    def exhausted(prompt: str, **kwargs: object) -> AuthoredOutput:
+        prompts.append(prompt)
+        raise RunnerFailure("runner_usage_limit")
+
+    def tick(moment: datetime) -> list[dict[str, object]]:
+        return scheduler.execute_due(
+            conn,
+            "limit-close",
+            "model",
+            moment,
+            output_dir=tmp_path / "limit-intakes",
+            log_root=tmp_path / "limit-logs",
+            digest_dir=tmp_path,
+            paper_intake=receipt_path,
+            runner=exhausted,
+            clock=lambda: moment,
+        )
+
+    assert [item["status"] for item in tick(NOW)] == ["failed"]
+    assert tick(NOW + timedelta(minutes=5)) == []
+    assert len(prompts) == 1
+    assert conn.execute(
+        "SELECT attempt_number, status, reason FROM runtime_attempts"
+    ).fetchall() == [(1, "failed", "usage_limit")]
+    conn.close()

@@ -222,3 +222,33 @@ def test_every_session_states_its_reasoning_effort_instead_of_inheriting_codex_c
             run=_fake_run(json.dumps({"answer": "ok"}), seen={}),
             reasoning_effort="maximal",
         )
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_session_that_hits_the_codex_usage_limit_says_so(tmp_path: Path, stream: str) -> None:
+    message = (
+        "ERROR: You’ve hit your usage limit. Upgrade to Pro or try again at Dec 19th, 2026 4:50 AM."
+    ).encode()
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            message if stream == "stdout" else b"",
+            message if stream == "stderr" else b"other trouble",
+        )
+
+    with pytest.raises(BrokerSessionFailure, match="^session_usage_limit$"):
+        run_broker_session("x", schema=Reply, model="m", codex_home=tmp_path, run=run)
+
+
+def test_a_session_failure_beside_text_about_usage_limits_is_not_called_one(
+    tmp_path: Path,
+) -> None:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            argv, 1, b"Robinhood API usage limits apply; hit your usage ", b"limit"
+        )
+
+    with pytest.raises(BrokerSessionFailure, match="^session_exit_1$"):
+        run_broker_session("x", schema=Reply, model="m", codex_home=tmp_path, run=run)
