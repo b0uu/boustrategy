@@ -144,6 +144,20 @@ def test_verify_renders_a_run_routed_again_after_its_digest(
     conn.close()
 
 
+def test_verify_renders_a_routed_run_whose_existing_digest_is_not_utf8(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conn = connect(tmp_path / "synthetic.db")
+    _run(conn, "2026-07-20-morning", "routed")
+    (tmp_path / "2026-07-20.md").write_bytes(b"# X digest\n\xff\xfe\n")
+
+    _cmd_verify(conn, "morning", date(2026, 7, 20), digest_dir=str(tmp_path))
+
+    assert conn.execute("SELECT status FROM x_runs").fetchone()[0] == "digested"
+    assert "rendered the digest it was missing" in capsys.readouterr().out
+    conn.close()
+
+
 def test_cycle_retries_failed_run(tmp_path: Path) -> None:
     conn = connect(tmp_path / "synthetic.db")
     _run(conn, "2026-07-20-morning", "failed")
@@ -1291,6 +1305,28 @@ def test_render_digest_that_cannot_swap_raises_and_leaves_no_transaction_open(
         "2026-07-20-midday": "routed",
     }
     assert not (tmp_path / "digest.md").exists()
+    conn.close()
+
+
+def test_render_digest_that_fails_to_publish_otherwise_leaves_no_transaction_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _superseded_morning_and_routed_midday(tmp_path / "synthetic.db")
+    conn = connect(tmp_path / "synthetic.db")
+
+    def disk_full(source: str, target: str) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("app.x.pipeline.os.replace", disk_full)
+
+    with pytest.raises(OSError, match="No space"):
+        render_digest(conn, date(2026, 7, 20), tmp_path / "digest.md")
+
+    assert conn.in_transaction is False
+    assert dict(conn.execute("SELECT run_id, status FROM x_runs").fetchall()) == {
+        "2026-07-20-morning": "exported",
+        "2026-07-20-midday": "routed",
+    }
     conn.close()
 
 

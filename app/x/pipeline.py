@@ -535,17 +535,20 @@ def render_digest(
         # Published whole or not at all, and only the runs whose routed evidence this render read
         # are certified digested.
         staged = path.with_name(path.name + ".tmp")
-        staged.write_text(text, encoding="utf-8")
-        for attempt in range(1, PUBLISH_ATTEMPTS + 1):
-            try:
-                os.replace(staged, path)
-                break
-            except PermissionError:
-                if attempt == PUBLISH_ATTEMPTS:
-                    # Nothing was published, so no superseded mark or certification stands.
-                    conn.rollback()
-                    raise
-                time.sleep(PUBLISH_RETRY_SECONDS)
+        try:
+            staged.write_text(text, encoding="utf-8")
+            for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+                try:
+                    os.replace(staged, path)
+                    break
+                except PermissionError:
+                    if attempt == PUBLISH_ATTEMPTS:
+                        raise
+                    time.sleep(PUBLISH_RETRY_SECONDS)
+        except BaseException:
+            # Nothing was published, so no superseded mark or certification stands.
+            conn.rollback()
+            raise
         if certify:
             conn.executemany(
                 "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
