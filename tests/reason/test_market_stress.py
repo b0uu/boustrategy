@@ -4568,21 +4568,18 @@ def test_implementation_round_1_reproductions(
     conn.close()
 
 
-_ROUND_2 = pytest.mark.xfail(strict=True, reason="049b implementation round 2")
-
-
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param("invalid", marks=_ROUND_2),
-        pytest.param("broker", marks=_ROUND_2),
-        pytest.param("new", marks=_ROUND_2),
-        pytest.param("trim", marks=_ROUND_2),
+        "invalid",
+        "broker",
+        "new",
+        "trim",
         "control",
         "short-now",
-        pytest.param("short-future", marks=_ROUND_2),
-        pytest.param("cancel", marks=_ROUND_2),
-        pytest.param("old", marks=_ROUND_2),
+        "short-future",
+        "cancel",
+        "old",
     ],
 )
 def test_implementation_round_2_reproductions(
@@ -4758,4 +4755,48 @@ def test_implementation_round_2_reproductions(
         assert [holding["reasons"] for holding in account_facts(conn, run, lambda: later).due] == [
             ["below_invalidation_price"]
         ]
+    conn.close()
+
+
+def test_a_working_sale_answers_a_breach_ahead_of_a_filled_one(tmp_path: Path) -> None:
+    from tests.storage.test_holding_reviews import snapshot_at
+
+    # NVDA fell below its $240 floor; a trim filled, then a second trim was left pending when
+    # the broker session failed. A further NVDA sale is redundant while that one is working.
+    conn = connect(tmp_path / "boustrategy.db")
+    hour = timedelta(hours=1)
+    snapshot_at(conn, tmp_path, WEDNESDAY_MIDDAY - 3 * hour, {"NVDA": (0.1, 200, 230)})
+    episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY, "codex")["NVDA"]["episode_id"]
+    review(conn, episode, "NVDA", WEDNESDAY_MIDDAY - 3 * hour, prices=(300, 340, 240))
+    _sale(conn, "filled", "TRIM", 0.15, WEDNESDAY_MIDDAY - 2 * hour, "FILLED")
+    _sale(conn, "working", "TRIM", 0.1, WEDNESDAY_MIDDAY - hour)
+    conn.commit()
+    run = live_review(conn, tmp_path)
+    save_run(conn, run)
+
+    def author(prompt: str, **kwargs: Any) -> AuthoredOutput:
+        events(kwargs["log_dir"], opens=1)
+        namespace = prompt.split("Decision namespace: ")[1].splitlines()[0]
+        return AuthoredOutput(
+            decisions=[decision(namespace, "NVDA", "SELL", 0.0)],
+            public_summary="Sold NVDA.",
+        )
+
+    attempt = execute_attempt(
+        conn,
+        run.run_id,
+        "review-model",
+        profile=_profile(),
+        runner=author,
+        clock=lambda: WEDNESDAY_MIDDAY,
+        log_root=tmp_path / "logs",
+    )
+
+    new = conn.execute(
+        "SELECT ticker FROM order_intents WHERE decision_id NOT IN ('filled', 'working')"
+    ).fetchall()
+    (ledger,) = conn.execute("SELECT ledger_json FROM review_ledgers").fetchone()
+    answered = json.loads(ledger)["answered_by_earlier_sale"]
+    assert (attempt.status, new) == ("completed", [])
+    assert [(item["cause"], item["answered_by"]) for item in answered] == [("breach", "oi_working")]
     conn.close()

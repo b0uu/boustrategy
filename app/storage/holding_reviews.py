@@ -294,31 +294,34 @@ def _sold_since(
     filled answers an obligation that arose before it, but not, through the ``outright``
     exception, a crossing that came after it.
     """
+    # A sale still working is preferred to one that filled, so that it is the answer a further
+    # sale is judged redundant against.
     row = conn.execute(
-        "SELECT o.order_intent_id FROM order_intents o LEFT JOIN decision_records d "
-        "ON d.decision_id=o.decision_id WHERE o.execution_mode='LIVE' "
-        "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
-        "AND (? OR (d.decision='SELL' "
-        "AND json_extract(d.record_json, '$.final_target_weight')=0)) "
-        "AND julianday(o.created_at)>=julianday(?) AND julianday(o.created_at)<=julianday(?) "
-        "AND (COALESCE((SELECT e.status FROM broker_execution_events e "
+        "SELECT intent_id FROM (SELECT o.order_intent_id AS intent_id, o.created_at, "
+        "COALESCE((SELECT e.status FROM broker_execution_events e "
         "WHERE e.order_intent_id=o.order_intent_id AND julianday(e.occurred_at)<=julianday(?) "
         "ORDER BY julianday(e.occurred_at) DESC, e.rowid DESC LIMIT 1), "
         "CASE WHEN EXISTS (SELECT 1 FROM broker_execution_records r "
         "WHERE r.order_intent_id=o.order_intent_id "
         "AND julianday(r.submitted_at)<=julianday(?)) THEN 'UNKNOWN' "
-        "WHEN julianday(o.created_at)>=julianday(?) THEN 'PENDING' END) "
-        "IN ('PENDING', 'SUBMITTED', 'PARTIALLY_FILLED', ?)) "
-        "ORDER BY julianday(o.created_at), o.order_intent_id LIMIT 1",
+        "WHEN julianday(o.created_at)>=julianday(?) THEN 'PENDING' END) AS status "
+        "FROM order_intents o LEFT JOIN decision_records d "
+        "ON d.decision_id=o.decision_id WHERE o.execution_mode='LIVE' "
+        "AND o.execution_profile_id=? AND o.ticker=? AND o.side='SELL' "
+        "AND (? OR (d.decision='SELL' "
+        "AND json_extract(d.record_json, '$.final_target_weight')=0)) "
+        "AND julianday(o.created_at)>=julianday(?) AND julianday(o.created_at)<=julianday(?)) "
+        "WHERE status IN ('PENDING', 'SUBMITTED', 'PARTIALLY_FILLED', ?) "
+        "ORDER BY status='FILLED', julianday(created_at), intent_id LIMIT 1",
         (
+            until.isoformat(),
+            until.isoformat(),
+            session_open.isoformat(),
             execution_profile_id,
             ticker,
             not outright,
             since,
             until.isoformat(),
-            until.isoformat(),
-            until.isoformat(),
-            session_open.isoformat(),
             "PENDING" if outright else "FILLED",
         ),
     ).fetchone()
@@ -531,7 +534,17 @@ def holdings_due(
             ):
                 if limit is None:
                     continue
-                breached = _stretch_start(history, opened_at, limit=limit, above=above)
+                # A boundary breaches from when it was stated, never earlier, and a sale made
+                # before this episode opened answers nothing in it.
+                set_at = max(
+                    opened_at,
+                    datetime.fromisoformat(
+                        stated["bound_set_at"][
+                            "realization_price_high" if above else "invalidation_price"
+                        ]
+                    ),
+                )
+                breached = _stretch_start(history, set_at, limit=limit, above=above)
                 if breached is None:
                     continue
                 answer = _sold_since(
@@ -545,9 +558,7 @@ def holdings_due(
                     conn,
                     snapshot.execution_profile_id,
                     ticker,
-                    stated["bound_set_at"][
-                        "realization_price_high" if above else "invalidation_price"
-                    ],
+                    set_at.isoformat(),
                     prepared_at,
                     session_open,
                     outright=True,

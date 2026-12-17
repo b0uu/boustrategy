@@ -134,8 +134,10 @@ def short_watchlist_history(
     execution_mode: str,
     execution_profile_id: str | None = None,
     execution_profile_ids: Collection[str] | None = None,
+    as_of: datetime | None = None,
 ) -> list[ShortCall]:
-    """Each profile's calls, oldest first; ``execution_profile_ids`` limits them to those profiles.
+    """Each profile's calls, oldest first; ``execution_profile_ids`` limits them to those profiles,
+    and ``as_of`` to the declarations and removals made by then.
 
     An empty ``execution_profile_ids`` for LIVE names no live profile, so there is nothing to show.
     """
@@ -157,10 +159,18 @@ def short_watchlist_history(
           AND json_extract(e.evaluation_json, '$.approved') = 1
           AND json_extract(e.evaluation_json, '$.execution_mode') = ?
           AND (? IS NULL OR json_extract(e.evaluation_json, '$.execution_profile_id') = ?)
+          AND (? IS NULL OR julianday(d.created_at) <= julianday(?))
           {profile_filter}
         ORDER BY julianday(d.created_at), d.decision_id
         """,
-        (execution_mode, execution_profile_id, execution_profile_id, *profiles),
+        (
+            execution_mode,
+            execution_profile_id,
+            execution_profile_id,
+            as_of and as_of.isoformat(),
+            as_of and as_of.isoformat(),
+            *profiles,
+        ),
     ).fetchall()
     calls: list[ShortCall] = []
     # Two profiles shorting the same ticker hold separate calls; one's removal never closes the

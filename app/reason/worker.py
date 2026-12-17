@@ -777,9 +777,10 @@ def account_facts(
             "(SELECT s.buy_decision_id FROM swap_pairs s WHERE s.sell_decision_id=o.decision_id) "
             "FROM order_intents o JOIN decision_records d ON d.decision_id=o.decision_id "
             "LEFT JOIN broker_execution_records r ON r.order_intent_id=o.order_intent_id "
+            "AND julianday(r.submitted_at)<=julianday(?) "
             "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='SELL' "
             "AND julianday(o.created_at)<=julianday(?) ORDER BY o.order_intent_id",
-            (observed_at.isoformat(), profile, observed_at.isoformat()),
+            (observed_at.isoformat(), observed_at.isoformat(), profile, observed_at.isoformat()),
         ):
             created = datetime.fromisoformat(created_at)
             holding = holdings.get(ticker)
@@ -838,7 +839,7 @@ def account_facts(
         )
         on_date = observed_at.astimezone(NEW_YORK).date()
         short_calls = []
-        for call in short_watchlist_history(conn, "LIVE", profile):
+        for call in short_watchlist_history(conn, "LIVE", profile, as_of=observed_at):
             if call.removed_at is not None:
                 continue
             bars = get_daily_prices(conn, call.ticker, end=on_date)
@@ -1029,12 +1030,26 @@ def normalize(
             for sale in facts.sales
             if sale.episode_id == holding.episode_id and sale.state in {"pending", "open"}
         ]
+        # An earlier answer the due list recorded counts only if it is a sale of this episode.
+        recorded = {
+            reason: answer
+            for (answered_ticker, reason), answer in facts.answers.items()
+            if answered_ticker == ticker
+            and any(
+                sale.intent_id == answer and sale.episode_id == holding.episode_id
+                for sale in facts.sales
+            )
+        }
         review = reviews.get(ticker)
         owed: dict[str, str | None] = {}
-        if "invalidated_without_exit" in due.get(ticker, []) or (
-            review is not None and review.state == "invalidated"
+        if (
+            "invalidated_without_exit" in due.get(ticker, [])
+            or "invalidated_without_exit" in recorded
+            or (review is not None and review.state == "invalidated")
         ):
-            owed["invalidation"] = working[0].intent_id if working else None
+            owed["invalidation"] = (
+                working[0].intent_id if working else recorded.get("invalidated_without_exit")
+            )
         observed = facts.stated[holding.episode_id]
         authored = review is not None and outcomes.get(review.episode_id) == "replacement"
         price = holding.price
@@ -1059,8 +1074,11 @@ def normalize(
             owed["breach"] = next(
                 (sale.intent_id for sale in working if sale.outright and sale.created_at >= set_at),
                 # The stated range's breach may already be answered by a sale made since the
-                # crossing, which the due list found and recorded.
-                None if authored else facts.answers.get((ticker, reason)),
+                # crossing, which the due list found and recorded; restating the bound unchanged
+                # keeps that answer.
+                recorded.get(reason)
+                if observed is not None and (not authored or observed[field] == bound)
+                else None,
             )
         answered.update((ticker, kind) for kind, answer in owed.items() if answer is not None)
         exits = frozenset(
@@ -1294,6 +1312,12 @@ def authorize(bound: AccountFacts, normalized: NormalizedReview, settled: Settle
     if any(not _moves_holding(order, weights.get(order.ticker)) for order in orders):
         raise blocked
     for obligation in normalized.obligations:
+        # An earlier answer must be a sale the bound account observed in the same episode.
+        if obligation.answer is not None and not any(
+            sale.intent_id == obligation.answer and sale.episode_id == obligation.episode_id
+            for sale in bound.sales
+        ):
+            raise blocked
         if obligation.kind == "exit":
             answered = obligation.answer is not None or bool(
                 obligation.eligible & ordered & approved
@@ -2933,6 +2957,10 @@ def execute_attempt(
                     )
                 ):
                     raise ValueError("authorization failed")
+            # Time alone can make a stored event current after Bind, such as a cancellation of
+            # the sale that answered an obligation, so the account is observed once more.
+            if bound is not None and account_facts(conn, run, clock).key() != bound.key():
+                raise ValueError("snapshot_stale")
             # Commit: the real submission must match the last rehearsal call for call.
             committed = submit_all(final)
             if {key: value[:3] for key, value in committed.items()} != {
