@@ -102,7 +102,6 @@ def test_intake_renders_every_section_and_does_not_mutate_database(tmp_path: Pat
         "## Regime",
         "## Pending triggers",
         "## Recent daily digests",
-        "## Pending article queue",
         "## Paper portfolio",
         "## Today's intake quota state",
         "## Upcoming calendar (7 days)",
@@ -112,6 +111,7 @@ def test_intake_renders_every_section_and_does_not_mutate_database(tmp_path: Pat
         assert section in bundle
     assert "RULES NOT YET SIGNED OFF" not in bundle
     assert "Headline 2026-06-10" in bundle
+    assert "article queue" not in bundle and "https://example.com/post-1" not in bundle
     assert json.loads((tmp_path / "out" / "portfolio.json").read_text())["equity"] == 6_120
     assert json.loads((tmp_path / "out" / "triggers.json").read_text())[0]["subject"] == "NVDA"
     conn.close()
@@ -244,25 +244,8 @@ def test_live_run_preparation_rejects_stale_initial_snapshot(tmp_path: Path) -> 
     conn.close()
 
 
-def test_intake_excludes_nonpending_future_and_stale_queue_items(tmp_path: Path) -> None:
+def test_intake_excludes_consumed_and_future_triggers(tmp_path: Path) -> None:
     conn = connect(tmp_path / "test.db")
-    for post_id in ("current", "resolved", "future", "stale"):
-        conn.execute(
-            """
-            INSERT INTO x_posts (post_id, handle, posted_at, text, url, fetched_at)
-            VALUES (?, 'analyst', '2026-06-10', ?, ?, '2026-06-10')
-            """,
-            (post_id, post_id, f"https://example.com/{post_id}"),
-        )
-    conn.executemany(
-        "INSERT INTO x_article_queue (post_id, queued_at, status) VALUES (?, ?, ?)",
-        [
-            ("current", "2026-06-10T10:00:00Z", "pending"),
-            ("resolved", "2026-06-10T10:00:00Z", "summarized"),
-            ("future", "2026-06-11T10:00:00Z", "pending"),
-            ("stale", "2026-06-05T10:00:00Z", "pending"),
-        ],
-    )
     digest_dir = tmp_path / "digests"
     digest_dir.mkdir()
     for day in ("2026-06-08", "2026-06-09", "2026-06-10"):
@@ -283,13 +266,7 @@ def test_intake_excludes_nonpending_future_and_stale_queue_items(tmp_path: Path)
 
     build_intake(conn, date(2026, 6, 10), tmp_path / "out", digest_dir)
 
-    articles = (tmp_path / "out" / "bundle.md").read_text(encoding="utf-8")
     triggers = json.loads((tmp_path / "out" / "triggers.json").read_text(encoding="utf-8"))
-    assert "https://example.com/current" in articles
-    assert "https://example.com/resolved" not in articles
-    assert "https://example.com/future" not in articles
-    assert "https://example.com/stale" not in articles
-    assert "Left out as older than 2026-06-08: 1 queued articles." in articles
     assert [item["trigger_id"] for item in triggers] == ["current"]
     conn.close()
 

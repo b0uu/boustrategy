@@ -307,11 +307,11 @@ def _cmd_verify(
             status = "missing" if row is None else row[0]
             raise RuntimeError(f"{run_id} didn't complete; status={status}")
         published = digest.read_text(encoding="utf-8") if digest.is_file() else ""
-        # Only post lines in the ranked sections count: a URL in the article queue or the
-        # synthesis, or one that merely begins another post's URL, isn't that post rendered.
+        # Only post lines in the ranked sections count: a URL in the synthesis, or one that merely
+        # begins another post's URL, isn't that post rendered.
         rendered = {
             line.rsplit(" | ", 1)[-1]
-            for line in published.split("\n## Article queue", 1)[0].splitlines()
+            for line in published.split("\n## Synthesis", 1)[0].splitlines()
             if line.startswith("- @")
         }
         missing = slot != "weekly" and any(

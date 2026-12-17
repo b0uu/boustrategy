@@ -262,8 +262,8 @@ def test_cycle_auto_routes_only_link_only_posts(tmp_path: Path) -> None:
     routes = conn.execute(
         "SELECT post_id, route, predictor FROM x_route_decisions ORDER BY post_id"
     ).fetchall()
-    assert routes == [("1", "article_queue", "code:link_only")]
-    assert conn.execute("SELECT post_id FROM x_article_queue").fetchall() == [("1",)]
+    assert routes == [("1", "skip", "code:link_only")]
+    assert conn.execute("SELECT COUNT(*) FROM x_article_queue").fetchone() == (0,)
     assert conn.execute(
         "SELECT posts_fetched, posts_exported, reads_used, status FROM x_runs"
     ).fetchone() == (3, 2, 3, "exported")
@@ -399,7 +399,7 @@ def test_route_rejects_cross_run_and_same_run_replaces_without_touching_label(
     conn.close()
 
 
-def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
+def test_notes_and_renderers_are_deterministic_and_leave_out_the_retired_article_queue(
     tmp_path: Path,
 ) -> None:
     conn = connect(tmp_path / "synthetic.db")
@@ -416,7 +416,7 @@ def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
         (datetime.now(UTC).isoformat(), datetime.now(UTC).isoformat()),
     )
     conn.execute(
-        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('2', '2026-07-19T15:00:00+00:00')"
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('2', '2026-07-20T15:00:00+00:00')"
     )
     conn.commit()
     store_note(conn, date(2026, 7, 20), "morning", "judge", "first")
@@ -437,24 +437,23 @@ def test_notes_and_renderers_are_deterministic_and_carry_pending_articles(
             "## Actionable",
             "## Notable",
             "## Context",
-            "## Article queue",
             "## Synthesis",
             "## Ops",
         )
     )
     assert "refined synthesis" in first and "first" not in first
-    assert "https://x.com/analyst/status/2" in first
     assert all(
         section in weekly
         for section in (
             "## Headlines",
             "## Per-account counts",
-            "## Article queue",
             "## Synthesis",
             "## Ops",
         )
     )
     assert "weekly synthesis" in weekly
+    assert "## Article queue" not in first and "## Article queue" not in weekly
+    assert "status/2" not in first and "status/2" not in weekly
     conn.close()
 
 
@@ -744,51 +743,19 @@ def test_cycle_still_crashes_for_a_started_run_that_is_plausibly_alive(tmp_path:
     conn.close()
 
 
-def test_digests_carry_only_recently_queued_articles(tmp_path: Path) -> None:
-    conn = connect(tmp_path / "articles.db")
-    insert_new_posts(conn, [_post("fresh", "fresh link"), _post("week", "week link")])
-    insert_new_posts(conn, [_post("old", "old link"), _post("later", "later link")])
-    conn.executemany(
-        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
-        [
-            ("later", "2026-07-21T15:00:00+00:00"),
-            ("fresh", "2026-07-19T15:00:00+00:00"),
-            ("week", "2026-07-15T15:00:00+00:00"),
-            ("old", "2026-07-01T15:00:00+00:00"),
-        ],
-    )
-    conn.commit()
-
-    daily = render_digest(conn, date(2026, 7, 20), tmp_path / "daily.md")
-    weekly = render_weekly(conn, date(2026, 7, 20), tmp_path / "weekly.md")
-
-    daily_queue = daily.split("## Article queue")[1].split("## Synthesis")[0]
-    weekly_queue = weekly.split("## Article queue")[1].split("## Synthesis")[0]
-    assert "status/fresh" in daily_queue
-    assert "status/week" not in daily_queue and "status/old" not in daily_queue
-    assert "status/fresh" in weekly_queue and "status/week" in weekly_queue
-    assert "status/old" not in weekly_queue
-    assert "status/later" not in daily_queue and "status/later" not in weekly_queue
-    conn.close()
-
-
-def test_cycle_expires_articles_left_pending_for_two_weeks(tmp_path: Path) -> None:
-    conn = connect(tmp_path / "expiry.db")
-    now = datetime.now(UTC)
-    conn.executemany(
-        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
-        [
-            ("stale", (now - timedelta(days=15)).isoformat()),
-            ("recent", (now - timedelta(days=2)).isoformat()),
-        ],
+def test_cycle_leaves_rows_already_in_the_retired_article_queue_alone(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "retired.db")
+    conn.execute(
+        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('stale', ?)",
+        ((datetime.now(UTC) - timedelta(days=150)).isoformat(),),
     )
     conn.commit()
 
     cycle(conn, "morning", date(2026, 7, 20), tmp_path / "out", lambda _: None)
 
-    assert conn.execute(
-        "SELECT post_id, status FROM x_article_queue ORDER BY post_id"
-    ).fetchall() == [("recent", "pending"), ("stale", "expired")]
+    assert conn.execute("SELECT post_id, status FROM x_article_queue").fetchall() == [
+        ("stale", "pending")
+    ]
     conn.close()
 
 
@@ -974,12 +941,6 @@ def test_the_x_lock_frees_when_its_holder_is_killed_and_blocks_writers_while_hel
     from app.x.pipeline import x_lock_path
 
     database = tmp_path / "lock.db"
-    with closing(connect(database)) as setup:
-        setup.execute(
-            "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('stale', ?)",
-            ((datetime.now(UTC) - timedelta(days=20)).isoformat(),),
-        )
-        setup.commit()
     holder = subprocess.Popen(
         [
             sys.executable,
@@ -1000,7 +961,6 @@ def test_the_x_lock_frees_when_its_holder_is_killed_and_blocks_writers_while_hel
             cycle(conn, "morning", date(2026, 7, 20), tmp_path / "held", lambda _: None)
             assert "another X cycle is running" in capsys.readouterr().out
             assert conn.execute("SELECT COUNT(*) FROM x_runs").fetchone()[0] == 0
-            assert conn.execute("SELECT status FROM x_article_queue").fetchone() == ("pending",)
     finally:
         holder.kill()
         holder.wait()
@@ -1017,11 +977,6 @@ def test_recovery_leaves_another_run_s_batches_in_a_shared_directory_alone(
 ) -> None:
     conn = connect(tmp_path / "shared.db")
     _stale_morning(conn)
-    conn.execute(
-        "INSERT INTO x_article_queue (post_id, queued_at) VALUES ('old', ?)",
-        ((datetime.now(UTC) - timedelta(days=20)).isoformat(),),
-    )
-    conn.commit()
     shared = tmp_path / "shared"
     shared.mkdir()
     (shared / "batch_001.jsonl").write_text('{"post_id": "owner"}\n', encoding="utf-8")
@@ -1032,7 +987,6 @@ def test_recovery_leaves_another_run_s_batches_in_a_shared_directory_alone(
 
     assert (shared / "batch_001.jsonl").read_text(encoding="utf-8") == '{"post_id": "owner"}\n'
     assert conn.execute("SELECT status FROM x_runs").fetchone() == ("started",)
-    assert conn.execute("SELECT status FROM x_article_queue").fetchone() == ("pending",)
     conn.close()
 
 
@@ -1397,8 +1351,8 @@ def test_verify_does_not_count_a_url_quoted_only_in_the_synthesis(
     conn.execute("UPDATE x_runs SET status = 'digested'")
     conn.commit()
     (tmp_path / "2026-07-20.md").write_text(
-        "# X digest: 2026-07-20\n\n## Actionable\n\n## Article queue\n\n## Synthesis\n\n"
-        "### morning (judge)\n\nSee https://x.com/analyst/status/101 for the call.\n",
+        "# X digest: 2026-07-20\n\n## Actionable\n\n## Synthesis\n\n### morning (judge)\n\n"
+        "- @analyst | 2026-07-20 | the call | new | https://x.com/analyst/status/101\n",
         encoding="utf-8",
     )
 
