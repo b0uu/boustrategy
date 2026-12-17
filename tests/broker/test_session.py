@@ -240,3 +240,15 @@ def test_a_session_that_hits_the_codex_usage_limit_says_so(tmp_path: Path, strea
 
     with pytest.raises(BrokerSessionFailure, match="^session_usage_limit$"):
         run_broker_session("x", schema=Reply, model="m", codex_home=tmp_path, run=run)
+
+
+def test_a_session_failure_beside_text_about_usage_limits_is_not_called_one(
+    tmp_path: Path,
+) -> None:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            argv, 1, b"Robinhood API usage limits apply; hit your usage ", b"limit"
+        )
+
+    with pytest.raises(BrokerSessionFailure, match="^session_exit_1$"):
+        run_broker_session("x", schema=Reply, model="m", codex_home=tmp_path, run=run)

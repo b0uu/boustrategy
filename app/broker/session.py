@@ -20,7 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from app.reason.codex_runner import VALID_REASONING_EFFORTS
+from app.reason.codex_runner import USAGE_LIMIT, VALID_REASONING_EFFORTS
 from app.reason.process_tree import WindowsProcessTree
 
 MAX_PROMPT_BYTES = 200_000
@@ -207,8 +207,10 @@ def run_broker_session[T: BaseModel](
             raise BrokerSessionFailure("session_launch_failed") from error
         _write_log(log_path, completed.stdout, completed.stderr, f"exit {completed.returncode}")
         if completed.returncode != 0:
-            output = (completed.stdout or b"") + (completed.stderr or b"")
-            if b"usage limit" in output.lower():
+            if any(
+                USAGE_LIMIT.encode() in (stream or b"").lower()
+                for stream in (completed.stdout, completed.stderr)
+            ):
                 raise BrokerSessionFailure("session_usage_limit")
             raise BrokerSessionFailure(f"session_exit_{completed.returncode}")
         if not last_message.is_file():

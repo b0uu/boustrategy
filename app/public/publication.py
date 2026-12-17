@@ -48,7 +48,8 @@ _PUBLIC_LIFECYCLE = {
 }
 _PUBLIC_SOURCE_TYPES = {"SEC", "COMPANY_IR", "NEWS", "X", "PRICE_DATA", "MACRO", "ETF_ISSUER"}
 
-# Bump whenever the public schema below or its migrations in initialize() change.
+# Bump whenever the public schema below, activity._SCHEMA, or the migrations in initialize()
+# change: a store at this version is opened without running any of them.
 _SCHEMA_VERSION = 1
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS publication_meta (
