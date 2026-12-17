@@ -32,6 +32,7 @@ from app.reason.codex_runner import (
     research_activity,
     run_codex,
 )
+from app.reason.live_context import PortfolioBaseline, open_purchases, trade_counts
 from app.reason.run import LIVE_SNAPSHOT_MAX_AGE, STALE_SELL_MAX_AGE, submit_decision
 from app.reason.runtime_prepare import fit_prompt, live_readiness
 from app.schemas.decision_record import Decision, InvestmentDecisionRecord
@@ -606,20 +607,6 @@ class SaleEvidence:
 
 
 @dataclass(frozen=True)
-class Reservation:
-    """An open purchase of this session, and the sale its swap pairs it with, if any."""
-
-    decision_id: str
-    ticker: str
-    primary_theme_id: str | None
-    target: float
-    sale_decision_id: str | None
-    sale_ticker: str | None
-    sale_target: float | None
-    full_sale: bool
-
-
-@dataclass(frozen=True)
 class AccountFacts:
     """Everything a live review's authorization rests on besides its own output.
 
@@ -637,7 +624,7 @@ class AccountFacts:
     due: tuple[dict[str, Any], ...]
     fills: tuple[str, ...]
     sales: tuple[SaleEvidence, ...]
-    reservations: tuple[Reservation, ...]
+    baseline: PortfolioBaseline
     crisis: bool
     exposure: Mapping[str, Any]
     market_moves: Mapping[str, float | None]
@@ -666,7 +653,7 @@ class AccountFacts:
             ),
             self.fills,
             self.sales,
-            self.reservations,
+            self.baseline,
             self.crisis,
             bool(self.exposure["over_exposed"]),
             self.holdbacks,
@@ -801,56 +788,14 @@ def account_facts(
         session_start = datetime.combine(
             observed_at.astimezone(NEW_YORK).date(), clock_time.min, NEW_YORK
         )
-        # A purchase reserves its cash, slot and theme weight until it fails, is canceled, or
-        # has filled into the snapshot.
-        reservations = tuple(
-            Reservation(
-                decision_id=decision_id,
-                ticker=ticker,
-                primary_theme_id=theme,
-                target=target,
-                sale_decision_id=sale_id,
-                sale_ticker=sale_ticker,
-                sale_target=sale_target,
-                full_sale=sale_decision == "SELL" and sale_target == 0 and sale_order is not None,
-            )
-            for (
-                decision_id,
-                ticker,
-                theme,
-                target,
-                sale_id,
-                sale_ticker,
-                sale_decision,
-                sale_target,
-                sale_order,
-            ) in conn.execute(
-                "SELECT o.decision_id, o.ticker, "
-                "json_extract(d.record_json, '$.primary_theme_id'), "
-                "json_extract(d.record_json, '$.final_target_weight'), s.sell_decision_id, "
-                "sd.ticker, sd.decision, json_extract(sd.record_json, '$.final_target_weight'), "
-                "(SELECT so.order_intent_id FROM order_intents so "
-                "WHERE so.decision_id=s.sell_decision_id) "
-                "FROM order_intents o JOIN decision_records d ON d.decision_id=o.decision_id "
-                "LEFT JOIN swap_pairs s ON s.buy_decision_id=o.decision_id "
-                "LEFT JOIN decision_records sd ON sd.decision_id=s.sell_decision_id "
-                "WHERE o.execution_mode='LIVE' AND o.execution_profile_id=? AND o.side='BUY' "
-                "AND julianday(o.created_at)>=julianday(?) "
-                "AND julianday(o.created_at)<=julianday(?) AND NOT EXISTS ("
-                "SELECT 1 FROM broker_execution_events e "
-                "WHERE e.order_intent_id=o.order_intent_id "
-                "AND (e.status IN ('FAILED', 'CANCELED') "
-                "AND julianday(e.occurred_at)<=julianday(?) "
-                "OR e.status='FILLED' AND julianday(e.occurred_at)<=julianday(?))) "
-                "ORDER BY o.decision_id",
-                (
-                    profile,
-                    session_start.isoformat(),
-                    observed_at.isoformat(),
-                    observed_at.isoformat(),
-                    snapshot.captured_at.isoformat(),
-                ),
-            )
+        buys, sells, swap_buys = trade_counts(conn, profile, session_start, observed_at)
+        baseline = PortfolioBaseline(
+            buy_trades=buys,
+            sell_trades=sells,
+            swap_buy_trades=swap_buys,
+            reservations=open_purchases(
+                conn, profile, session_start, observed_at, snapshot.captured_at
+            ),
         )
         on_date = observed_at.astimezone(NEW_YORK).date()
         short_calls = []
@@ -889,7 +834,7 @@ def account_facts(
                 )
             ),
             sales=tuple(sales),
-            reservations=reservations,
+            baseline=baseline,
             crisis=crisis,
             exposure=exposure_check(conn, snapshot, observed_at),
             market_moves={
@@ -2186,6 +2131,8 @@ def execute_attempt(
                     if stale_fallback
                     else LIVE_SNAPSHOT_MAX_AGE,
                     commit=False,
+                    crisis=bound.crisis if bound is not None else None,
+                    baseline=bound.baseline if bound is not None else None,
                 )
                 intent = (
                     conn.execute(

@@ -43,8 +43,8 @@ def test_live_context_isolates_profile_quotas_and_positions() -> None:
         "claude", [{"ticker": "MSFT", "market_value": 30, "primary_theme_id": "cloud"}]
     )
 
-    codex_context = live_portfolio_context(conn, codex, date(2026, 8, 27))
-    claude_context = live_portfolio_context(conn, claude, date(2026, 8, 27))
+    codex_context = live_portfolio_context(conn, codex, date(2026, 8, 27), crisis=False)
+    claude_context = live_portfolio_context(conn, claude, date(2026, 8, 27), crisis=False)
 
     assert codex_context.buy_add_trades_today == 2
     assert claude_context.buy_add_trades_today == 1
@@ -58,7 +58,7 @@ def test_live_context_fails_closed_for_unknown_holding() -> None:
 
     with pytest.raises(ValueError, match="missing primary theme"):
         with closing(connect(":memory:")) as conn:
-            live_portfolio_context(conn, snapshot, date(2026, 8, 27))
+            live_portfolio_context(conn, snapshot, date(2026, 8, 27), crisis=False)
 
 
 def test_live_context_rejects_position_value_above_equity() -> None:
@@ -68,7 +68,7 @@ def test_live_context_rejects_position_value_above_equity() -> None:
 
     with pytest.raises(ValueError, match="exceeds account equity"):
         with closing(connect(":memory:")) as conn:
-            live_portfolio_context(conn, snapshot, date(2026, 8, 27))
+            live_portfolio_context(conn, snapshot, date(2026, 8, 27), crisis=False)
 
 
 def test_live_context_reserves_open_buys_and_a_swap_sale_apart_from_the_snapshot() -> None:
@@ -113,7 +113,7 @@ def test_live_context_reserves_open_buys_and_a_swap_sale_apart_from_the_snapshot
     )
 
     context = live_portfolio_context(
-        conn, snapshot, date(2026, 8, 27), exclude_ticker="TSM", swap_sale=("MU", 0.0)
+        conn, snapshot, date(2026, 8, 27), exclude_ticker="TSM", swap_sale=("MU", 0.0), crisis=False
     )
 
     assert context.holdings_count == 2
@@ -163,7 +163,9 @@ def test_live_context_counts_held_lines_a_pending_swap_buy_sells_outright() -> N
         ],
     )
 
-    context = live_portfolio_context(conn, snapshot, date(2026, 8, 27), exclude_ticker="TSM")
+    context = live_portfolio_context(
+        conn, snapshot, date(2026, 8, 27), exclude_ticker="TSM", crisis=False
+    )
 
     assert context.pending_buy_tickers == ["AMD", "AVGO"]
     assert context.pending_freed_holdings == 1
@@ -207,7 +209,9 @@ def test_one_pending_holding_offsets_one_outgoing_slot_however_many_sales_pair_w
         ],
     )
 
-    context = live_portfolio_context(conn, snapshot, date(2026, 8, 27), exclude_ticker="INTC")
+    context = live_portfolio_context(
+        conn, snapshot, date(2026, 8, 27), exclude_ticker="INTC", crisis=False
+    )
 
     assert (context.pending_buy_tickers, context.pending_freed_holdings) == (["AMD"], 1)
     conn.close()
@@ -242,7 +246,9 @@ def test_a_paired_sale_frees_no_slot_until_it_has_an_order() -> None:
         "codex", [{"ticker": "MU", "market_value": 10, "primary_theme_id": "memory"}]
     )
 
-    context = live_portfolio_context(conn, snapshot, date(2026, 8, 27), exclude_ticker="INTC")
+    context = live_portfolio_context(
+        conn, snapshot, date(2026, 8, 27), exclude_ticker="INTC", crisis=False
+    )
 
     assert context.pending_freed_holdings == 0
     conn.close()
@@ -286,8 +292,80 @@ def test_a_sale_already_freeing_a_slot_for_an_open_swap_frees_none_for_another()
         funded_by_sale=True,
         frees_holding=True,
         swap_sale=("MU", 0.0),
+        crisis=False,
     )
 
     assert context.pending_freed_holdings == 1
     assert context.holding_freed_by_same_review_sale is False
+    conn.close()
+
+
+def test_a_review_bound_to_its_baseline_adds_only_its_own_orders_and_its_bound_crisis() -> None:
+    from app.reason.live_context import PortfolioBaseline, Reservation
+
+    # Design D6: the review observed one open AMD swap buy at Bind. Today's ledger also holds an
+    # INTC buy of another attempt that the baseline doesn't name, and this attempt's own TSM
+    # buy, made inside its rehearsal.
+    conn = connect(":memory:")
+    for decision_id, ticker, attempt in (
+        ("d_intc", "INTC", "other_attempt"),
+        ("d_tsm", "TSM", "this_attempt"),
+    ):
+        conn.execute(
+            "INSERT INTO decision_records (decision_id, created_at, ticker, decision, "
+            "record_json, runtime_attempt_id) VALUES (?, '2026-08-27T19:00:00Z', ?, 'BUY', ?, ?)",
+            (
+                decision_id,
+                ticker,
+                json.dumps({"primary_theme_id": "chips", "final_target_weight": 0.05}),
+                attempt,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO order_intents (order_intent_id, decision_id, created_at, ticker, side, "
+            "execution_mode, execution_profile_id, intent_json) "
+            "VALUES (?, ?, '2026-08-27T19:00:00Z', ?, 'BUY', 'LIVE', 'codex', '{}')",
+            ("oi_" + decision_id, decision_id, ticker),
+        )
+    baseline = PortfolioBaseline(
+        buy_trades=1,
+        sell_trades=1,
+        swap_buy_trades=1,
+        reservations=(
+            Reservation(
+                decision_id="d_amd",
+                ticker="AMD",
+                primary_theme_id="chips",
+                target=0.04,
+                sale_decision_id="d_mu",
+                sale_ticker="MU",
+                sale_target=0.0,
+                full_sale=True,
+            ),
+        ),
+    )
+    snapshot = _snapshot(
+        "codex",
+        [
+            {"ticker": "NVDA", "market_value": 20, "primary_theme_id": "chips"},
+            {"ticker": "MU", "market_value": 10, "primary_theme_id": "memory"},
+        ],
+    )
+
+    bound = live_portfolio_context(
+        conn,
+        snapshot,
+        date(2026, 8, 27),
+        crisis=True,
+        baseline=baseline,
+        runtime_attempt_id="this_attempt",
+    )
+    unbound = live_portfolio_context(conn, snapshot, date(2026, 8, 27), crisis=False)
+
+    assert bound.pending_buy_tickers == ["AMD", "TSM"]
+    assert bound.pending_freed_holdings == 1
+    assert (bound.buy_add_trades_today, bound.sell_trim_trades_today) == (2, 1)
+    assert bound.crisis_mode is True
+    assert unbound.pending_buy_tickers == ["INTC", "TSM"]
+    assert unbound.buy_add_trades_today == 2
     conn.close()
