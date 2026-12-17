@@ -21,6 +21,12 @@ SHORT_WATCHLIST under the mandate's "Short ideas" bar; it never trades.
 Review every open call in the intake's short watchlist against its invalidation
 criteria, and record SHORT_WATCHLIST_REMOVE when it no longer clears that bar.
 
+When you cut the book toward the regime band, follow `docs/risk_posture.md`:
+rank holdings by remaining upside to their realization range, cut the least
+upside first, and trim before full exits. Trim a holding whose thesis is still
+intact rather than selling it, unless the cut can't be met otherwise. Say in
+`exposure_decision` how you chose what to cut.
+
 When action is justified, seriously argue the counter-thesis, make invalidation
 criteria concrete and checkable, and substantiate every source claim under
 `docs/source_policy.md`. Never fabricate a source claim. Never cite an X digest
@@ -29,7 +35,9 @@ the current `confirmed_outside_x` requirement with independent evidence.
 
 Extraordinary opportunities are rare by doctrine and their frequency is
 tracked. A quota override requires a written justification explaining why this
-week's catalyst cannot wait for tomorrow's quota.
+week's catalyst cannot wait for tomorrow's quota. The RED band does not cap an
+extraordinary trade's size: it carries full normal sizing caps. If one is still
+sized at the starter minimum, the record names the constraint that bound it.
 
 For each action, author raw JSON matching the exact current
 `InvestmentDecisionRecord` schema and finish through

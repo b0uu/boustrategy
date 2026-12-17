@@ -122,7 +122,10 @@ JSON at step 7.
    portfolio context. If proposing an extraordinary opportunity, remember
    that the designation is rare by doctrine and its frequency is tracked.
    Any quota override needs a written explanation of why this week's
-   catalyst cannot wait for tomorrow's quota.
+   catalyst cannot wait for tomorrow's quota. The RED band does not cap an
+   extraordinary trade's size: it carries full normal sizing caps, so size it
+   by its tier. If it still ends at the starter minimum, name the constraint
+   that bound it.
    Then set the price bound the entry depends on: `entry_price_max` for a BUY
    or ADD, `entry_price_min` for a TRIM or SELL. Check the current quote before
    writing it. Derive the bound from `what_is_priced_in`: it is the price at
@@ -155,8 +158,11 @@ JSON at step 7.
    gap, which is the variant perception in numbers, for example "Thesis FY27
    EPS $14.50 vs consensus $11.86: data-center demand runs past guided supply.
    $14.50 × 25 = $363 fully priced; × 28 = $406 overpriced. If demand stalls,
-   EPS falls to $10 at 20× = $200." None of the three is a round number or a
-   percentage cushion. `entry_price_max` marks where the variant
+   EPS falls to $10 at 20× = $200." `range_basis` also states what your figure
+   is worth at today's multiple, and argues any multiple expansion explicitly
+   and separately: if the range needs the market to pay a higher multiple, say
+   why it will, apart from why the earnings arrive. None of the three is a
+   round number or a percentage cushion. `entry_price_max` marks where the variant
    perception stops being variant; `realization_price_low` marks where the
    whole thesis is paid for, so the entry bound sits below it. A thesis review
    restates all three with their basis, and moves them only with

@@ -47,6 +47,12 @@ or resized.
 These targets are answered, not enforced: above the band of the published or the raw regime,
 a review must say whether it reduces exposure or holds, and why.
 
+When a review cuts the book toward the band, it ranks holdings by remaining
+upside to their realization range, cuts the least upside first, and trims
+before it exits. A holding whose thesis is still intact is trimmed, not sold,
+unless the cut can't be met any other way. The review's `exposure_decision`
+names how it chose what to cut.
+
 ### Extraordinary opportunities
 
 Full normal sizing caps apply to extraordinary trades in all regimes: if
@@ -93,3 +99,7 @@ a PASS.
   drawdown out of fear of tripping the rubber-stamp metric.
 - 2026-09-13: added SHORT_WATCHLIST short recommendations at a Max-tier
   conviction bar. They carry no weight and never trade.
+- 2026-12-17: added the rule for cutting toward the band (rank by remaining
+  upside, trim before exits, keep intact theses), after Nov 10–25 round-tripped
+  AVGO, NVDA, COHR and VRT within 5–13 days and sold six intact theses while
+  the biggest losers stayed.
