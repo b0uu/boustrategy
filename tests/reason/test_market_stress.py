@@ -2,7 +2,7 @@ import json
 import sqlite3
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
@@ -3812,14 +3812,10 @@ def test_another_profiles_snapshot_never_splits_the_current_holding_episode(
         log_root=tmp_path / "logs",
     )
     intents = conn.execute("SELECT ticker, side FROM order_intents").fetchall()
-    current = live_holding_episodes(
-        conn, ACCOUNT, WEDNESDAY_MIDDAY + timedelta(seconds=30), "codex"
-    )  # type: ignore[call-arg]
     agent_reviews = conn.execute(
         "SELECT episode_id FROM thesis_reviews WHERE json_extract(record_json, '$.author')='agent'"
     ).fetchall()
 
-    assert current["NVDA"]["episode_id"] == episode
     if invalidated:
         assert (attempt.status, attempt.reason) == ("failed", "insufficient_research")
         assert intents == []
@@ -3827,35 +3823,41 @@ def test_another_profiles_snapshot_never_splits_the_current_holding_episode(
         assert attempt.status == "completed"
         assert intents == [("AMD", "BUY")]
         assert agent_reviews == [(episode,)]
+    current = live_holding_episodes(
+        conn, ACCOUNT, WEDNESDAY_MIDDAY + timedelta(seconds=30), "codex"
+    )  # type: ignore[call-arg]
+    assert current["NVDA"]["episode_id"] == episode
     conn.close()
 
 
-@pytest.mark.parametrize("author", [pytest.param("agent", marks=ROUND_2), "operator"])
+@pytest.mark.parametrize("instant", ["later", "same"])
+@pytest.mark.parametrize(
+    "author",
+    [
+        pytest.param("agent_attempt", marks=ROUND_2),
+        pytest.param("agent_reasoning_run", marks=ROUND_2),
+        "operator",
+    ],
+)
 def test_an_agents_invalidation_binds_only_its_own_profile_and_an_operators_binds_every_one(
-    tmp_path: Path, author: Literal["agent", "operator"], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, author: str, instant: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import tests.storage.test_holding_reviews as holding_reviews
     from app.schemas.public_authoring import ThesisReview
     from app.storage.holding_reviews import holdings_due
     from app.storage.public_records import save_thesis_review
+    from app.storage.records import save_live_portfolio_snapshot
     from app.storage.runtime import claim
     from tests.storage.test_holding_reviews import snapshot_at
 
-    # Round 2 #65: codex first sees NVDA at 17:00 and another profile at 17:00:01 (one account
-    # can't record two snapshots at one instant). Maintainer decision 8: an agent's
-    # invalidation binds its own run's profile; an operator's binds every profile holding NVDA.
+    # Round 2 #65 and design rounds 4-5: codex first sees NVDA at 17:00, and another profile
+    # either a second later or at the same instant (a snapshot without a reporting valuation),
+    # when the two episodes share one name. Maintainer decision 8: an agent's invalidation,
+    # linked through its attempt or only its reasoning run, binds its own run's profile; an
+    # operator's binds every profile holding NVDA.
     conn = connect(tmp_path / "boustrategy.db")
     run = live_review(conn, tmp_path)
     save_run(conn, run)
-    with monkeypatch.context() as patched:
-        patched.setattr(
-            holding_reviews,
-            "_profile",
-            lambda: _profile().model_copy(update={"execution_profile_id": "other"}),
-        )
-        other = snapshot_at(
-            conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=1), {"NVDA": (0.1, 200, 230)}
-        )
     codex = get_live_portfolio_snapshot(
         conn,
         conn.execute(
@@ -3864,9 +3866,27 @@ def test_an_agents_invalidation_binds_only_its_own_profile_and_an_operators_bind
         ).fetchone()[0],
     )
     assert codex is not None
+    other_profile = _profile().model_copy(update={"execution_profile_id": "other"})
+    if instant == "same":
+        other = codex.model_copy(
+            update={
+                "portfolio_snapshot_id": "snapshot_other_same_instant",
+                "execution_profile_id": "other",
+                "reporting": None,
+            }
+        )
+        save_live_portfolio_snapshot(conn, other, other_profile)
+    else:
+        with monkeypatch.context() as patched:
+            patched.setattr(holding_reviews, "_profile", lambda: other_profile)
+            other = snapshot_at(
+                conn, tmp_path, WEDNESDAY_MIDDAY + timedelta(seconds=1), {"NVDA": (0.1, 200, 230)}
+            )
     episode = live_holding_episodes(conn, ACCOUNT, WEDNESDAY_MIDDAY)["NVDA"]["episode_id"]
     stated_at = WEDNESDAY_MIDDAY + timedelta(minutes=1)
-    attempt = claim(conn, run.run_id, "review-model", stated_at) if author == "agent" else None
+    attempt = (
+        claim(conn, run.run_id, "review-model", stated_at) if author == "agent_attempt" else None
+    )
     save_thesis_review(
         conn,
         ThesisReview(
@@ -3877,11 +3897,11 @@ def test_an_agents_invalidation_binds_only_its_own_profile_and_an_operators_bind
             ticker="NVDA",
             reviewed_at=stated_at,
             recorded_at=stated_at,
-            author=author,
+            author="operator" if author == "operator" else "agent",
             state="invalidated",
             summary="The thesis broke.",
             review_reasons=[],
-            reasoning_run_id=run.reasoning_run_id if attempt else None,
+            reasoning_run_id=None if author == "operator" else run.reasoning_run_id,
             runtime_attempt_id=attempt.attempt_id if attempt else None,
         ),
     )
