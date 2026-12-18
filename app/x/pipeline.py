@@ -46,8 +46,6 @@ def x_lock(conn: sqlite3.Connection, wait_seconds: float) -> Iterator[bool]:
 
 # A same-day digester run started after the given run; parameters: run_id, run_id, started_at.
 _LATER_RUN = "substr(run_id, 1, 10) = substr(?, 1, 10) AND run_id != ? AND started_at > ?"
-# Nothing resolves queued articles on its own, so a link left unread for two weeks is old news.
-ARTICLE_EXPIRY = timedelta(days=14)
 # Routing and rendering run inside a digester session, so they wait this long for a cycle or
 # another session to finish with the X tables before giving up without writing.
 X_LOCK_WAIT_SECONDS = 300.0
@@ -153,12 +151,6 @@ def cycle(
             marker.is_file() and marker.read_text(encoding="utf-8") == owner
         ):
             raise ValueError(f"{out} holds another run's export batches")
-        conn.execute(
-            "UPDATE x_article_queue SET status = 'expired' WHERE status = 'pending' "
-            "AND julianday(queued_at) < julianday(?)",
-            ((_now() - ARTICLE_EXPIRY).isoformat(),),
-        )
-        conn.commit()
         if existing is not None:
             killed = (
                 existing[0] == "started"
@@ -272,13 +264,9 @@ def cycle(
                         """
                         INSERT INTO x_route_decisions
                             (post_id, run_id, route, predictor, decided_at)
-                        VALUES (?, ?, 'article_queue', 'code:link_only', ?)
+                        VALUES (?, ?, 'skip', 'code:link_only', ?)
                         """,
                         (post_id, run_id, decided_at),
-                    )
-                    conn.execute(
-                        "INSERT INTO x_article_queue (post_id, queued_at) VALUES (?, ?)",
-                        (post_id, decided_at),
                     )
 
         previous = conn.execute(
@@ -514,19 +502,6 @@ def render_digest(
             ("Context", "context", 160),
         ):
             lines += ["", f"## {title}", "", *_post_lines(ranked[rank], snippet)]
-        articles = conn.execute(
-            """
-            SELECT p.url, q.queued_at FROM x_article_queue AS q
-            JOIN x_posts AS p ON p.post_id = q.post_id
-            WHERE q.status = 'pending' AND substr(q.queued_at, 1, 10) > ?
-              AND substr(q.queued_at, 1, 10) <= ?
-            ORDER BY q.queued_at
-            """,
-            ((digest_date - timedelta(days=3)).isoformat(), day),
-        ).fetchall()
-        # Only the last three days' links: the backlog had grown to hundreds of rows per digest.
-        lines += ["", "## Article queue", ""]
-        lines += [f"- {url} | queued {queued_at}" for url, queued_at in articles]
         events = upcoming_events(conn, digest_date, 7)
         if events:
             lines += ["", "## Calendar", ""]
@@ -560,17 +535,20 @@ def render_digest(
         # Published whole or not at all, and only the runs whose routed evidence this render read
         # are certified digested.
         staged = path.with_name(path.name + ".tmp")
-        staged.write_text(text, encoding="utf-8")
-        for attempt in range(1, PUBLISH_ATTEMPTS + 1):
-            try:
-                os.replace(staged, path)
-                break
-            except PermissionError:
-                if attempt == PUBLISH_ATTEMPTS:
-                    # Nothing was published, so no superseded mark or certification stands.
-                    conn.rollback()
-                    raise
-                time.sleep(PUBLISH_RETRY_SECONDS)
+        try:
+            staged.write_text(text, encoding="utf-8")
+            for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+                try:
+                    os.replace(staged, path)
+                    break
+                except PermissionError:
+                    if attempt == PUBLISH_ATTEMPTS:
+                        raise
+                    time.sleep(PUBLISH_RETRY_SECONDS)
+        except BaseException:
+            # Nothing was published, so no superseded mark or certification stands.
+            conn.rollback()
+            raise
         if certify:
             conn.executemany(
                 "UPDATE x_runs SET status = 'digested' WHERE run_id = ? AND status = 'routed'",
@@ -617,14 +595,6 @@ def render_weekly(
             """,
             (start, end, start, end, start, end),
         ).fetchall()
-        articles = conn.execute(
-            """
-            SELECT p.url, q.status, q.resolution FROM x_article_queue q
-            JOIN x_posts p ON p.post_id = q.post_id
-            WHERE substr(q.queued_at, 1, 10) BETWEEN ? AND ? ORDER BY q.queued_at
-            """,
-            (start, end),
-        ).fetchall()
         runs = conn.execute(
             """
             SELECT COUNT(*), COALESCE(SUM(posts_fetched), 0), COALESCE(SUM(posts_exported), 0),
@@ -647,8 +617,6 @@ def render_weekly(
                 f"- @{handle}: fetched={fetched} headline={headline} "
                 f"notable={notable} context={context} cited_by_reviews={cited}"
             )
-        lines += ["", "## Article queue", ""]
-        lines += [f"- {url} | {status} | {resolution}" for url, status, resolution in articles]
         lines += ["", "## Synthesis", ""]
         note = conn.execute(
             "SELECT synthesis, author FROM x_digest_notes WHERE note_date = ? AND slot = 'weekly'",
