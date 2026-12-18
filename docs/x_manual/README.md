@@ -64,7 +64,7 @@ skimming this week with `(wk1)`.
 * @ch402 - [company:anthropic, high-signal] - Chris Olah, Anthropic co-founder; mechanistic interpretability research; a window into frontier-lab research direction and capability trajectory rather than markets
 * @zekramu - [high-signal] - very rambled thoughts from a software engineer, can be abrasive and/or off topic but i feel has some good thoughts
 * @user_bin_roygbiv - [high-signal] - lots of thoughts on AI ecosystem, anon but seems in touch with the atmosphere
-- @SemiAnalysis_ - [semis, dc-power, ai-infra] - good semiconductor analysis; often links to its paid article platform, and link-only posts go to the article queue rather than the digest
+- @SemiAnalysis_ - [semis, dc-power, ai-infra] - good semiconductor analysis; often links to its paid article platform, and link-only posts are skipped
 * @__tinygrad__ - [ai-infra, company:tinygrad] - cool company that actually makes commentary on stuff
 * @haydonryan - [high-signal] - dev that has random bits of commentary
 - @dylan522p - [semis, dc-power, ai-infra] - Dylan Patel, SemiAnalysis; probably the most influential public analyst on AI datacenter/semis supply chains; caveat: so widely read that his takes price in fast. treat as a substance benchmark, not early signal

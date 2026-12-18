@@ -22,7 +22,7 @@ Run these steps in order for the schedule slot that launched this session.
    tickers list, add the list to each and run `route` again for the same run.
 4. Write a small synthesis file of 3–8 sentences. State what changed since
    the last run, which theses or themes the headlines touch, contradictions
-   between sources, and what the article queue still hides. Use plain claims
+   between sources, and what the headlines leave unclear. Use plain claims
    with handles and no hype. Store it with `python -m app.x.run note --date
    <today> --slot <slot> --author <session-name> --in <file>`, then run
    `python -m app.x.run digest-render --date <today>`.
