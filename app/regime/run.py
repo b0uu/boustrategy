@@ -87,7 +87,10 @@ def score_date(conn: sqlite3.Connection, target: date) -> tuple[RegimeState, Reg
     return save_snapshot(conn, target, score), score
 
 
-def render_backtest(conn: sqlite3.Connection, start: date, end: date) -> str:
+def score_history(
+    conn: sqlite3.Connection, start: date, end: date
+) -> list[tuple[date, RegimeState, RegimeScore]]:
+    """Each session's published state and score, seen only through that session's close."""
     spy = get_daily_prices(conn, "SPY", end=end)
     qqq = get_daily_prices(conn, "QQQ", end=end)
     spy_by_date = {bar.bar_date: index for index, bar in enumerate(spy)}
@@ -103,10 +106,16 @@ def render_backtest(conn: sqlite3.Connection, start: date, end: date) -> str:
         qqq_slice = qqq[: qqq_by_date[current] + 1]
         if len(spy_slice) < 504 or len(qqq_slice) < 504:
             continue
-        score = score_regime(spy_slice, qqq_slice)
+        # Scoring reads at most the last 504 sessions.
+        score = score_regime(spy_slice[-504:], qqq_slice[-504:])
         raw_history.append(score.raw_regime)
         published = publish_regime(published, raw_history)
         rows.append((current, published, score))
+    return rows
+
+
+def render_backtest(conn: sqlite3.Connection, start: date, end: date) -> str:
+    rows = score_history(conn, start, end)
     if not rows:
         raise ValueError("backtest range has no dates with 504 sessions of shared history")
     state_counts = {state: sum(row[1] == state for row in rows) for state in RegimeState}
